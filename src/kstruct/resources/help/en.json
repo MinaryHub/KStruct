@@ -682,5 +682,15 @@
     "title": "Compare results",
     "short": "Keep this result as the reference and compare it side by side with the result after a design change.",
     "detail": "After 'Use this result as the reference', change thickness, material, loads etc. and analyse again: the governing safety factor, the largest stress and the largest deflection are shown for the reference and now, side by side.<br><br>On an identical mesh (shape and mesh grade unchanged) the <b>difference can be shown in colour</b>: now − reference. 'Show the reference result' brings the reference back on screen to switch between the two. The reference stays until another model is opened."
+  },
+  "fixture.symmetry": {
+    "title": "Plane of symmetry",
+    "short": "When the part is cut at a plane of symmetry to compute half (or a quarter) of it, select the cut plane and press this.",
+    "detail": "When shape and loads are both symmetric, modelling half gives the same stresses and deflections much faster. The cut face may slide within its plane but not move through it, so it becomes a <b>roller support</b>.<br><br>Reactions and load sums in the results are for the computed part only (half of the whole for a half model). Vibration and buckling can miss shapes that are not symmetric."
+  },
+  "fixture.template": {
+    "title": "Condition templates",
+    "short": "Save the present fixtures and loads as a template and put them on faces of the same kind in another model.",
+    "detail": "Faces are remembered by kind, not by number: holes and shafts by radius, planes by direction and area. Applying a template puts each condition on <b>every</b> such face (a 'bolt hole fixed' template saved from one hole lands on all holes of that size). Conditions that find no matching face are left out and reported.<br><br>Conditions without faces, such as self-weight, are added as they are. Saved templates stay in this computer's user data folder."
   }
 }

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QListWidgetItem,
     QMainWindow,
@@ -1637,6 +1638,71 @@ class MainWindow(QMainWindow):
         self.summary = summarize(project, self.result, standards.effective_pack(project))
         self._configure_result_panel()
         self.show_result()
+
+    # --- condition templates -------------------------------------------------------------
+
+    def save_template(self, name: str | None = None) -> None:
+        """Keep the fixtures and the active case's loads as a named template."""
+        from kstruct import paths, templates
+
+        p = self.project
+        if p is None or not (p.fixtures or p.loads):
+            self.warn(tr("저장할 고정이나 하중이 없습니다."))
+            return
+        if name is None:
+            name, ok = QInputDialog.getText(
+                self, tr("조건 묶음 저장"), tr("묶음 이름 (예: 볼트 구멍 고정)")
+            )
+            if not ok or not name.strip():
+                return
+        library = templates.load_library(paths.templates_path())
+        library[name.strip()] = templates.make_template(p, p.fixtures, p.loads)
+        templates.save_library(paths.templates_path(), library)
+        self.statusBar().showMessage(
+            tr("조건 묶음 '{name}'을 저장했습니다.", name=name.strip()), 5000
+        )
+
+    def template_names(self) -> dict[str, dict]:
+        """Shown name -> template: the built-in ones first, then the saved ones."""
+        from kstruct import paths, templates
+
+        out = {tr(k): v for k, v in templates.BUILT_IN.items()}
+        out.update(templates.load_library(paths.templates_path()))
+        return out
+
+    def choose_template(self) -> None:
+        if self.project is None:
+            return
+        names = list(self.template_names())
+        name, ok = QInputDialog.getItem(
+            self, tr("조건 묶음 불러오기"), tr("이 모델에 넣을 묶음"), names, 0, False
+        )
+        if ok and name:
+            self.apply_template(name)
+
+    def apply_template(self, name: str) -> tuple[int, int, int]:
+        """Add a template's fixtures and loads on this model's matching faces."""
+        from kstruct import templates
+
+        template = self.template_names().get(name)
+        if template is None or self.project is None:
+            return 0, 0, 0
+        fixtures, loads, missed = templates.apply_template(self.project, template)
+        self.project.fixtures.extend(fixtures)
+        self.project.loads.extend(loads)
+        self._project_changed()
+        for step in (STEP_FIXTURE, STEP_LOAD):
+            self.panels[step].refresh()
+        text = tr(
+            "'{name}': 고정 {f}개, 하중 {n}개를 넣었습니다.",
+            name=name,
+            f=len(fixtures),
+            n=len(loads),
+        )
+        if missed:
+            text += tr(" 맞는 면을 찾지 못한 {m}개는 뺐습니다.", m=missed)
+        self.statusBar().showMessage(text, 8000)
+        return len(fixtures), len(loads), missed
 
     # --- comparing with a reference result ----------------------------------------------
 

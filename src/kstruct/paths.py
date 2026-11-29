@@ -43,6 +43,11 @@ def user_materials_path() -> Path:
     return data_dir() / "materials.json"
 
 
+def templates_path() -> Path:
+    """Saved condition templates (kstruct/templates.py)."""
+    return data_dir() / "templates.json"
+
+
 def setup_logging() -> Path:
     """Rotating log file in the data folder (plus stderr when there is a console).
     Returns the log path. Safe to call more than once."""

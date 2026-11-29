@@ -424,6 +424,14 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             )
         )
 
+    if any(fx.symmetry for fx in project.fixtures):
+        notes.append(
+            tr(
+                "대칭면을 지정해 부품의 일부만 계산했습니다. 응력·변형·안전율은 전체 부품과 "
+                "같지만, 반력과 하중 합은 계산한 부분만의 값입니다(반 모델이면 전체의 1/2, "
+                "1/4 모델이면 1/4). 하중과 형상이 대칭일 때만 맞는 방법입니다."
+            )
+        )
     if harmonic is not None:
         notes[:0] = _harmonic_notes(project, result)
 

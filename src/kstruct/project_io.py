@@ -117,6 +117,7 @@ def to_document(project: Project) -> dict:
                 "faces": _refs(f.faces),
                 "displacement": list(f.displacement),
                 "stiffness": f.stiffness,
+                "symmetry": f.symmetry,
             }
             for f in project.fixtures
         ],
@@ -297,6 +298,7 @@ def from_document(doc: dict, shapes: dict) -> Project:
             _unrefs(f["faces"]),
             tuple(None if d is None else float(d) for d in f.get("displacement", [None] * 3)),
             float(f.get("stiffness", 0.0)),
+            bool(f.get("symmetry", False)),
         )
         for f in doc["fixtures"]
     ]

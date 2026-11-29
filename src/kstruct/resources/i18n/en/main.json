@@ -292,5 +292,21 @@
  "기준: {title}": "Reference: {title}",
  "차이 (지금 − 기준): {title}": "Difference (now − reference): {title}",
  "색으로 본 차이: 최대 {d:.4g} {unit}": "Difference shown in colour: largest {d:.4g} {unit}",
- "<b>차이 없음</b>: 두 결과가 같습니다(최대 차이 0).": "<b>No difference</b>: the two results are the same (largest difference 0)."
+ "<b>차이 없음</b>: 두 결과가 같습니다(최대 차이 0).": "<b>No difference</b>: the two results are the same (largest difference 0).",
+ "대칭면 (미끄럼 지지): {faces}": "Plane of symmetry (roller): {faces}",
+ "대칭면을 지정해 부품의 일부만 계산했습니다. 응력·변형·안전율은 전체 부품과 같지만, 반력과 하중 합은 계산한 부분만의 값입니다(반 모델이면 전체의 1/2, 1/4 모델이면 1/4). 하중과 형상이 대칭일 때만 맞는 방법입니다.": "Planes of symmetry are set, so only part of the component was computed. Stresses, deflections and safety factors are those of the whole part, but reactions and load sums are for the computed part only (1/2 of the whole for a half model, 1/4 for a quarter model). This holds only when loads and shape are symmetric.",
+ "선택한 평면을 대칭면으로": "Make the selected planes planes of symmetry",
+ "3D 화면에서 대칭면(잘린 평면)을 먼저 고르세요.": "First select the plane(s) of symmetry (the cut faces) in the 3D view.",
+ "대칭면은 평면이어야 합니다.": "A plane of symmetry must be a flat face.",
+ "조건 묶음 저장…": "Save template…",
+ "조건 묶음 불러오기…": "Apply template…",
+ "저장할 고정이나 하중이 없습니다.": "There are no fixtures or loads to save.",
+ "조건 묶음 저장": "Save template",
+ "묶음 이름 (예: 볼트 구멍 고정)": "Template name (e.g. bolt holes fixed)",
+ "조건 묶음 '{name}'을 저장했습니다.": "Saved template '{name}'.",
+ "조건 묶음 불러오기": "Apply template",
+ "이 모델에 넣을 묶음": "Template to put on this model",
+ "'{name}': 고정 {f}개, 하중 {n}개를 넣었습니다.": "'{name}': added {f} fixture(s) and {n} load(s).",
+ " 맞는 면을 찾지 못한 {m}개는 뺐습니다.": " {m} item(s) found no matching face and were left out.",
+ "자중 (중력 −Z)": "Self-weight (gravity −Z)"
 }

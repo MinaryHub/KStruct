@@ -671,6 +671,15 @@ class _FaceListStep(StepPanel):
         self._remove()
 
 
+def _template_row(app: MainWindow) -> QWidget:
+    """Save the fixtures and loads as a template / put a template on this model."""
+    save = QPushButton(tr("조건 묶음 저장…"))
+    save.clicked.connect(app.save_template)
+    use = QPushButton(tr("조건 묶음 불러오기…"))
+    use.clicked.connect(app.choose_template)
+    return with_help(_row(save, use), "fixture.template")
+
+
 class FixtureStep(_FaceListStep):
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("3. 고정"), "step.fixture")
@@ -686,9 +695,32 @@ class FixtureStep(_FaceListStep):
         self.add_btn = _primary(QPushButton(tr("선택한 면을 고정")))
         self.add_btn.clicked.connect(self._add)
         self.add(self.add_btn)
+        self.symmetry_btn = QPushButton(tr("선택한 평면을 대칭면으로"))
+        self.symmetry_btn.clicked.connect(self._add_symmetry)
+        self.add(with_help(self.symmetry_btn, "fixture.symmetry"))
+        self.add(_template_row(app))
         self.finish_layout()
         self._build_bolt_box()
         self._kind_changed()
+
+    def _add_symmetry(self) -> None:
+        """A plane of symmetry: the faces may slide in their plane but not move through
+        it (a roller), flagged so the summary explains what the results then mean."""
+        refs = self.app.viewer.selection
+        if not refs:
+            self.app.warn(tr("3D 화면에서 대칭면(잘린 평면)을 먼저 고르세요."))
+            return
+        project = self.app.project
+        if any(
+            outward_normal(faces_of(project.part(r.part_id).shape)[r.face_index]) is None
+            for r in refs
+        ):
+            self.app.warn(tr("대칭면은 평면이어야 합니다."))
+            return
+        project.fixtures.append(Fixture(FixtureKind.ROLLER, list(refs), symmetry=True))
+        self.app.viewer.clear_selection()
+        self.changed.emit()
+        self.refresh()
 
     def _build_value_box(self) -> None:
         """Inputs of the two fixtures that carry a value: the movement of a prescribed
@@ -998,6 +1030,7 @@ class LoadStep(_FaceListStep):
         self.add_btn = _primary(QPushButton(tr("하중 추가")))
         self.add_btn.clicked.connect(self._add)
         self.add(self.add_btn)
+        self.add(_template_row(app))
         self.finish_layout()
         self._shown_system = None
         self._kind_changed()

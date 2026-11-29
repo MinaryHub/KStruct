@@ -71,6 +71,7 @@ class Fixture:
     displacement: tuple[float | None, float | None, float | None] = (None, None, None)
     # ELASTIC: total spring stiffness of the faces in the normal direction (N/mm)
     stiffness: float = 0.0
+    symmetry: bool = False  # ROLLER on a plane of symmetry (results are for part of it)
 
 
 class LoadKind(Enum):
