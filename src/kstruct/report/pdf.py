@@ -264,7 +264,9 @@ def _static_html(
     )
     if result.harmonic is not None:
         method, harmonic, kind = _harmonic_html(result, us)
+    advice = _list(summary.advice)
     body = f"""
+{f"<p><b>{tr('개선 방법')}</b></p><ul>{advice}</ul>" if summary.advice else ""}
 {f"<p><b>{tr('참고')}</b></p><ul>{notes}</ul>" if notes else ""}
 {_cases_html(project, overview, us)}
 {harmonic}

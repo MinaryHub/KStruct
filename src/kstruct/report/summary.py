@@ -68,6 +68,15 @@ class PartSummary:
     fatigue_verdict: Verdict | None = None
     fatigue_excludes_singularity: bool = False  # fatigue values taken outside the zone
     plastic_strain: float | None = None  # nonlinear run with yielding: governing peeq
+    weakest_node: int = -1  # node of min_fos
+    hotspot_node: int | None = None  # node of hotspot_fos
+
+    @property
+    def governing_node(self) -> int:
+        """Node the governing safety factor belongs to."""
+        if self.hotspot_fos is not None and self.ductile:
+            return self.hotspot_node
+        return self.weakest_node
 
     @property
     def governing_fos(self) -> float:
@@ -93,6 +102,7 @@ class Summary:
     fatigue: object | None = None  # fem.fatigue.FatigueResult
     bolts: list = field(default_factory=list)  # fem.bolts.BoltResult
     governing_fos: float = 0.0  # the number in the headline
+    advice: list[str] = field(default_factory=list)  # what to change (report/advice.py)
 
 
 def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
@@ -137,6 +147,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             verdict=verdict(float(fos[weakest]), target),
             max_disp=float(disp[nodes].max()),
             at_fixture=bool(np.isin(peak, fixture_nodes)),
+            weakest_node=int(weakest),
         )
         zone = singular.zone(mesh, pid)
         outside = nodes[~zone[nodes]]
@@ -145,6 +156,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             if kind != NONE:
                 hot = float(demand[outside].max())
                 hot_fos = float(fos[outside].min())
+                part.hotspot_node = int(outside[int(np.argmin(fos[outside]))])
                 part.singular_kind = KIND_NAMES[kind]
                 part.hotspot_stress = hot
                 part.hotspot_fos = hot_fos
@@ -438,6 +450,10 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
     )
     if nonlinear is not None:
         _judge_nonlinear(summary, project, result, singular, us)
+    else:
+        from kstruct.report.advice import design_advice
+
+        summary.advice = design_advice(project, result, summary)
     return summary
 
 

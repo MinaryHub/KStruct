@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import sys
@@ -2189,6 +2190,11 @@ class MainWindow(QMainWindow):
                         tref=self.project.reference_temperature,
                     )
                 )
+        advice = getattr(s, "advice", None)
+        if advice:
+            lines.append(
+                tr("<b>개선 방법</b>") + "".join(f"<br>&nbsp;• {html.escape(a)}" for a in advice)
+            )
         for note in s.notes:
             lines.append(f"<span style='color:{self.theme.warn}'>※ {note}</span>")
         panel.summary.setText("<br><br>".join(lines))
