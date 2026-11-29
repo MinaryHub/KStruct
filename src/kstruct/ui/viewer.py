@@ -183,6 +183,9 @@ class ModelViewer(QWidget):
         button.setMenu(views)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         strip.addWidget(button)
+        # (here rather than in the window's tool bar, which overflowed at 1280 px on Windows)
+        self.fit_action = act(tr("화면 맞춤"), self.fit, "view.fit", "F")
+        strip.addAction(self.fit_action)
         self.see_through_action = act(
             tr("반투명"), self.set_see_through, "view.see_through", checkable=True
         )
