@@ -84,6 +84,17 @@ def set_theme(name: str) -> None:
     save_prefs(prefs)
 
 
+def colorblind() -> bool:
+    """Colour maps that stay readable with red-green colour blindness (result view)."""
+    return bool(load_prefs().get("colorblind", False))
+
+
+def set_colorblind(on: bool) -> None:
+    prefs = load_prefs()
+    prefs["colorblind"] = bool(on)
+    save_prefs(prefs)
+
+
 def language() -> str:
     """'ko' or 'en' (applied at start-up; changing it needs a restart)."""
     from kstruct.i18n import DEFAULT, LANGUAGES

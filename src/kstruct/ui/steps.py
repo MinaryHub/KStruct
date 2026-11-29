@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -1781,7 +1782,12 @@ FIELD_LABELS = [
     ("uz", N_("변형량 Z")),
     ("p1", N_("최대 주응력 (인장)")),
 ]
-SCALE_LABELS = [("auto", N_("자동 확대")), ("true", N_("실제 크기")), ("none", N_("변형 안 보기"))]
+SCALE_LABELS = [
+    ("auto", N_("자동 확대")),
+    ("true", N_("실제 크기")),
+    ("custom", N_("배율 직접")),
+    ("none", N_("변형 안 보기")),
+]
 
 
 class ResultStep(StepPanel):
@@ -1812,13 +1818,22 @@ class ResultStep(StepPanel):
         self.field = QComboBox()
         for key, label in FIELD_LABELS:
             self.field.addItem(tr(label), key)
-        self.field.currentIndexChanged.connect(app.show_result)
+        self.field.currentIndexChanged.connect(self._field_changed)
         form.addRow(tr("보기"), with_help(self.field, "result.field"))
         self.scale = QComboBox()
         for key, label in SCALE_LABELS:
             self.scale.addItem(tr(label), key)
-        self.scale.currentIndexChanged.connect(app.show_result)
+        self.scale.currentIndexChanged.connect(self._scale_changed)
         form.addRow(tr("변형"), with_help(self.scale, "result.scale"))
+        self.scale_factor = QDoubleSpinBox()
+        self.scale_factor.setRange(0.1, 1e7)
+        self.scale_factor.setDecimals(1)
+        self.scale_factor.setPrefix("× ")
+        self.scale_factor.setValue(100.0)
+        self.scale_factor.valueChanged.connect(lambda _v: app.show_result())
+        self.scale_factor_row = with_help(self.scale_factor, "result.scale")
+        form.addRow("", self.scale_factor_row)
+        self.scale_factor_row.setVisible(False)
         self.mode = QComboBox()
         self.mode.currentIndexChanged.connect(app.show_result)
         self.mode_label = QLabel(tr("진동 모드"))
@@ -1826,9 +1841,33 @@ class ResultStep(StepPanel):
         form.addRow(self.mode_label, self.mode_box)
         self.scale_note = _hint("")
         form.addRow("", self.scale_note)
+        # the finer display settings fold away: the verdict and its reasons come first
+        more = QFormLayout()
         self.animate = QCheckBox(tr("움직임 보기 (애니메이션)"))
         self.animate.toggled.connect(app.viewer.set_animated)
-        form.addRow("", self.animate)
+        more.addRow("", self.animate)
+        self.markers = QCheckBox(tr("최대·최소 위치 표시"))
+        self.markers.setChecked(True)
+        self.markers.toggled.connect(lambda _on: app.show_result())
+        more.addRow("", with_help(self.markers, "result.markers"))
+        self.range_manual = QCheckBox(tr("색 범위 직접 정하기"))
+        self.range_manual.toggled.connect(self._range_toggled)
+        more.addRow("", with_help(self.range_manual, "result.range"))
+        self.range_min, self.range_max = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin in (self.range_min, self.range_max):
+            spin.setRange(-1e12, 1e12)
+            spin.setDecimals(3)
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(lambda _v: app.show_result())
+        self.range_row = _row(
+            QLabel(tr("최소")), self.range_min, QLabel(tr("최대")), self.range_max
+        )
+        more.addRow("", self.range_row)
+        self.range_row.setVisible(False)
+        self.colorblind = QCheckBox(tr("색각 이상에도 잘 보이는 색"))
+        self.colorblind.setChecked(app.viewer.colorblind)
+        self.colorblind.toggled.connect(app.set_colorblind)
+        more.addRow("", with_help(self.colorblind, "result.colorblind"))
         self.clip = QCheckBox(tr("단면 보기 (안쪽 값)"))
         self.clip.toggled.connect(self._clip_changed)
         self.clip_axis = QComboBox()
@@ -1839,13 +1878,24 @@ class ResultStep(StepPanel):
         self.clip_pos.setRange(1, 99)
         self.clip_pos.setValue(50)
         self.clip_pos.valueChanged.connect(lambda _v: app.show_result())
-        form.addRow("", with_help(self.clip, "result.clip"))
+        more.addRow("", with_help(self.clip, "result.clip"))
         self.clip_row = _row(self.clip_axis, self.clip_pos)
-        form.addRow("", self.clip_row)
+        more.addRow("", self.clip_row)
         self.clip_row.setVisible(False)
         box = QWidget()
         box.setLayout(form)
         self.add(box)
+        self.more_toggle = QToolButton()
+        self.more_toggle.setText(tr("표시 설정 더 보기"))
+        self.more_toggle.setCheckable(True)
+        self.more_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.more_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.more_toggle.toggled.connect(self._more_toggled)
+        self.add(with_help(self.more_toggle, "result.display"))
+        self.more = QWidget()
+        self.more.setLayout(more)
+        self.more.setVisible(False)
+        self.add(self.more)
 
         self.summary = QLabel()
         self.summary.setWordWrap(True)
@@ -1853,6 +1903,27 @@ class ResultStep(StepPanel):
         self.add(self.summary)
         self.probe = _hint(tr("결과 위를 클릭하면 그 위치의 값을 보여줍니다."))
         self.add(self.probe)
+
+        # is the mesh fine enough? (solve once more on the next finer one and compare)
+        self.mesh_check = QPushButton(tr("메시 확인 (한 단계 세밀하게 다시 풀어 비교)"))
+        self.mesh_check.clicked.connect(app.check_mesh)
+        self.mesh_check_box = with_help(self.mesh_check, "result.mesh_check")
+        self.add(self.mesh_check_box)
+        self.mesh_check_text = _hint("")
+        self.mesh_check_text.setTextFormat(Qt.TextFormat.RichText)
+        self.add(self.mesh_check_text)
+
+        # what if the part were made of another material (no new analysis when exact)
+        self.trial_box = QGroupBox(tr("재료 바꿔 보기"))
+        trial = QVBoxLayout(self.trial_box)
+        self.trial_material = QComboBox()
+        trial.addWidget(with_help(self.trial_material, "result.material_trial"))
+        self.trial_run = QPushButton(tr("이 재료로 판정해 보기"))
+        self.trial_run.clicked.connect(lambda: app.try_material(self.trial_material.currentData()))
+        self.trial_keep = QPushButton(tr("이 재료로 확정"))
+        self.trial_keep.clicked.connect(app.keep_trial_material)
+        trial.addWidget(_row(self.trial_run, self.trial_keep))
+        self.add(self.trial_box)
 
         buttons = QHBoxLayout()
         report = _primary(QPushButton(tr("보고서 저장 (PDF)")))
@@ -1915,7 +1986,54 @@ class ResultStep(StepPanel):
         self.mode.setCurrentIndex(min(current, len(frequencies) - 1))
         self.mode.blockSignals(False)
 
+    def _more_toggled(self, on: bool) -> None:
+        self.more.setVisible(on)
+        self.more_toggle.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+
+    def _field_changed(self) -> None:
+        # a typed colour range belongs to the field it was typed for
+        if self.range_manual.isChecked():
+            self.range_manual.blockSignals(True)
+            self.range_manual.setChecked(False)
+            self.range_manual.blockSignals(False)
+            self.range_row.setVisible(False)
+        self.app.show_result()
+
+    def _scale_changed(self) -> None:
+        custom = self.scale.currentData() == "custom"
+        if custom and not self.scale_factor_row.isVisible():
+            # start from what the automatic scale showed
+            auto = self.app.deformation_scale("auto")
+            if auto > 0:
+                self.scale_factor.blockSignals(True)
+                self.scale_factor.setValue(float(f"{auto:.2g}"))
+                self.scale_factor.blockSignals(False)
+        self.scale_factor_row.setVisible(custom)
+        self.app.show_result()
+
+    def _range_toggled(self, on: bool) -> None:
+        if on:
+            self.more_toggle.setChecked(True)
+        self.range_row.setVisible(on)
+        self.app.show_result()
+
+    def manual_range(self) -> tuple[float, float] | None:
+        """(min, max) of the colour scale typed by the user, in display units."""
+        if not self.range_manual.isChecked():
+            return None
+        lo, hi = self.range_min.value(), self.range_max.value()
+        return (lo, hi) if hi > lo else None
+
+    def show_range(self, lo: float, hi: float) -> None:
+        """Put the automatic colour range into the boxes (as the starting point)."""
+        for spin, v in ((self.range_min, lo), (self.range_max, hi)):
+            spin.blockSignals(True)
+            spin.setValue(v)
+            spin.blockSignals(False)
+
     def _clip_changed(self, on: bool) -> None:
+        if on:
+            self.more_toggle.setChecked(True)  # the section controls are in there
         self.clip_row.setVisible(on)
         self.animate.setEnabled(not on)
         if on:

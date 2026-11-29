@@ -494,3 +494,31 @@ def solve_cases(
 
         results.append(solve_static(with_case(project, i), mesh, materials, sub, shared=shared))
     return results
+
+
+def envelope(results: list[StaticResult]) -> StaticResult:
+    """The worst of several load cases at every node: the stress state of the case with
+    the lowest safety factor there (the highest von Mises stress for ductile parts) and
+    the largest displacement. Reactions, bolt forces and contact states belong to single
+    cases and are left out."""
+    first = results[0]
+    fos = np.stack([r.safety_factor for r in results])  # (cases, N)
+    weakest = np.argmin(fos, axis=0)
+    # where every case is capped (FOS_CAP, next to no stress) the factors tie: take the
+    # most stressed case there, not simply the first
+    capped = fos.min(axis=0) >= FOS_CAP
+    if capped.any():
+        vm = np.stack([r.von_mises for r in results])
+        weakest[capped] = np.argmax(vm[:, capped], axis=0)
+    nodes = np.arange(first.mesh.n_nodes)
+    stress = np.stack([r.stress for r in results])[weakest, nodes]
+    disp = np.stack([r.displacement for r in results])
+    largest = np.argmax(np.linalg.norm(disp, axis=2), axis=0)
+    return StaticResult(
+        mesh=first.mesh,
+        materials=first.materials,
+        displacement=disp[largest, nodes],
+        stress=stress,
+        reactions=[np.zeros(3) for _ in first.reactions],
+        applied_load=np.zeros(3),
+    )

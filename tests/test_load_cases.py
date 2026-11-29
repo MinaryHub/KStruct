@@ -172,3 +172,42 @@ def test_report_has_a_case_table():
     # a single case keeps the old layout
     html1 = build_html(project, results[0], summaries[0], [], {0: STEEL}, None)
     assert "하중 케이스 비교" not in html1
+
+
+def test_envelope_takes_the_worst_case_at_every_node():
+    """Two load cases bending a cantilever up and sideways: the envelope has, node by
+    node, the larger von Mises stress, the lower safety factor and the larger
+    displacement of the two."""
+    from kstruct.fem import generate_mesh
+    from kstruct.fem.static import envelope, solve_cases
+    from kstruct.geometry.face_info import face_at
+    from kstruct.geometry.samples import _box
+    from kstruct.model import (
+        FaceRef,
+        Fixture,
+        FixtureKind,
+        Load,
+        LoadCase,
+        LoadKind,
+        Material,
+        Part,
+        Project,
+    )
+
+    steel = Material("s", "s", "steel", 210_000.0, 0.3, 7.85e-9, 235.0, 360.0)
+    shape = _box(0, 0, 0, 60, 10, 10)
+    tip = [FaceRef(0, face_at(shape, (60, 5, 5)))]
+    project = Project(parts=[Part(0, "bar", shape, "s")])
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(shape, (0, 5, 5)))])]
+    project.cases = [
+        LoadCase("up", [Load(LoadKind.FORCE, tip, vector=(0, 0, 300.0))]),
+        LoadCase("side", [Load(LoadKind.FORCE, tip, vector=(0, 500.0, 0))]),
+    ]
+    mesh = generate_mesh(project, "coarse")
+    a, b = solve_cases(project, mesh, {0: steel})
+    env = envelope([a, b])
+    assert np.allclose(env.von_mises, np.maximum(a.von_mises, b.von_mises))
+    assert np.allclose(env.safety_factor, np.minimum(a.safety_factor, b.safety_factor))
+    assert np.allclose(
+        env.displacement_magnitude, np.maximum(a.displacement_magnitude, b.displacement_magnitude)
+    )

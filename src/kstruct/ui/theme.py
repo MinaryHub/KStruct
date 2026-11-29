@@ -160,6 +160,13 @@ QToolBar QToolButton:hover {{ background: {t.raised}; }}
 QToolBar QToolButton:pressed {{ background: {t.border}; }}
 QToolBar QToolButton::menu-indicator {{ image: none; }}
 QToolBar QToolButton:checked {{ background: {t.raised}; color: {t.accent}; font-weight: 700; }}
+/* guided tour (ui/tour.py) */
+QFrame#tourCard {{
+    background: {t.surface}; border: 1px solid {t.accent}; border-radius: 10px;
+}}
+QFrame#tourHighlight {{
+    background: transparent; border: 3px solid {t.accent}; border-radius: 8px;
+}}
 /* the slim bar above the 3D view */
 QToolBar#viewStrip {{ padding: 1px 8px; }}
 QToolBar#viewStrip QToolButton {{ padding: 3px 8px; }}
