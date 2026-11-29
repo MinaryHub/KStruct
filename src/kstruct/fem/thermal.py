@@ -371,6 +371,7 @@ def _march(assemble, C, project: Project, duration: float, nonlinear: bool, repo
     every = max(TRANSIENT_STEPS // TRANSIENT_FRAMES, 1)
     times, history = [0.0], [T.copy()]
     solver = None
+    factored = None  # (free DOFs, solver) of the last factorization
     fixed, films = np.zeros(n, dtype=bool), []
     for step in range(1, TRANSIENT_STEPS + 1):
         report(
@@ -381,15 +382,55 @@ def _march(assemble, C, project: Project, duration: float, nonlinear: bool, repo
             Kp, f, fixed, T_fix, films = assemble(T if nonlinear else None)
             A = (Kp + C / dt).tocsr()
             free = np.flatnonzero(~fixed)
-            solver = make_solver(A[free][:, free].tocsr(), np.ones((len(free), 1)))
+            A_ff = A[free][:, free].tocsr()
+            solver = "direct"
         T_next = T_fix.copy()
         rhs = f + C @ T / dt - A @ T_fix
-        T_next[free] = solver(rhs[free])
+        b = rhs[free]
+        x = None
+        if nonlinear and factored is not None and np.array_equal(factored[0], free):
+            # Radiation / k(T) change the matrix a little from step to step: the last
+            # factorization preconditions CG on the new one (a few back-substitutions)
+            # instead of a factorization per step (60 of them were 9 of 10 s).
+            x = _pcg(A_ff, b, factored[1], T[free])
+        if x is None:
+            factored = (free, make_solver(A_ff, np.ones((len(free), 1))))
+            x = factored[1](b)
+        T_next[free] = x
         T = T_next
         if step % every == 0 or step == TRANSIENT_STEPS:
             times.append(step * dt)
             history.append(T.copy())
     return T, fixed, films, np.array(times), np.array(history)
+
+
+TRANSIENT_CG_TOL = 1e-12  # relative residual of a step solved with an older factorization
+TRANSIENT_CG_MAX = 8  # CG iterations before the step matrix is factorized afresh
+
+
+def _pcg(A: sp.csr_matrix, b: np.ndarray, precondition, x0: np.ndarray) -> np.ndarray | None:
+    """Preconditioned conjugate gradients to TRANSIENT_CG_TOL; None if that takes more
+    than TRANSIENT_CG_MAX iterations (the preconditioner is too stale)."""
+    x = x0.copy()
+    r = b - A @ x
+    target = TRANSIENT_CG_TOL * max(np.linalg.norm(b), 1e-300)
+    if np.linalg.norm(r) <= target:
+        return x
+    z = precondition(r)
+    p = z.copy()
+    rz = r @ z
+    for _ in range(TRANSIENT_CG_MAX):
+        Ap = A @ p
+        a = rz / (p @ Ap)
+        x += a * p
+        r -= a * Ap
+        if np.linalg.norm(r) <= target:
+            return x
+        z = precondition(r)
+        rz_new = r @ z
+        p = z + (rz_new / rz) * p
+        rz = rz_new
+    return None
 
 
 def _nodal_flux(mesh: FEMesh, k: np.ndarray, T: np.ndarray) -> np.ndarray:
