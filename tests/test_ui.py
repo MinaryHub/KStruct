@@ -510,7 +510,7 @@ def test_multi_case_strength_run(qtbot):
     assert len(window.case_results) == 2 and window.overview is not None
     assert window.overview.worst == 1 and window.project.active_case == 1  # heavy governs
     panel = window.panels[mw.STEP_RESULT]
-    assert panel.case.count() == 2 and panel.case.currentIndex() == 1
+    assert panel.case.count() == 3 and panel.case.currentIndex() == 1  # + the envelope
     assert "가장 불리" in panel.case.itemText(1)
     assert "2개 케이스 중 가장 불리한 것: 무거움" in panel.summary.text()
     heavy = window.summary.governing_fos
