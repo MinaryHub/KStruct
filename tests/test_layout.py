@@ -76,6 +76,9 @@ def _clipped(panel) -> list[str]:
 
 def test_nothing_is_cut_off_at_1280x720(qtbot, language):
     window = _solved_window(qtbot)
+    if window.width() < WIDTH:  # e.g. a CI desktop of 1024x768: the window cannot be 1280
+        window.viewer.shutdown()
+        pytest.skip(f"screen narrower than {WIDTH} px (window is {window.width()} px)")
     problems = []
     for step, panel in enumerate(window.panels):
         window._go(step)

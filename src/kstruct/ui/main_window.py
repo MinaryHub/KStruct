@@ -461,8 +461,6 @@ class MainWindow(QMainWindow):
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         self.recent_button.setMenu(self.recent_menu)
         bar.addWidget(self.recent_button)
-        bar.addSeparator()
-        action(tr("화면 맞춤"), self.viewer.fit, "view.fit", "F", "fit")
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
