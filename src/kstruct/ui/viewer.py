@@ -69,6 +69,16 @@ _TET10_SUBTETS = [
 ]
 
 
+# colour maps readable with red-green colour blindness (prefs.colorblind)
+COLORBLIND_MAPS = {
+    "turbo": "cividis",
+    "inferno": "cividis",
+    "magma": "cividis",
+    "YlOrRd": "cividis",
+    "RdYlGn": "RdYlBu",
+}
+
+
 @dataclass
 class ResultField:
     values: np.ndarray  # (N,) per node
@@ -76,6 +86,7 @@ class ResultField:
     cmap: str = "turbo"
     clim: tuple[float, float] | None = None
     unit: str = ""
+    extreme: str = "max"  # which end to mark: "max", "min", "both" or "none"
 
 
 class ModelViewer(QWidget):
@@ -123,6 +134,8 @@ class ModelViewer(QWidget):
         self._result_tree: cKDTree | None = None
         self._result_field: ResultField | None = None
         self._probe_actor = None
+        self.colorblind = False  # use COLORBLIND_MAPS for results
+        self.markers: list = []  # (label, position, value) shown on the current result
         self._selection_enabled = True
         self._press_pos: tuple[int, int] | None = None
         self._right_pos: tuple[int, int] | None = None
@@ -558,9 +571,11 @@ class ModelViewer(QWidget):
         scale: float,
         symmetric: bool = False,
         clip: tuple | None = None,
+        markers: bool = True,
     ):
         """clip: (normal, origin) keeps the half of the model on the normal's side and
-        shows the interior values on the cut face (no deformation animation)."""
+        shows the interior values on the cut face (no deformation animation).
+        markers: label where the field is largest / smallest (field.extreme)."""
         self.clear_result(render=False)
         points = mesh.nodes + scale * displacement
         if clip is not None:
@@ -580,10 +595,11 @@ class ModelViewer(QWidget):
             self._anim_delta = np.array(surf.points) - self._anim_base
         self._anim_symmetric = symmetric
         self._anim_phase = 0.0
+        cmap = COLORBLIND_MAPS.get(field.cmap, field.cmap) if self.colorblind else field.cmap
         self._result_actor = self.plotter.add_mesh(
             surf,
             scalars="value",
-            cmap=field.cmap,
+            cmap=cmap,
             clim=field.clim,
             smooth_shading=True,
             scalar_bar_args={
@@ -610,12 +626,49 @@ class ModelViewer(QWidget):
         self._result_points = boundary
         self._result_tree = cKDTree(points[boundary])
         self._result_field = field
+        if markers and field.extreme != "none":
+            if clip is not None:  # what is on screen: the kept half and its cut face
+                where, values = np.asarray(surf.points), np.asarray(surf.point_data["value"])
+            else:  # nodal values (the subdivided surface can overshoot them)
+                where, values = points[boundary], field.values[boundary]
+            self._add_extremes(where, values, field)
         self._apply_visibility()
         for actor in self._overlay:
             actor.SetVisibility(False)
         if self._animated and self._anim_surface is not None:
             self._anim_timer.start()
         self.plotter.render()
+
+    def extremes(self, where: np.ndarray, values: np.ndarray, field: ResultField) -> list:
+        """[(label, position, value)] of the marked ends of the field."""
+        out = []
+        if len(values) == 0:
+            return out
+        if field.extreme in ("max", "both"):
+            i = int(np.argmax(values))
+            out.append((tr("최대"), where[i], float(values[i])))
+        if field.extreme in ("min", "both"):
+            i = int(np.argmin(values))
+            out.append((tr("최소"), where[i], float(values[i])))
+        return out
+
+    def _add_extremes(self, where: np.ndarray, values: np.ndarray, field: ResultField) -> None:
+        marks = self.extremes(where, values, field)
+        self.markers = marks
+        if not marks:
+            return
+        actor = self.plotter.add_point_labels(
+            [m[1] for m in marks],
+            [f"{label} {value:.4g} {field.unit}".rstrip() for label, _, value in marks],
+            point_size=14,
+            point_color=self._theme.viewer_text,
+            font_size=13,
+            shape_opacity=0.8,
+            always_visible=True,
+            pickable=False,
+        )
+        _label_font(actor)
+        self._result_extras.append(actor)
 
     def shutdown(self) -> None:
         """Release the OpenGL render window (the main window is closing).
@@ -662,6 +715,7 @@ class ModelViewer(QWidget):
             self.plotter.remove_actor(self._probe_actor)
             self._probe_actor = None
         self._result_field = None
+        self.markers = []
         self._apply_visibility()
         for actor in self._overlay:
             actor.SetVisibility(True)
@@ -897,6 +951,18 @@ def section_surface(
     grid.point_data["value"] = values
     clipped = grid.clip(normal=normal, origin=origin, invert=False)
     return clipped.extract_surface(algorithm="dataset_surface")
+
+
+def _label_font(actor) -> None:
+    """Point labels (add_point_labels) in the bundled font: VTK's own has no Hangul."""
+    font = str(resources.files("kstruct.resources").joinpath("fonts/NotoSansKR.ttf"))
+    try:
+        hierarchy = actor.GetMapper().GetInputAlgorithm()
+        prop = hierarchy.GetTextProperty()
+        prop.SetFontFamily(VTK_FONT_FILE)
+        prop.SetFontFile(font)
+    except AttributeError:  # another pyvista layout: keep its font
+        pass
 
 
 def _use_korean_font(scalar_bar) -> None:

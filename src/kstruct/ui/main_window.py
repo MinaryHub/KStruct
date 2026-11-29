@@ -34,13 +34,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from kstruct import diagnose, i18n, standards
+from kstruct import diagnose, i18n, meshcheck, standards, whatif
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
 from kstruct.fem.buckling import BucklingResult, solve_buckling
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.modal import ModalResult, solve_modal
 from kstruct.fem.nonlinear import unsupported as nonlinear_unsupported
-from kstruct.fem.static import StaticResult, solve_cases
+from kstruct.fem.static import StaticResult, envelope, solve_cases, solve_static
 from kstruct.fem.thermal import ThermalResult, solve_thermal
 from kstruct.geometry import GeometryImportError, load_cad
 from kstruct.geometry.contacts import find_touching_faces
@@ -129,6 +129,19 @@ STEP_NAMES = [
     N_("7. 결과"),
 ]
 THERMAL_FIELDS = [("temp", N_("온도")), ("flux", N_("열 흐름 (열유속)"))]
+# shown in the status bar when a step is opened and its input is still missing
+NEXT_HINTS = {
+    1: N_("다음에 할 일: 부품마다 재료를 고르세요."),
+    2: N_(
+        "다음에 할 일: 3D 화면에서 붙잡힌 면(볼트 구멍·바닥 등)을 클릭하고 "
+        "'선택한 면을 고정'을 누르세요."
+    ),
+    3: N_("다음에 할 일: 힘을 받는 면을 클릭하고 종류·크기·방향을 정한 뒤 '하중 추가'를 누르세요."),
+    4: N_(
+        "다음에 할 일: '메시 만들기'를 누르세요. 바로 6단계로 가도 메시는 자동으로 만들어집니다."
+    ),
+    5: N_("다음에 할 일: 확인 목록이 모두 ✔이면 '해석 시작'(F5)을 누르세요."),
+}
 STEP_KEYS = [
     "step.open",
     "step.material",
@@ -188,6 +201,10 @@ class MainWindow(QMainWindow):
         self.overview: CaseOverview | None = None
         # key numbers of the previous strength run, for the "compared with last time" line
         self.previous: dict | None = None
+        self._trial_material: str | None = None  # material the result now shows, if tried
+        self._envelope: tuple | None = None  # (result, summary) of the worst-of-all-cases view
+        self._mesh_check_line: str | None = None  # outcome of the last mesh check
+        self.showing_envelope = False
         self._solved_quality: str | None = None  # mesh preset the current result used
         self._dirty = False  # unsaved changes (drives autosave and the close prompt)
         self.ask_before_close = True  # tests switch the "save changes?" prompt off
@@ -209,6 +226,7 @@ class MainWindow(QMainWindow):
             app.setWindowIcon(self.windowIcon())
         self.viewer = ModelViewer()
         self.viewer.apply_theme(self.theme)
+        self.viewer.colorblind = prefs.colorblind()
         self.viewer.selection_changed.connect(self._selection_changed)
         self.viewer.probed.connect(lambda text: self.panels[STEP_RESULT].probe.setText(text))
         self.viewer.notice.connect(lambda text: self.statusBar().showMessage(text, 8000))
@@ -348,6 +366,12 @@ class MainWindow(QMainWindow):
         formats = QLabel(tr("STEP · IGES · STL · OBJ · FBX · glTF · 3MF 파일을 열 수 있습니다."))
         formats.setProperty("role", "hint")
         box.addWidget(formats)
+
+        tour = QPushButton(tr("처음이라면: 1분 둘러보기"))
+        tour.setFlat(True)
+        tour.setCursor(Qt.CursorShape.PointingHandCursor)
+        tour.clicked.connect(self.start_tour)
+        box.addWidget(tour)
 
         box.addSpacing(10)
         section = QLabel(tr("예제로 시작하기"))
@@ -511,6 +535,7 @@ class MainWindow(QMainWindow):
         info_menu.addAction(tr("KStruct 정보"), lambda: AboutDialog(self).exec())
         info_menu.addAction(tr("사용 안내"), lambda: HelpDialog("help.mode", self).exec())
         info_menu.addAction(tr("단축키 목록"), self.show_shortcuts)
+        info_menu.addAction(tr("둘러보기 (화면 안내)"), self.start_tour)
         info_menu.addAction(tr("업데이트 확인…"), self.show_update)
         info_menu.addSeparator()
         info_menu.addAction(tr("오류 신고 (GitHub 이슈)"), lambda: open_contact(self))
@@ -525,6 +550,64 @@ class MainWindow(QMainWindow):
             item.setChecked(code == prefs.language())
         self.info_button.setMenu(info_menu)
         bar.addWidget(self.info_button)
+
+    def start_tour(self) -> None:
+        """A one-minute guided tour of the window (opens the sample bracket first when
+        nothing is open, so there is something to point at)."""
+        from kstruct.ui.tour import Tour
+
+        if self.project is None:
+            self.open_sample("bracket")
+        if self.project is None:
+            return
+        self._go(STEP_OPEN)
+        steps_ = [
+            (
+                lambda: self.nav,
+                tr("1~7단계"),
+                tr(
+                    "위쪽의 단계를 차례로 따라가면 됩니다. 입력이 끝난 단계에는 체크가 붙고, "
+                    "단계 이름을 눌러 언제든 돌아갈 수 있습니다 (Alt+1~7)."
+                ),
+            ),
+            (
+                lambda: self.stack,
+                tr("입력 패널"),
+                tr(
+                    "지금 단계의 입력을 여기서 합니다. 항목 옆의 ? 를 누르면 쉬운 설명이 "
+                    "나오고, 아래 상태 표시줄이 다음에 할 일을 알려 줍니다."
+                ),
+            ),
+            (
+                lambda: self.viewer.strip,
+                tr("3D 화면"),
+                tr(
+                    "왼쪽 끌기로 돌리고, 휠로 확대하고, 면을 클릭해 고릅니다. 위쪽 막대에 "
+                    "보는 방향(0·1·3·7 키), 반투명, 여러 면을 한 번에 고르는 도구가 있습니다. "
+                    "부품을 오른쪽 클릭하면 그 부품만 볼 수 있습니다."
+                ),
+            ),
+            (
+                lambda: self.next_btn,
+                tr("다음 단계"),
+                tr(
+                    "입력이 끝나면 '다음 단계'를 누르세요. 6단계에서 해석을 시작하면 "
+                    "7단계에 판정과 색 지도가 나옵니다."
+                ),
+            ),
+            (
+                lambda: self.info_button,
+                tr("도움말과 저장"),
+                tr(
+                    "막히면 F1(사용 안내), Ctrl+/(단축키 목록), 이 정보 메뉴의 '질문·아이디어'를 "
+                    "쓰세요. 저장은 Ctrl+S, 되돌리기는 Ctrl+Z입니다. 이제 예제 브래킷으로 "
+                    "2단계(재료)부터 해 보세요."
+                ),
+            ),
+        ]
+        self._tour = Tour(self, steps_)
+        self._tour.finished.connect(lambda: setattr(self, "_tour", None))
+        self._tour.start()
 
     def _build_shortcuts(self) -> None:
         """Keyboard shortcuts without a button of their own (the toolbar's and the 3D
@@ -689,6 +772,12 @@ class MainWindow(QMainWindow):
 
     def show_update(self) -> None:
         UpdateDialog(self, self._pending_release).exec()
+
+    def set_colorblind(self, on: bool) -> None:
+        """Result colour maps readable with red-green colour blindness (remembered)."""
+        prefs.set_colorblind(on)
+        self.viewer.colorblind = bool(on)
+        self.show_result()
 
     def toggle_theme(self) -> None:
         """Switch between the light and the dark look and remember the choice."""
@@ -912,6 +1001,8 @@ class MainWindow(QMainWindow):
             self.show_result()
         self._update_nav()
         self._fit_side()
+        if self.project is not None and step in NEXT_HINTS and not self._step_done(step):
+            self.statusBar().showMessage(tr(NEXT_HINTS[step]), 12000)
 
     # --- project lifecycle -----------------------------------------------------------
 
@@ -1068,6 +1159,10 @@ class MainWindow(QMainWindow):
         self._record()
 
     def _invalidate_result(self) -> None:
+        self._trial_material = None
+        self._mesh_check_line = None
+        self._envelope = None
+        self.showing_envelope = False
         if self.summary is not None:  # remember what the run being discarded came to
             self.previous = self._key_numbers() or self.previous
         self.result = self.summary = None
@@ -1367,6 +1462,10 @@ class MainWindow(QMainWindow):
         def done(value):
             self._busy = False
             self._job = None
+            self._trial_material = None
+            self._mesh_check_line = None
+            self._envelope = None
+            self.showing_envelope = False
             self.previous = self._key_numbers() or self.previous  # solved again unchanged
             self._solved_quality = project.mesh_quality
             self.mesh, self.result = value
@@ -1456,17 +1555,217 @@ class MainWindow(QMainWindow):
                 + (tr(" ◀ 가장 불리") if self.overview and i == self.overview.worst else "")
                 for i, (name, _, s) in enumerate(self.case_results)
             ]
-            panel.set_cases(labels, self.project.active_case)
+            labels.append(tr("포락 (케이스별 최악값)"))
+            current = len(self.case_results) if self.showing_envelope else self.project.active_case
+            panel.set_cases(labels, current)
         else:
             panel.set_cases(None)
         has_shape = not isinstance(r, ThermalResult)
         panel.scale.setEnabled(has_shape)
         panel.animate.setEnabled(has_shape)
+        self._fill_material_trial(panel)
+        linear = isinstance(r, StaticResult) and r.nonlinear is None
+        panel.mesh_check_box.setVisible(linear and not self.showing_envelope)
+        panel.mesh_check.setEnabled(not self._busy)
+        panel.mesh_check_text.setText(self._mesh_check_line or "")
+
+    def check_mesh(self) -> None:
+        """Solve the shown load case once more on the next finer mesh and report how much
+        the governing safety factor and the largest displacement moved (meshcheck.py)."""
+        r = self.result
+        if self._busy or not isinstance(r, StaticResult) or r.nonlinear is not None:
+            return
+        panel: steps.ResultStep = self.panels[STEP_RESULT]
+        quality = self._solved_quality or self.project.mesh_quality
+        target = meshcheck.finer(quality)
+        if target is None:
+            panel.mesh_check_text.setText(
+                tr(
+                    "이미 가장 세밀한 메시입니다. 5단계에서 응력이 큰 면만 더 세밀하게 할 수 있습니다."
+                )
+            )
+            return
+        project = active_project(self.project)
+        case = with_case(project, project.active_case)
+        materials, mesh, summary = r.materials, self.mesh, self.summary
+        pack = standards.effective_pack(project)
+        self._busy = True
+        panel.mesh_check.setEnabled(False)
+
+        def job(progress):
+            progress(0.05, tr("더 세밀한 메시 만드는 중"))
+            finer_mesh = generate_mesh(project, target, check=progress.check)
+            progress(0.5, tr("다시 계산 중"))
+            finer = solve_static(case, finer_mesh, materials)
+            return finer_mesh, summarize(case, finer, pack)
+
+        def show_progress(fraction: float, message: str) -> None:
+            panel.mesh_check_text.setText(tr("메시 확인 중: {message}", message=message))
+
+        def done(value):
+            self._busy = False
+            self._job = None
+            finer_mesh, finer_summary = value
+            check = meshcheck.compare(quality, target, mesh, finer_mesh, summary, finer_summary)
+            self._mesh_check_line = self._mesh_check_text(check)
+            panel.mesh_check.setEnabled(True)
+            panel.mesh_check_text.setText(self._mesh_check_line)
+
+        def failed(e):
+            self._busy = False
+            self._job = None
+            panel.mesh_check.setEnabled(True)
+            if isinstance(e, Cancelled):
+                panel.mesh_check_text.setText(tr("메시 확인을 취소했습니다."))
+                return
+            panel.mesh_check_text.setText("")
+            self.warn(friendly_error(e))
+
+        self._job = run_job(job, done, failed, show_progress)
+
+    def _mesh_check_text(self, c: meshcheck.MeshCheck) -> str:
+        us = system_of(self.project)
+        text = tr(
+            "<b>메시 확인</b> ({q0} → {q1}, 요소 {n0:,} → {n1:,}개): 안전율 {f0:.2f} → "
+            "{f1:.2f} ({df:+.1f}%), 최대 변형 {d0} → {d1} ({dd:+.1f}%).",
+            q0=tr(steps.QUALITY_NAMES[c.quality]),
+            q1=tr(steps.QUALITY_NAMES[c.finer]),
+            n0=c.elements[0],
+            n1=c.elements[1],
+            f0=c.fos[0],
+            f1=c.fos[1],
+            df=c.change(c.fos) * 100,
+            d0=fmt(us, "length", c.disp[0]),
+            d1=fmt(us, "length", c.disp[1]),
+            dd=c.change(c.disp) * 100,
+        )
+        if c.sensitive:
+            text += " " + tr(
+                "<b>5% 넘게 달라졌습니다: 메시에 따라 달라지는 결과입니다.</b> 5단계에서 더 "
+                "세밀한 메시를 고르거나 응력이 큰 면을 세밀하게 해서 다시 풀어 보세요."
+            )
+        else:
+            text += " " + tr("변화가 5% 이내라 지금 메시로 충분합니다.")
+        if c.singular_peak is not None:
+            text += " " + tr(
+                "특이점의 최대 응력({p0} → {p1})은 메시를 바꿀 때마다 계속 커지는 값이라 "
+                "판정에 쓰지 않습니다.",
+                p0=fmt(us, "stress", c.singular_peak[0], ",.0f"),
+                p1=fmt(us, "stress", c.singular_peak[1], ",.0f"),
+            )
+        return text
+
+    def _fill_material_trial(self, panel: steps.ResultStep) -> None:
+        """'재료 바꿔 보기': strength results of a model made of one material."""
+        r = self.result
+        ok = isinstance(r, StaticResult) and len({m.id for m in r.materials.values()}) == 1
+        panel.trial_box.setVisible(ok)
+        if not ok:
+            return
+        current = next(iter(r.materials.values())).id
+        panel.trial_material.blockSignals(True)
+        panel.trial_material.clear()
+        for mid, m in standards.project_materials(self.project).items():
+            panel.trial_material.addItem(tr_data(m.name), mid)
+        panel.trial_material.setCurrentIndex(max(0, panel.trial_material.findData(current)))
+        panel.trial_material.blockSignals(False)
+        panel.trial_keep.setEnabled(self._trial_material is not None)
+
+    def try_material(self, material_id: str | None) -> None:
+        """Show the strength result as if every part were made of another material.
+        Exact without a new analysis for a linear one-material model (whatif.py);
+        otherwise say why and leave the result alone."""
+        if material_id is None or not self.case_results:
+            return
+        project = active_project(self.project)
+        new = standards.project_materials(self.project)[material_id]
+        pack = standards.effective_pack(project)
+        back_to_own = {p.material_id for p in project.parts} == {material_id}
+        swapped = []
+        for i, (name, r, _) in enumerate(self.case_results):
+            tried, reason = whatif.swap_material(with_case(project, i), r, new)
+            if tried is None:
+                if self._confirm(
+                    tr(
+                        "이 모델은 재료만 바꿔 다시 판정할 수 없습니다: {reason}\n\n"
+                        "'{material}'(으)로 바꿔 다시 해석할까요?",
+                        reason=reason,
+                        material=tr_data(new.name),
+                    )
+                ):
+                    for part in self.project.visible_parts():
+                        part.material_id = material_id
+                    self._project_changed()
+                    self._go(STEP_SOLVE)
+                    self.solve()
+                return
+            summary = summarize(with_case(project, i), tried, pack)
+            if back_to_own:
+                swapped.append((name, tried, summary))
+                continue
+            summary.notes.insert(
+                0,
+                tr(
+                    "재료를 '{material}'(으)로 바꿔 본 결과입니다. 응력 분포는 그대로이고 "
+                    "변형은 탄성계수 비율만큼 달라집니다(다시 해석하지 않음). 프로젝트에 "
+                    "반영하려면 '이 재료로 확정'을 누르세요.",
+                    material=tr_data(new.name),
+                ),
+            )
+            swapped.append((name, tried, summary))
+        self._trial_material = None if back_to_own else material_id
+        self.case_results = swapped
+        self._envelope = None
+        self.showing_envelope = False
+        names = [name for name, _, _ in swapped]
+        summaries = [s for _, _, s in swapped]
+        self.overview = compare_cases(names, summaries) if len(names) > 1 else None
+        index = min(self.project.active_case, len(swapped) - 1)
+        _, self.result, self.summary = swapped[index]
+        self.materials = self.result.materials
+        self._configure_result_panel()
+        self.show_result()
+        self.statusBar().showMessage(
+            tr("'{material}' 기준으로 다시 판정했습니다.", material=tr_data(new.name)), 8000
+        )
+
+    def envelope_result(self) -> tuple[StaticResult, Summary]:
+        """(result, summary) of the worst value of every load case at every node."""
+        if self._envelope is None:
+            project = active_project(self.project)
+            result = envelope([r for _, r, _ in self.case_results])
+            summary = summarize(project, result, standards.effective_pack(project))
+            summary.notes.insert(
+                0,
+                tr(
+                    "포락: 케이스 {n}개 중 절점마다 가장 불리한 응력과 가장 큰 변형을 모아 "
+                    "보여 줍니다. 반력·볼트 축력은 케이스별로 보세요.",
+                    n=len(self.case_results),
+                ),
+            )
+            self._envelope = (result, summary)
+        return self._envelope
+
+    def keep_trial_material(self) -> None:
+        """Make the tried material the parts' material; the result already shows it."""
+        if self._trial_material is None or self.project is None:
+            return
+        for part in self.project.visible_parts():
+            part.material_id = self._trial_material
+        self._trial_material = None
+        for _, _, summary in self.case_results or []:
+            if summary.notes:
+                summary.notes.pop(0)  # no longer a trial
+        self._dirty = True
+        self._record()
+        self._configure_result_panel()
+        self.show_result()
+        self.statusBar().showMessage(tr("재료를 바꿨습니다. 결과는 그대로 유효합니다."), 8000)
 
     def _key_numbers(self) -> dict | None:
         """What the last strength run came to, kept for the comparison line."""
         s, p, r = self.summary, self.project, self.result
-        if s is None or not isinstance(s, Summary) or r is None:
+        if s is None or not isinstance(s, Summary) or r is None or self.showing_envelope:
             return None
         quality = self._solved_quality or p.mesh_quality
         return {
@@ -1511,9 +1810,17 @@ class MainWindow(QMainWindow):
         return text
 
     def select_case(self, index: int) -> None:
-        """Result panel: show another load case of the last strength run."""
-        if not self.case_results or not 0 <= index < len(self.case_results):
+        """Result panel: show another load case of the last strength run (the last entry
+        is the envelope of all cases)."""
+        if not self.case_results or not 0 <= index <= len(self.case_results):
             return
+        if index == len(self.case_results):
+            self.result, self.summary = self.envelope_result()
+            self.showing_envelope = True
+            self._configure_result_panel()
+            self.show_result()
+            return
+        self.showing_envelope = False
         _, self.result, self.summary = self.case_results[index]
         self.project.active_case = index
         self._configure_result_panel()
@@ -1529,6 +1836,15 @@ class MainWindow(QMainWindow):
 
     def result_field(self, key: str) -> ResultField:
         field = self._result_field_internal(key)
+        # the end worth pointing at: the weakest spot for safety factors and life, both
+        # ends for signed values, else the largest
+        field.extreme = (
+            "min"
+            if key in ("fos", "ffos", "life")
+            else "both"
+            if key in ("ux", "uy", "uz", "p1")
+            else "max"
+        )
         kind = {
             "vm": "stress",
             "p1": "stress",
@@ -1627,6 +1943,8 @@ class MainWindow(QMainWindow):
         shape_only = isinstance(self.result, (ModalResult, BucklingResult))
         if key == "true" and not shape_only:
             return 1.0  # mode shapes have no physical size
+        if key == "custom":
+            return float(self.panels[STEP_RESULT].scale_factor.value())
         size = float(np.ptp(self.mesh.nodes, axis=0).max())
         peak = float(np.linalg.norm(self._displacement(), axis=1).max())
         fraction = 0.1 if shape_only else 0.05
@@ -1637,6 +1955,12 @@ class MainWindow(QMainWindow):
             return
         panel: steps.ResultStep = self.panels[STEP_RESULT]
         field = self.result_field(panel.field_key())
+        manual = panel.manual_range()
+        if manual is not None:
+            field.clim = manual
+        else:
+            lo, hi = field.clim or (float(field.values.min()), float(field.values.max()))
+            panel.show_range(lo, hi)
         scale = self.deformation_scale(panel.scale_key())
         if isinstance(self.result, (ModalResult, BucklingResult)) or scale == 0.0:
             panel.scale_note.setText("")
@@ -1666,6 +1990,7 @@ class MainWindow(QMainWindow):
             scale,
             symmetric=isinstance(self.result, (ModalResult, BucklingResult)),
             clip=clip,
+            markers=panel.markers.isChecked(),
         )
         self._fill_summary(panel)
 
@@ -1737,7 +2062,7 @@ class MainWindow(QMainWindow):
                         "<b>{headline}</b> ({worst}). 지금 보는 케이스: {case}",
                         headline=o.headline,
                         worst=o.summaries[o.worst].headline,
-                        case=self.project.case.name,
+                        case=tr("포락") if self.showing_envelope else self.project.case.name,
                     )
                 )
             comparison = self._comparison_line()

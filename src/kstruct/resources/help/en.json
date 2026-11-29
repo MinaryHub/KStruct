@@ -204,7 +204,7 @@
   "result.scale": {
     "title": "Deformation display",
     "short": "Sets how much the deformed shape is exaggerated.",
-    "detail": "The actual deformation is usually too small to see, so 'Auto scale' enlarges it tens to thousands of times so the shape is easy to see (the scale factor is shown in the color bar title). 'True scale' shows it without enlargement. The gray lines show the shape before deformation."
+    "detail": "The actual deformation is usually too small to see, so 'Auto scale' enlarges it tens to thousands of times so the shape is easy to see (the scale factor is shown in the color bar title). 'True scale' shows it without enlargement. The gray lines show the shape before deformation.<br><br>'Custom scale' lets you type the magnification yourself (it starts at the automatic one)."
   },
   "result.report": {
     "title": "Save report",
@@ -604,5 +604,43 @@
     "title": "Clear selection",
     "short": "Deselects all faces (shortcut Esc).",
     "detail": "Also turns box select off. Clicking an empty spot in the 3D view clears the selection too."
+  },
+  "result.markers": {
+    "title": "Mark the largest and smallest",
+    "short": "Labels the spot where the shown value is largest (smallest for safety factors) with its value.",
+    "detail": "Stress, deformation and temperature get the <b>maximum</b>, safety factor and fatigue life the weakest <b>minimum</b>, and signed values (deformation X, Y, Z, max principal stress) both ends. With a section view it searches the cut face and the kept half's outer surface.<br><br>When the peak stress sits on a sharp corner (a singularity), that value keeps growing with the mesh: judge by the 'excluding singularities' value on the verdict card.",
+    "related": [
+      "result.hotspot",
+      "result.field"
+    ]
+  },
+  "result.range": {
+    "title": "Set the color range",
+    "short": "Sets the minimum and maximum of the color bar yourself, e.g. to compare two results on the same scale.",
+    "detail": "When you turn it on, the boxes hold the current automatic range; change them as you like. Values outside the range get the end colors. Choosing another result type returns to the automatic range."
+  },
+  "result.colorblind": {
+    "title": "Color-blind friendly colors",
+    "short": "Uses color maps that stay readable without telling red from green (cividis, red-yellow-blue).",
+    "detail": "The rainbow map becomes the blue-yellow cividis, and the red-yellow-green of safety factors becomes red-yellow-blue. The choice is saved on this computer."
+  },
+  "result.display": {
+    "title": "Display settings",
+    "short": "Opens animation, max/min markers, color range, color-blind friendly colors and the section view.",
+    "detail": "The less used display settings are folded away so the verdict and its reasons come first. Turning on the section view or the color range unfolds them."
+  },
+  "result.mesh_check": {
+    "title": "Mesh check",
+    "short": "Solves the same load case once more on the next finer mesh and shows how much the governing safety factor and the largest deformation change.",
+    "detail": "Finite element results depend a little on the mesh (element size). If one step finer changes them by <b>less than 5%</b>, the current mesh is fine enough; more means the result still depends on the mesh, so choose a finer mesh in step 5 or refine just the faces with high stress.<br><br>The peak stress at a sharp corner (a singularity) grows without end as the mesh gets finer, so it is reported separately and not compared. The verdict uses the 'excluding singularities' value.<br><br>The current result and mesh stay as they are; this only compares. It takes a little longer than one analysis.",
+    "related": [
+      "mesh.quality",
+      "result.hotspot"
+    ]
+  },
+  "result.material_trial": {
+    "title": "Try another material",
+    "short": "Shows what the verdict would be with another material, straight away when no new analysis is needed.",
+    "detail": "When every part has the same material and the analysis is linear, another material leaves the stresses unchanged and scales the deformation by the stiffness ratio, so only the verdict (safety factor, fatigue) is worked out again <b>without solving</b>. The Poisson's ratios must match, as within one family (steels, aluminium alloys).<br><br>With a different Poisson's ratio, thermal stress, self-weight (different density), imposed displacements, elastic supports or bolts the result really changes: you are told why and asked whether to run the analysis again.<br><br>'Use this material' also changes the material in the project; the result stays valid."
   }
 }

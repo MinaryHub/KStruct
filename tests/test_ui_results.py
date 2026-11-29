@@ -1,0 +1,126 @@
+"""v0.6 result tools in the window: max/min markers, custom deformation scale and colour
+range, trying another material, the load-case envelope, the mesh check, the guided tour
+and the next-step hints."""
+
+import numpy as np
+import pytest
+
+from kstruct.geometry.face_info import face_at
+from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadCase, LoadKind
+
+
+def _solved(qtbot, cases=False):
+    from kstruct.ui.main_window import MainWindow
+
+    window = MainWindow()
+    window.ask_before_close = False
+    window.warn = lambda text, *a, **k: pytest.fail(text)
+    qtbot.addWidget(window)
+    window.resize(1280, 720)
+    window.show()
+    window.open_sample("bracket")
+    project = window.project
+    shape = project.parts[0].shape
+    project.parts[0].material_id = "s235"
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(shape, (0, 30, 40)))])]
+    top = [FaceRef(0, face_at(shape, (90, 30, 8)))]
+    project.loads = [Load(LoadKind.FORCE, top, vector=(0, 0, -2000.0))]
+    if cases:
+        project.cases.append(LoadCase("side", [Load(LoadKind.FORCE, top, vector=(0, 2000.0, 0))]))
+    project.mesh_quality = "coarse"
+    window._project_changed()
+    window.solve()
+    qtbot.waitUntil(lambda: window.result is not None, timeout=120_000)
+    return window
+
+
+def test_markers_scale_and_colour_range(qtbot):
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot)
+    panel = window.panels[mw.STEP_RESULT]
+    viewer = window.viewer
+    ((label, _, value),) = viewer.markers  # von Mises: the maximum
+    assert label == "최대" and value == pytest.approx(window.result.von_mises.max(), rel=1e-9)
+
+    panel.field.setCurrentIndex(panel.field.findData("fos"))
+    ((label, _, value),) = viewer.markers
+    assert label == "최소" and value == pytest.approx(window.result.safety_factor.min(), rel=1e-6)
+    panel.field.setCurrentIndex(panel.field.findData("uz"))
+    assert [m[0] for m in viewer.markers] == ["최대", "최소"]
+    panel.markers.setChecked(False)
+    assert viewer.markers == []
+
+    panel.scale.setCurrentIndex(panel.scale.findData("custom"))
+    assert panel.scale_factor.isVisibleTo(panel)
+    panel.scale_factor.setValue(250.0)
+    assert window.deformation_scale("custom") == 250.0
+    assert "250" in panel.scale_note.text()
+
+    panel.range_manual.setChecked(True)
+    assert panel.more.isVisibleTo(panel)  # the folded settings opened
+    panel.range_min.setValue(-0.2)
+    panel.range_max.setValue(0.05)
+    assert tuple(viewer._result_actor.mapper.scalar_range) == pytest.approx((-0.2, 0.05))
+    panel.field.setCurrentIndex(panel.field.findData("vm"))
+    assert not panel.range_manual.isChecked()  # a typed range belongs to its field
+
+
+def test_trying_a_material_and_the_envelope(qtbot):
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot, cases=True)
+    panel = window.panels[mw.STEP_RESULT]
+    assert panel.trial_box.isVisibleTo(panel)
+    fos = [s.governing_fos for _, _, s in window.case_results]
+    disp = window.summary.max_disp
+
+    window.try_material("s355")  # same Poisson's ratio: exact without solving
+    assert [s.governing_fos for _, _, s in window.case_results] == pytest.approx(
+        [f * 355 / 235 for f in fos], rel=1e-6
+    )
+    assert window.summary.max_disp == pytest.approx(disp, rel=1e-9)  # same modulus
+    assert window.summary.notes[0].startswith("재료를 ")  # says it is a trial
+    window.keep_trial_material()
+    assert window.project.parts[0].material_id == "s355" and window.result is not None
+
+    asked = []
+    window._confirm = lambda text: asked.append(text) or False
+    window.try_material("al6061t6")  # Poisson's ratio 0.33: needs a new analysis
+    assert asked and "푸아송비" in asked[0]
+    assert window.project.parts[0].material_id == "s355"  # declined: nothing changed
+
+    labels = [panel.case.itemText(i) for i in range(panel.case.count())]
+    assert labels[-1].startswith("포락")
+    panel.case.setCurrentIndex(len(labels) - 1)
+    assert window.showing_envelope and window.summary.notes[0].startswith("포락")
+    worst = np.maximum(*[r.von_mises for _, r, _ in window.case_results])
+    assert window.result.von_mises == pytest.approx(worst)
+    assert not panel.mesh_check_box.isVisibleTo(panel)  # not for the envelope
+    panel.case.setCurrentIndex(0)
+    assert not window.showing_envelope
+
+
+def test_mesh_check_tour_and_next_step_hints(qtbot):
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot)
+    panel = window.panels[mw.STEP_RESULT]
+    window.check_mesh()
+    qtbot.waitUntil(lambda: "메시 확인</b>" in panel.mesh_check_text.text(), timeout=120_000)
+    assert "거침 → 보통" in panel.mesh_check_text.text()
+
+    window.start_tour()
+    tour = window._tour
+    assert tour.isVisible()
+    for i in range(len(tour.steps)):
+        tour.go(i)
+        assert tour.highlight.isVisible(), tour.title.text()
+        assert window.rect().contains(tour.geometry())
+    tour.finish()
+    assert window._tour is None
+
+    window.project.fixtures = []
+    window._project_changed()
+    window._go(mw.STEP_FIXTURE)
+    assert window.statusBar().currentMessage().startswith("다음에 할 일")
