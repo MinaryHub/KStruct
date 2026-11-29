@@ -123,6 +123,9 @@ def main() -> None:
     window = MainWindow()
     window.install_crash_dialog()
     window.show()
+    from kstruct.fem.mesh import prewarm
+
+    prewarm()  # the first mesh then does not wait for a worker process and Netgen
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     if args:

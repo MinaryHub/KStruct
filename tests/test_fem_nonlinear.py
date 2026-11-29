@@ -161,3 +161,43 @@ def test_ties_pins_and_supports_below_yield_match_the_linear_run():
         assert np.abs(r.displacement - linear.displacement).max() < 1e-3 * scale
         for a, b in zip(r.reactions, linear.reactions, strict=True):
             assert a == pytest.approx(b, rel=2e-3, abs=1e-2)
+
+
+def test_small_strain_tangent_is_elastic_plus_yielding_points():
+    """The small-strain tangent is assembled as the elastic matrix plus Bᵀ(D_t − D_e)B
+    on the yielding points only; it must equal the sum of Bᵀ D_t B over every point."""
+    import scipy.sparse as sp
+
+    from kstruct.fem import tet10
+    from kstruct.fem.assembly import element_dofs
+    from kstruct.fem.nonlinear import _Elements, _evaluate
+    from kstruct.fem.plasticity import return_map
+
+    project = Project(parts=[Part(0, "bar", _box(0, 0, 0, 30, 10, 10), "s")])
+    mesh = generate_mesh(project, "coarse")
+    el = _Elements(mesh, {0: STEEL}, None)
+    # a stretch past the yield strain over half of the bar
+    x = mesh.nodes[:, 0]
+    u = np.zeros((mesh.n_nodes, 3))
+    u[:, 0] = np.where(x < 15, 0.004 * x, 0.06 + 0.0005 * (x - 15))
+    u = u.ravel()
+    state = (np.zeros((el.n, 4, 6)), np.zeros((el.n, 4)))
+    _, K, (_, alpha), _ = _evaluate(el, mesh, u, state, large=False)
+    assert 0 < np.count_nonzero(alpha) < alpha.size  # some points yield, some do not
+
+    n_dof = mesh.n_nodes * 3
+    dofs = element_dofs(mesh.tets)
+    rows, cols, vals = [], [], []
+    ue = u[dofs]
+    for g in range(4):
+        B = tet10.strain_matrix(el.dN[g])
+        strain = np.einsum("eij,ej->ei", B, ue)
+        _, D, _, _ = return_map(strain, state[0][:, g], state[1][:, g], el.mat)
+        Ke = (B.transpose(0, 2, 1) @ (D @ B)) * el.dv[g][:, None, None]
+        rows.append(np.repeat(dofs, 30, axis=1).ravel())
+        cols.append(np.tile(dofs, (1, 30)).ravel())
+        vals.append(Ke.ravel())
+    reference = sp.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_dof, n_dof)
+    )
+    assert abs(K - reference).max() < 1e-9 * abs(reference).max()

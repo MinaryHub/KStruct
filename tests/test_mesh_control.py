@@ -65,3 +65,25 @@ def test_presets_are_ordered():
     divisions = [MESH_PRESETS[k].divisions for k in order]
     layers = [MESH_PRESETS[k].layers for k in order]
     assert divisions == sorted(divisions) and layers == sorted(layers)
+
+
+def test_meshing_workers_are_kept_and_replaced_after_a_failure():
+    """The worker process (spawned, Netgen imported) is kept for the next mesh; a failed
+    or cancelled mesh replaces it, since a worker may be stuck inside Netgen."""
+    import kstruct.fem.mesh as meshing
+
+    project = Project(parts=[Part(0, "box", _box(0, 0, 0, 20, 10, 5), "s235")])
+    first = generate_mesh(project, "coarse")
+    pool = meshing._pool
+    assert pool is not None
+    again = generate_mesh(project, "coarse")
+    assert meshing._pool is pool  # reused
+    assert np.array_equal(first.nodes, again.nodes)  # and the mesh is the same
+
+    def cancel():
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        generate_mesh(project, "coarse", check=cancel)
+    assert meshing._pool is None
+    assert len(generate_mesh(project, "coarse").tets) == len(first.tets)
