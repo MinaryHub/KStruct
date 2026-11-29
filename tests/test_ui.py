@@ -941,10 +941,13 @@ def test_nonlinear_run_from_the_panel(qtbot):
     panel.plasticity.setChecked(True)
     assert window.project.plasticity and not window.project.large_deformation
     assert all(ok for ok, _ in window.readiness()), window.readiness()
-    # contact is not supported yet: the checklist says so instead of failing mid-run
+    # frictionless contact is solved; friction is not yet: the checklist says so
+    # instead of failing mid-run
     window.project.connections.append(Connection(ConnectionKind.CONTACT, [top], [top]))
+    assert all(ok for ok, _ in window.readiness())
+    window.project.connections[-1].friction = 0.2
     blocked = [text for ok, text in window.readiness() if not ok]
-    assert blocked and "접촉" in blocked[0]
+    assert blocked and "마찰" in blocked[0]
     window.project.connections.pop()
     panel.large.setChecked(True)  # both switches together
     assert window.project.large_deformation

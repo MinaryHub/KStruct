@@ -60,6 +60,7 @@ from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
 from kstruct.ui.response_curve import ResponseCurve
+from kstruct.ui.unit_spin import UnitSpinBox
 from kstruct.units import quantity, system_of
 
 if TYPE_CHECKING:
@@ -297,7 +298,7 @@ class OpenStep(StepPanel):
         self.conn_kind.activated.connect(self._kind_chosen)
         self.connections.currentRowChanged.connect(self._connection_selected)
         conn.addWidget(with_help(self.conn_kind, "connection.contact"))
-        self.friction = QDoubleSpinBox()
+        self.friction = UnitSpinBox()
         self.friction.setRange(0.0, 2.0)
         self.friction.setSingleStep(0.05)
         self.friction.setDecimals(2)
@@ -697,7 +698,7 @@ class FixtureStep(_FaceListStep):
         self.move_axes: list[tuple[QCheckBox, QDoubleSpinBox]] = []
         for axis in "XYZ":
             check = QCheckBox(tr("{axis} 방향", axis=axis))
-            spin = QDoubleSpinBox()
+            spin = UnitSpinBox()
             spin.setRange(-1e4, 1e4)
             spin.setDecimals(4)
             spin.setSingleStep(0.01)
@@ -713,7 +714,7 @@ class FixtureStep(_FaceListStep):
             )
         )
         form.addRow(self.move_hint)
-        self.stiffness = QDoubleSpinBox()
+        self.stiffness = UnitSpinBox()
         self.stiffness.setRange(1e-6, 1e12)
         self.stiffness.setDecimals(1)
         self.stiffness.setValue(10_000.0)
@@ -765,7 +766,7 @@ class FixtureStep(_FaceListStep):
         for name in bolt_grades():
             self.bolt_grade.addItem(name, name)
         self.bolt_grade.setCurrentIndex(self.bolt_grade.findData("8.8"))
-        self.bolt_preload = QDoubleSpinBox()
+        self.bolt_preload = UnitSpinBox()
         self.bolt_preload.setRange(0, 1e7)
         self.bolt_preload.setDecimals(0)
         self.bolt_preload.setSuffix(" N")
@@ -951,7 +952,7 @@ class LoadStep(_FaceListStep):
         self.add(_row(self.kind, self.kind_help))
 
         form = QFormLayout()
-        self.value = QDoubleSpinBox()
+        self.value = UnitSpinBox()
         self.value.setRange(-1e9, 1e9)
         self.value.setDecimals(2)
         self.value.setValue(1000)
@@ -968,12 +969,12 @@ class LoadStep(_FaceListStep):
             self.axis.addItem(tr(label))
         self.axis_label = QLabel(tr("회전축"))
         form.addRow(self.axis_label, with_help(self.axis, "load.axis"))
-        self.ambient = QDoubleSpinBox()
+        self.ambient = UnitSpinBox()
         self.ambient.setRange(-100, 2000)
         self.ambient.setValue(20)
         self.ambient_label = QLabel(tr("주변 공기 온도 (°C)"))
         form.addRow(self.ambient_label, self.ambient)
-        self.offset = [QDoubleSpinBox() for _ in range(3)]
+        self.offset = [UnitSpinBox() for _ in range(3)]
         for spin in self.offset:
             spin.setRange(-1e6, 1e6)
             spin.setDecimals(2)
@@ -1358,7 +1359,7 @@ class MeshStep(StepPanel):
         self.selection_label = _hint("")
         layout.addWidget(self.selection_label)
         form = QFormLayout()
-        self.refine_size = QDoubleSpinBox()
+        self.refine_size = UnitSpinBox()
         self.refine_size.setRange(0.01, 1e4)
         self.refine_size.setDecimals(2)
         self.refine_size.setSuffix(" mm")
@@ -1492,7 +1493,7 @@ class SolveStep(StepPanel):
         self.n_modes.setRange(1, 30)
         self.n_modes.valueChanged.connect(self._modal_changed)
         form.addRow(tr("구할 진동수 개수"), with_help(self.n_modes, "modal.count"))
-        self.speed = QDoubleSpinBox()
+        self.speed = UnitSpinBox()
         self.speed.setRange(0, 1e6)
         self.speed.setDecimals(1)
         self.speed_unit = QComboBox()
@@ -1506,14 +1507,14 @@ class SolveStep(StepPanel):
 
         self.harmonic_box = QGroupBox(tr("진동 응답 설정"))
         vform = QFormLayout(self.harmonic_box)
-        self.damping = QDoubleSpinBox()
+        self.damping = UnitSpinBox()
         self.damping.setRange(0.1, 20.0)
         self.damping.setDecimals(1)
         self.damping.setSingleStep(0.5)
         self.damping.setSuffix(" %")
         self.damping.valueChanged.connect(self._harmonic_changed)
         vform.addRow(tr("감쇠비"), with_help(self.damping, "harmonic.damping"))
-        self.f_min, self.f_max = QDoubleSpinBox(), QDoubleSpinBox()
+        self.f_min, self.f_max = UnitSpinBox(), UnitSpinBox()
         for spin in (self.f_min, self.f_max):
             spin.setRange(0, 1e6)
             spin.setDecimals(1)
@@ -1531,7 +1532,7 @@ class SolveStep(StepPanel):
         self.transient = QCheckBox(tr("시간에 따른 변화 보기 (데워지고 식는 과정)"))
         self.transient.toggled.connect(self._thermal_changed)
         hform.addRow(with_help(self.transient, "analysis.transient"))
-        self.duration = QDoubleSpinBox()
+        self.duration = UnitSpinBox()
         self.duration.setRange(1, 1e7)
         self.duration.setDecimals(0)
         self.duration_unit = QComboBox()
@@ -1543,7 +1544,7 @@ class SolveStep(StepPanel):
         self.duration_label = QLabel(tr("계산할 시간"))
         self.duration_row = _row(self.duration, self.duration_unit)
         hform.addRow(self.duration_label, self.duration_row)
-        self.initial = QDoubleSpinBox()
+        self.initial = UnitSpinBox()
         self.initial.setRange(-200, 3000)
         self.initial.setDecimals(1)
         self.initial.valueChanged.connect(self._thermal_changed)
@@ -1595,7 +1596,7 @@ class SolveStep(StepPanel):
             ("brittle", tr("취성재 (주철 등)")),
             ("buckling", tr("좌굴 하중 배수")),
         ):
-            spin = QDoubleSpinBox()
+            spin = UnitSpinBox()
             spin.setRange(1.0, 20.0)
             spin.setSingleStep(0.1)
             spin.setDecimals(2)
@@ -1878,7 +1879,7 @@ class ResultStep(StepPanel):
             self.scale.addItem(tr(label), key)
         self.scale.currentIndexChanged.connect(self._scale_changed)
         form.addRow(tr("변형"), with_help(self.scale, "result.scale"))
-        self.scale_factor = QDoubleSpinBox()
+        self.scale_factor = UnitSpinBox()
         self.scale_factor.setRange(0.1, 1e7)
         self.scale_factor.setDecimals(1)
         self.scale_factor.setPrefix("× ")
@@ -1911,7 +1912,7 @@ class ResultStep(StepPanel):
         self.range_manual = QCheckBox(tr("색 범위 직접 정하기"))
         self.range_manual.toggled.connect(self._range_toggled)
         more.addRow("", with_help(self.range_manual, "result.range"))
-        self.range_min, self.range_max = QDoubleSpinBox(), QDoubleSpinBox()
+        self.range_min, self.range_max = UnitSpinBox(), UnitSpinBox()
         for spin in (self.range_min, self.range_max):
             spin.setRange(-1e12, 1e12)
             spin.setDecimals(3)
