@@ -389,7 +389,7 @@ def solve_static(
         report(0.35, tr("볼트 체결 상태 계산 중"))
         _, f_nominal = bolt_stiffness_and_preload(connectors, n_dof)
         if contact_solver is not None:
-            contact_solver.solve(f_nominal)
+            contact_solver.solve(f_nominal, friction_tol=1e-2)
             unit_solver = contact_solver.current_solver()
         else:
             unit_solver = linear_solver()

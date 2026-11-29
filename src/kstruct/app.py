@@ -53,6 +53,9 @@ def selftest_gui(screenshot: Path) -> int:
 
     app = QApplication(sys.argv)
     window = MainWindow()
+    # app.quit() closes the window, and the unsaved sample would ask "save changes?":
+    # the test then sat in that dialog until the 3-minute safety quit
+    window.ask_before_close = False
     window.resize(1400, 860)
     window.show()
     window.open_sample("bracket")
@@ -123,6 +126,9 @@ def main() -> None:
     window = MainWindow()
     window.install_crash_dialog()
     window.show()
+    from kstruct.fem.mesh import prewarm
+
+    prewarm()  # the first mesh then does not wait for a worker process and Netgen
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     if args:

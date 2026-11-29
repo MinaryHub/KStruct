@@ -14,6 +14,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -27,6 +28,8 @@ from kstruct.i18n import tr
 from kstruct.model import FaceRef, Project
 
 MESH_TIMEOUT = 600  # seconds per part before the meshing process is killed
+MAX_WORKERS = 4  # meshing processes (parts are meshed in parallel)
+WORKER_TASKS = 20  # meshes per worker process before it is replaced (Netgen memory)
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,53 @@ def _mesh_shape(
     return nodes, tets, tris, faces
 
 
+def _warm_up() -> None:
+    """Worker initializer: import Netgen now, not when the first mesh is wanted."""
+    import netgen.occ  # noqa: F401
+
+
+_pool = None  # spawned worker processes, kept between meshings
+_pool_size = 0
+_pool_lock = threading.Lock()
+
+
+def _get_pool(workers: int):
+    """The kept worker pool, made (or made bigger) on demand. Starting a process and
+    importing Netgen took 1.4 s of a 3 s mesh; a pool kept alive pays that once."""
+    global _pool, _pool_size
+    with _pool_lock:
+        if _pool is None or _pool_size < workers:
+            _drop_pool_locked()
+            _pool = multiprocessing.get_context("spawn").Pool(
+                workers, initializer=_warm_up, maxtasksperchild=WORKER_TASKS
+            )
+            _pool_size = workers
+        return _pool
+
+
+def _drop_pool_locked() -> None:
+    global _pool, _pool_size
+    if _pool is not None:
+        _pool.terminate()
+        _pool.join()
+    _pool, _pool_size = None, 0
+
+
+def drop_pool() -> None:
+    """Kill the worker processes (after a timeout, a cancel or an error: a worker may be
+    stuck in Netgen)."""
+    with _pool_lock:
+        _drop_pool_locked()
+
+
+def prewarm() -> None:
+    """Start a meshing worker in the background so that the first mesh does not wait for
+    a process and the Netgen import (called once the main window is up)."""
+    if os.environ.get("KSTRUCT_INPROCESS_MESH") != "1":
+        workers = max(1, min(os.cpu_count() or 1, 2))  # two: assemblies are common
+        threading.Thread(target=_get_pool, args=(workers,), daemon=True).start()
+
+
 def _mesh_all(
     steps: list[Path],
     maxh: float,
@@ -124,9 +174,10 @@ def _mesh_all(
             _mesh_or_raise(step, maxh, name, fh, grading)
             for step, name, fh in zip(steps, names, face_maxh, strict=True)
         ]
-    workers = max(1, min(len(steps), os.cpu_count() or 1, 4))
+    workers = max(1, min(len(steps), os.cpu_count() or 1, MAX_WORKERS))
     for attempt in (1, 2):
-        pool = multiprocessing.get_context("spawn").Pool(workers)
+        pool = _get_pool(workers)
+        ok = False
         try:
             jobs = [
                 pool.apply_async(_mesh_shape, (str(step), maxh, fh, grading))
@@ -154,12 +205,13 @@ def _mesh_all(
                     raise MeshingError(
                         tr("'{name}' 부품의 메시 생성에 실패했습니다: {e}", name=name, e=e)
                     ) from e
+            ok = True
             return results
         except _Retry:
             continue
         finally:
-            pool.terminate()
-            pool.join()
+            if not ok:  # a worker may still be busy in (or stuck inside) Netgen
+                drop_pool()
     raise AssertionError("unreachable")
 
 

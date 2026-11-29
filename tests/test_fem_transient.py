@@ -95,3 +95,41 @@ def test_transient_needs_heat_capacity_but_no_reference():
     assert mean_rise == pytest.approx(expected_rise, rel=1e-6)  # energy is conserved
     with pytest.raises(SolverError, match="비열"):
         solve_thermal(project, mesh, {0: replace(STEEL, specific_heat=0.0)})
+
+
+def test_radiating_transient_reuses_one_factorization(monkeypatch):
+    """With radiation the step matrix changes a little every step; the march solves it
+    by CG preconditioned with an older factorization. The temperatures must equal a
+    factorization per step to round-off, and the radiated heat must stay physical."""
+    import kstruct.fem.thermal as thermal
+    from kstruct.fem import assembly
+
+    project, shape = _bar()
+    project.thermal_duration = 3000.0
+    project.initial_temperature = 20.0
+    project.loads = [
+        Load(LoadKind.HEAT_FLOW, [FaceRef(0, face_at(shape, (0, 5, 5)))], magnitude=20.0),
+        Load(
+            LoadKind.RADIATION,
+            [FaceRef(0, face_at(shape, (50, 5, 10)))],
+            magnitude=0.9,
+            ambient=20.0,
+        ),
+    ]
+    mesh = generate_mesh(project, "coarse")
+    factorizations = []
+    real = assembly.make_solver
+
+    def counting(*args, **kwargs):
+        factorizations.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(assembly, "make_solver", counting)
+    reused = solve_thermal(project, mesh, {0: STEEL})
+    assert len(factorizations) < thermal.TRANSIENT_STEPS // 4
+    monkeypatch.setattr(thermal, "TRANSIENT_CG_MAX", 0)  # every step factorized afresh
+    factorizations.clear()
+    fresh = solve_thermal(project, mesh, {0: STEEL})
+    assert len(factorizations) == thermal.TRANSIENT_STEPS
+    assert np.abs(reused.history - fresh.history).max() < 1e-8 * fresh.history.max()
+    assert reused.temperature.max() > 21.0 and 0 < reused.heat_out < 20.0

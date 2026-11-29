@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from kstruct import i18n, standards
+from kstruct import diagnose, i18n, standards
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
 from kstruct.fem.buckling import BucklingResult, solve_buckling
 from kstruct.fem.mesh import FEMesh
@@ -44,7 +44,9 @@ from kstruct.fem.static import StaticResult, solve_cases
 from kstruct.fem.thermal import ThermalResult, solve_thermal
 from kstruct.geometry import GeometryImportError, load_cad
 from kstruct.geometry.contacts import find_touching_faces
+from kstruct.geometry.mesh_import import MESH_SUFFIXES
 from kstruct.geometry.samples import bolted_plates, l_bracket, two_plates, write_step
+from kstruct.geometry.step_import import IGES_SUFFIXES, STEP_SUFFIXES
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import (
     TEMPERATURE_REFERENCES,
@@ -96,7 +98,18 @@ CAD_FILTER = N_(
     "모든 파일 (*)"
 )
 PROJECT_FILTER = N_("KStruct 프로젝트 (*{suffix})")  # tr(PROJECT_FILTER, suffix=SUFFIX)
+OPENABLE = STEP_SUFFIXES | IGES_SUFFIXES | MESH_SUFFIXES | {SUFFIX}  # drag and drop
+# mouse operations listed in the shortcut window next to the keyboard shortcuts
+MOUSE_HELP = [
+    (N_("왼쪽 끌기"), N_("돌려 보기")),
+    (N_("휠"), N_("확대·축소")),
+    (N_("가운데 끌기 / Shift+왼쪽 끌기"), N_("옮겨 보기")),
+    (N_("클릭 / Ctrl+클릭"), N_("면 선택 / 여러 면 선택")),
+    (N_("오른쪽 클릭"), N_("부품 보기·선택 메뉴")),
+    (N_("파일 끌어다 놓기"), N_("모델·프로젝트 열기")),
+]
 MAX_UNDO = 50  # steps kept in the undo history
+SIDE_MIN_WIDTH = 340  # px; widened when a step's panel needs more (see _fit_side)
 SAMPLES = {"bracket": l_bracket, "two_plates": two_plates, "bolted": bolted_plates}
 SAMPLE_PART_NAMES = {
     "bracket": [N_("브래킷")],
@@ -198,6 +211,8 @@ class MainWindow(QMainWindow):
         self.viewer.apply_theme(self.theme)
         self.viewer.selection_changed.connect(self._selection_changed)
         self.viewer.probed.connect(lambda text: self.panels[STEP_RESULT].probe.setText(text))
+        self.viewer.notice.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.setAcceptDrops(True)
 
         self.panels: list[steps.StepPanel] = [
             steps.OpenStep(self),
@@ -219,10 +234,11 @@ class MainWindow(QMainWindow):
         self.pane.addWidget(self.viewer)
         splitter.addWidget(self.pane)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([400, 1040])
+        splitter.setSizes([420, 1020])
         splitter.setHandleWidth(1)
         self.setCentralWidget(splitter)
         self._build_toolbar()
+        self._build_shortcuts()
         self._restore_window_state(splitter)
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(prefs.AUTOSAVE_MINUTES * 60 * 1000)
@@ -237,7 +253,8 @@ class MainWindow(QMainWindow):
         side = QWidget()
         side.setObjectName("sidePanel")
         side.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        side.setMinimumWidth(340)
+        side.setMinimumWidth(SIDE_MIN_WIDTH)
+        self._side = side
         layout = QVBoxLayout(side)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(0)
@@ -373,6 +390,19 @@ class MainWindow(QMainWindow):
             link.clicked.connect(lambda _=False, p=path: self.load(p))
             self._welcome_recent.addWidget(link)
 
+    def _fit_side(self) -> None:
+        """Keep the side bar at least as wide as the current step's panel needs: it does
+        not scroll sideways, so a bar dragged narrower would cut the panel's right edge
+        off (rows of buttons need up to ~400 px, more in English)."""
+        row = self.stack.currentIndex()
+        scroll = self.stack.widget(row)
+        need = (
+            self.panels[row].minimumSizeHint().width()
+            + scroll.verticalScrollBar().sizeHint().width()
+            + 2
+        )
+        self._side.setMinimumWidth(max(SIDE_MIN_WIDTH, need))
+
     def _show_pane(self) -> None:
         """Welcome page without a project, the 3D view with one."""
         if self.project is None:
@@ -482,6 +512,7 @@ class MainWindow(QMainWindow):
         info_menu = QMenu(self.info_button)
         info_menu.addAction(tr("KStruct 정보"), lambda: AboutDialog(self).exec())
         info_menu.addAction(tr("사용 안내"), lambda: HelpDialog("help.mode", self).exec())
+        info_menu.addAction(tr("단축키 목록"), self.show_shortcuts)
         info_menu.addAction(tr("업데이트 확인…"), self.show_update)
         info_menu.addSeparator()
         info_menu.addAction(tr("오류 신고 (GitHub 이슈)"), lambda: open_contact(self))
@@ -496,6 +527,135 @@ class MainWindow(QMainWindow):
             item.setChecked(code == prefs.language())
         self.info_button.setMenu(info_menu)
         bar.addWidget(self.info_button)
+
+    def _build_shortcuts(self) -> None:
+        """Keyboard shortcuts without a button of their own (the toolbar's and the 3D
+        view's actions carry theirs)."""
+
+        def shortcut(text, keys, slot) -> QAction:
+            a = QAction(text, self)
+            a.setShortcut(QKeySequence(keys))
+            a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            a.triggered.connect(slot)
+            self.addAction(a)
+            return a
+
+        for i, name in enumerate(STEP_NAMES):
+            shortcut(
+                tr("{step} 단계로 이동", step=tr(name)),
+                f"Alt+{i + 1}",
+                lambda _=False, step=i: self._go(step),
+            )
+        shortcut(tr("메시 만들기"), "Ctrl+M", self.mesh_shortcut)
+        shortcut(tr("해석 시작"), "F5", self.solve_shortcut)
+        shortcut(
+            tr("목록에서 고른 항목 삭제"), QKeySequence.StandardKey.Delete, self.delete_shortcut
+        )
+        shortcut(tr("단축키 목록"), "Ctrl+/", self.show_shortcuts)
+
+    def mesh_shortcut(self) -> None:
+        if self.project is None or self._busy:
+            return
+        self._go(STEP_MESH)
+        if self.panels[STEP_MESH].run.isEnabled():
+            self.build_mesh()
+
+    def solve_shortcut(self) -> None:
+        """F5: open step 6 and start if the checklist is complete (else the checklist shows
+        what is missing)."""
+        if self.project is None or self._busy:
+            return
+        self._go(STEP_SOLVE)
+        if self.panels[STEP_SOLVE].run.isEnabled():
+            self.solve()
+        else:
+            self.statusBar().showMessage(
+                tr("해석 전 확인 목록에서 ✘ 표시된 항목을 먼저 채우세요."), 8000
+            )
+
+    def delete_shortcut(self) -> None:
+        if self.project is None or self._busy:
+            return
+        panel = self.panels[self.nav.currentRow()]
+        if hasattr(panel, "delete_selected"):
+            panel.delete_selected()
+
+    def shortcut_entries(self) -> list[tuple[str, str]]:
+        """(keys, what it does) for every action with a shortcut, as they really are."""
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for a in self.findChildren(QAction):
+            keys = a.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            if not keys or keys in seen:
+                continue
+            seen.add(keys)
+            entries.append((keys, a.text().replace("&", "")))
+        return entries
+
+    def show_shortcuts(self) -> None:
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextBrowser
+
+        def table(rows) -> str:
+            cells = "".join(
+                f"<tr><td style='padding:3px 16px 3px 0'><b>{k}</b></td><td>{v}</td></tr>"
+                for k, v in rows
+            )
+            return f"<table>{cells}</table>"
+
+        html = (
+            f"<h3>{tr('키보드')}</h3>"
+            + table(self.shortcut_entries())
+            + f"<h3>{tr('마우스')}</h3>"
+            + table([(tr(k), tr(v)) for k, v in MOUSE_HELP])
+        )
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("단축키 목록"))
+        dialog.resize(560, 640)
+        layout = QVBoxLayout(dialog)
+        text = QTextBrowser()
+        text.setHtml(html)
+        layout.addWidget(text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    # --- drag and drop ---------------------------------------------------------------
+
+    @staticmethod
+    def _dropped_file(event) -> Path | None:
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        paths = [Path(u.toLocalFile()) for u in urls if u.isLocalFile()]
+        if len(paths) == 1 and paths[0].suffix.lower() in OPENABLE:
+            return paths[0]
+        return None
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if self._dropped_file(event) is not None and not self._busy:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        path = self._dropped_file(event)
+        if path is None or self._busy:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        # after the drop has finished: a dialog inside the drop handler freezes the
+        # drag source on some platforms
+        QTimer.singleShot(0, lambda: self.open_path(path))
+
+    def open_path(self, path: Path) -> None:
+        """Open a model or project file the user handed over (drop, recent files)."""
+        if self.may_discard():
+            self.load(path)
+
+    def may_discard(self) -> bool:
+        """Before something replaces the current project: ask if it has unsaved changes."""
+        if self.project is None or not self._dirty or not self.ask_before_close:
+            return True
+        return self._confirm(tr("저장하지 않은 변경이 있습니다. 저장하지 않고 다른 파일을 열까요?"))
 
     def choose_language(self, lang: str) -> None:
         """Saved now, applied at the next start (widgets are built with their texts)."""
@@ -553,7 +713,9 @@ class MainWindow(QMainWindow):
         if not files:
             self.recent_menu.addAction(tr("(최근에 연 파일이 없습니다)")).setEnabled(False)
         for path in files:
-            self.recent_menu.addAction(path.name, lambda p=path: self.load(p)).setToolTip(str(path))
+            self.recent_menu.addAction(path.name, lambda p=path: self.open_path(p)).setToolTip(
+                str(path)
+            )
 
     def _restore_window_state(self, splitter: QSplitter) -> None:
         geometry, sizes = prefs.window_state()
@@ -744,12 +906,14 @@ class MainWindow(QMainWindow):
         self.viewer.selection_enabled = step in (STEP_FIXTURE, STEP_LOAD, STEP_MESH)
         if step != STEP_RESULT:
             self.viewer.clear_result()
+        self.viewer.set_highlight([])
         if step in (STEP_FIXTURE, STEP_LOAD, STEP_MESH):
             self.viewer.set_selection([])
         self.viewer.show_mesh(self.mesh if step == STEP_MESH else None)
         if step == STEP_RESULT and self.result is not None:
             self.show_result()
         self._update_nav()
+        self._fit_side()
 
     # --- project lifecycle -----------------------------------------------------------
 
@@ -797,6 +961,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(tr("KStruct — 부품 강도 해석"))
 
     def open_file(self) -> None:
+        if not self.may_discard():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, tr("모델 열기"), prefs.last_dir(), tr(CAD_FILTER)
         )
@@ -837,6 +1003,8 @@ class MainWindow(QMainWindow):
         )
 
     def open_project(self) -> None:
+        if not self.may_discard():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, tr("프로젝트 열기"), prefs.last_dir(), tr(PROJECT_FILTER, suffix=SUFFIX)
         )
@@ -897,6 +1065,7 @@ class MainWindow(QMainWindow):
     def invalidate_mesh(self) -> None:
         self._dirty = True
         self.mesh = None
+        self.viewer.clear_problem()
         self._invalidate_result()
         self._record()
 
@@ -909,6 +1078,8 @@ class MainWindow(QMainWindow):
 
     def _project_changed(self) -> None:
         self._dirty = True
+        self.viewer.clear_problem()
+        self._fit_side()
         self._invalidate_result()
         self._annotate()
         self._record()
@@ -983,6 +1154,7 @@ class MainWindow(QMainWindow):
             if mesh_inputs(old) != mesh_inputs(project):
                 self.mesh = None
             self._dirty = True
+            self.viewer.clear_problem()
             self._invalidate_result()
             self._annotate()
             self.panels[STEP_OPEN].refresh()
@@ -1238,7 +1410,7 @@ class MainWindow(QMainWindow):
                 panel.status.setText(tr("해석을 취소했습니다."))
                 return
             log.warning("solve failed: %s: %s", type(e).__name__, e)
-            self.warn(friendly_error(e))
+            self.report_failure(e, project)
 
         self._job = run_job(job, done, failed, show_progress)
 
@@ -1734,8 +1906,42 @@ class MainWindow(QMainWindow):
 
     # --- dialogs ---------------------------------------------------------------------
 
-    def warn(self, message: str) -> None:
-        QMessageBox.warning(self, tr("확인이 필요합니다"), message)
+    def report_failure(self, e: Exception, project: Project) -> None:
+        """Error message for a failed run. Paints the parts it is about in the 3D view
+        (until the next edit) and offers to open the step that fixes it."""
+        parts, fix = diagnose.problem_parts(project, e)
+        message = friendly_error(e)
+        if parts:
+            self.viewer.mark_problem(parts=parts)
+            names = ", ".join(f"'{tr_data(project.part(pid).name)}'" for pid in parts)
+            message += "\n\n" + tr(
+                "해당 부품을 3D 화면에 빨갛게 표시했습니다: {names}", names=names
+            )
+        step = {
+            diagnose.FIX_FIXTURE: STEP_FIXTURE,
+            diagnose.FIX_CONNECTION: STEP_OPEN,
+            diagnose.FIX_LOAD: STEP_LOAD,
+        }.get(fix)
+        if step is None:
+            self.warn(message)
+        else:
+            self.warn(message, fix_step=step)
+
+    def warn(self, message: str, fix_step: int | None = None) -> None:
+        """Warning box; with fix_step it also has a button that opens that step."""
+        if fix_step is None:
+            QMessageBox.warning(self, tr("확인이 필요합니다"), message)
+            return
+        box = QMessageBox(QMessageBox.Icon.Warning, tr("확인이 필요합니다"), message, parent=self)
+        go = box.addButton(
+            tr("{step} 단계로 가기", step=tr(STEP_NAMES[fix_step])),
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        box.addButton(tr("닫기"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is go:
+            self._go(fix_step)
 
     def _confirm(self, message: str) -> bool:
         answer = QMessageBox.question(self, tr("확인"), message)

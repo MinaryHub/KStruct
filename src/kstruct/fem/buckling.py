@@ -105,27 +105,35 @@ def solve_buckling(
     K = K + c.penalty_matrix(n_dof, K.diagonal().max()) + c.spring_matrix()
     K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
     free = np.flatnonzero(~c.fixed)
-    Kf, Kgf = K[free][:, free].tocsc(), Kg[free][:, free].tocsc()
+    # CSR: ARPACK's buckling mode multiplies by K a few hundred times (CSC was slower)
+    Kf, Kgf = K[free][:, free].tocsr(), Kg[free][:, free].tocsr()
 
     report(0.6, tr("좌굴 하중 계산 중"))
     # K φ = λ (-Kg) φ with K positive definite and Kg indefinite: ARPACK "buckling" mode.
-    # Eigenvalues closest to the shift come first; negative ones (load reversal) are dropped,
-    # so ask for extra.
-    k = min(2 * n_modes + 4, len(free) - 2)
+    # Eigenvalues closest to the shift come first; negative ones (load reversal) are
+    # dropped. Ask for a few extra first and for many more only if the negative ones took
+    # too many places: every requested pair costs ~10 back-substitutions (2n+4 always
+    # was 150 of them, 14 s on a 94k-DOF bracket).
     sigma = 1e-3
-    try:
-        # buckling mode inverts K - σ(-Kg); with σ this small it stays positive definite
-        OPinv = inverse_operator(Kf + sigma * Kgf, rigid_body_modes(mesh.nodes)[free])
-        lam, phi = spla.eigsh(
-            Kf, k=k, M=-Kgf, sigma=sigma, mode="buckling", which="LM", maxiter=300, OPinv=OPinv
-        )
-    except spla.ArpackNoConvergence as e:
-        # no buckling mode anywhere near practical load levels (only tiny local compression)
-        lam, phi = e.eigenvalues, e.eigenvectors
-        if len(lam) == 0:
-            raise SolverError(tr(NO_COMPRESSION)) from e
-    except RuntimeError as e:
-        raise SolverError("not converged") from e
+    # buckling mode inverts K - σ(-Kg); with σ this small it stays positive definite
+    OPinv = inverse_operator(Kf + sigma * Kgf, rigid_body_modes(mesh.nodes)[free])
+    lam = phi = None
+    for k in dict.fromkeys((min(n_modes + 3, len(free) - 2), min(2 * n_modes + 4, len(free) - 2))):
+        try:
+            lam, phi = spla.eigsh(
+                Kf, k=k, M=-Kgf, sigma=sigma, mode="buckling", which="LM", maxiter=300,
+                OPinv=OPinv,
+            )  # fmt: skip
+        except spla.ArpackNoConvergence as e:
+            # no buckling mode anywhere near practical load levels (only tiny local
+            # compression)
+            lam, phi = e.eigenvalues, e.eigenvectors
+            if len(lam) == 0:
+                raise SolverError(tr(NO_COMPRESSION)) from e
+        except RuntimeError as e:
+            raise SolverError("not converged") from e
+        if np.count_nonzero(lam > 1e-9) >= n_modes:
+            break
     positive = lam > 1e-9
     if not positive.any():
         raise SolverError(tr(NO_COMPRESSION))

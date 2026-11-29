@@ -42,7 +42,7 @@ from kstruct.fem.assembly import (
 )
 from kstruct.fem.constraints import Constraints, build_constraints
 from kstruct.fem.mesh import FEMesh
-from kstruct.fem.plasticity import point_material, return_map
+from kstruct.fem.plasticity import elasticity, point_material, return_map
 from kstruct.i18n import tr
 from kstruct.model import ConnectionKind, Material, Project
 
@@ -108,6 +108,7 @@ class _Elements:
                 self.thermal.append(alpha * (dT_nodes[mesh.tets] @ tet10.shape_functions(p)))
         self.n = len(mesh.tets)
         self._pattern = None
+        self._elastic = None  # tangent values of the unyielded body (small strain)
 
     def pattern(self, mesh: FEMesh):
         """(indptr, indices, slot of every element entry) of the tangent's CSR pattern,
@@ -125,6 +126,27 @@ class _Elements:
             dtype = np.int32 if len(keys) < 2**31 else np.int64
             self._pattern = (indptr, (keys % n_dof).astype(dtype), slot.astype(dtype))
         return self._pattern
+
+
+def _elastic_values(el: _Elements, mesh: FEMesh) -> np.ndarray:
+    """Values (in the pattern of el.pattern) of the small-strain elastic stiffness: the
+    tangent of every point that is not yielding right now, assembled once."""
+    if el._elastic is None:
+        _, indices, slot = el.pattern(mesh)
+        values = np.zeros(len(indices))
+        for start in range(0, el.n, CHUNK):
+            sl = slice(start, min(start + CHUNK, el.n))
+            mat = el.mat.subset(sl)
+            D = elasticity(mat.E, mat.nu)
+            Ke = np.zeros((sl.stop - sl.start, 30, 30))
+            for g in range(4):
+                B = tet10.strain_matrix(el.dN[g][sl])
+                Ke += (B.transpose(0, 2, 1) @ (D @ B)) * el.dv[g][sl][:, None, None]
+            values += np.bincount(
+                slot[sl.start * 900 : sl.stop * 900], weights=Ke.ravel(), minlength=len(values)
+            )
+        el._elastic = values
+    return el._elastic
 
 
 def _deformation_gradient(ue: np.ndarray, dN: np.ndarray) -> np.ndarray:
@@ -168,9 +190,13 @@ def _evaluate(
     eps_p, alpha = state
     new_eps_p, new_alpha = eps_p.copy(), alpha.copy()
     f_int = np.zeros(n_dof)
+    # Small strain: B is fixed and a point that is not yielding has the elastic tangent,
+    # so the tangent is the elastic matrix (assembled once) plus Bᵀ(D_t − D_e)B on the
+    # yielding points only. The full B ᵀ D B of every point was most of a Newton step.
+    elastic_base = want_matrix and not large
     if want_matrix:
         indptr, indices, slot = el.pattern(mesh)
-        values = np.zeros(len(indices))
+        values = _elastic_values(el, mesh).copy() if elastic_base else np.zeros(len(indices))
     S_points = np.zeros((el.n, 4, 6))
     for start in range(0, el.n, CHUNK):
         sl = slice(start, min(start + CHUNK, el.n))
@@ -180,6 +206,8 @@ def _evaluate(
         fe = np.zeros((len(tets), 30))
         Ke = np.zeros((len(tets), 30, 30)) if want_matrix else None
         mat = el.mat.subset(sl)
+        D_e = elasticity(mat.E, mat.nu) if elastic_base else None
+        corrected = np.zeros(len(tets), dtype=bool)
         for g in range(4):
             dN, dv = el.dN[g][sl], el.dv[g][sl]
             strain, B, _ = _strain_and_B(ue, dN, large)
@@ -189,7 +217,15 @@ def _evaluate(
             new_eps_p[sl, g], new_alpha[sl, g] = ep, a
             S_points[sl, g] = S
             fe += np.einsum("eji,ej->ei", B, S) * dv[:, None]
-            if want_matrix:
+            if elastic_base:
+                yielding = a > alpha[sl, g]
+                if np.any(yielding):
+                    i = np.flatnonzero(yielding)
+                    Bi = B[i]
+                    dD = D[i] - D_e[i]
+                    Ke[i] += (Bi.transpose(0, 2, 1) @ (dD @ Bi)) * dv[i][:, None, None]
+                    corrected[i] = True
+            elif want_matrix:
                 Ke += (B.transpose(0, 2, 1) @ (D @ B)) * dv[:, None, None]
                 if large:  # initial stress stiffness: ∇N_a · S · ∇N_b on each axis
                     St = _tensor(S)
@@ -197,7 +233,12 @@ def _evaluate(
                     for k in range(3):
                         Ke[:, k::3, k::3] += Gab
         f_int += np.bincount(dofs.ravel(), weights=fe.ravel(), minlength=n_dof)
-        if want_matrix:
+        if elastic_base:
+            if np.any(corrected):
+                i = np.flatnonzero(corrected)
+                entries = slot[sl.start * 900 : sl.stop * 900].reshape(-1, 900)[i]
+                values += np.bincount(entries.ravel(), weights=Ke[i].ravel(), minlength=len(values))
+        elif want_matrix:
             entries = slot[sl.start * 900 : sl.stop * 900]
             values += np.bincount(entries, weights=Ke.ravel(), minlength=len(values))
     K = sp.csr_matrix((values, indices, indptr), shape=(n_dof, n_dof)) if want_matrix else None

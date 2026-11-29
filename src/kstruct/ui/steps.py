@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -176,6 +177,33 @@ def _row(*widgets: QWidget) -> QWidget:
     return box
 
 
+class FaceHighlighter(QObject):
+    """Paints the faces of the list entry under the mouse (else the current one) in the
+    3D view, so it is clear which faces an entry like "고정: 면#3, 면#7" is about."""
+
+    def __init__(self, app: MainWindow, widget: QListWidget, faces_for_row) -> None:
+        super().__init__(widget)
+        self.app, self.widget, self.faces_for_row = app, widget, faces_for_row
+        widget.setMouseTracking(True)
+        widget.itemEntered.connect(lambda item: self.show(widget.row(item)))
+        widget.currentRowChanged.connect(self.show)
+        widget.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt override)
+        if event.type() == QEvent.Type.Leave:
+            self.show(self.widget.currentRow())
+        return False
+
+    def show(self, row: int) -> None:
+        if self.app.project is None:
+            return
+        try:
+            faces = list(self.faces_for_row(row)) if row >= 0 else []
+        except IndexError:
+            faces = []
+        self.app.viewer.set_highlight(faces)
+
+
 class StepPanel(QWidget):
     changed = Signal()
 
@@ -231,7 +259,7 @@ class OpenStep(StepPanel):
             (tr("예제: 볼트"), "bolted"),
         ):
             b = QPushButton(label)
-            b.clicked.connect(lambda _=False, n=name: app.open_sample(n))
+            b.clicked.connect(lambda _=False, n=name: app.may_discard() and app.open_sample(n))
             samples.addWidget(b)
         box = QWidget()
         box.setLayout(samples)
@@ -240,6 +268,8 @@ class OpenStep(StepPanel):
         self.add(with_help(_section(tr("부품")), "view.parts"))
         self.parts = QListWidget()
         self.parts.itemChanged.connect(self._toggled)
+        self.parts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.parts.customContextMenuRequested.connect(self._parts_menu)
         self.add(self.parts, 1)
 
         self.conn_box = QGroupBox(tr("부품 사이 연결"))
@@ -250,6 +280,14 @@ class OpenStep(StepPanel):
         conn.addWidget(with_help(detect, "connection.bonded"))
         self.connections = QListWidget()
         self.connections.setMaximumHeight(110)
+        FaceHighlighter(
+            app,
+            self.connections,
+            lambda row: (
+                self.app.project.connections[row].faces_a
+                + self.app.project.connections[row].faces_b
+            ),
+        )
         conn.addWidget(self.connections)
         self.conn_kind = QComboBox()
         for kind, label in CONNECTION_LABELS.items():
@@ -341,6 +379,24 @@ class OpenStep(StepPanel):
             del self.app.project.connections[row]
             self.app.invalidate_mesh()
             self.refresh()
+
+    def delete_selected(self) -> None:
+        self._remove_connection()
+
+    def _parts_menu(self, pos) -> None:
+        """Right-click on the part list: the 3D view's show / hide commands (screen only;
+        the check box is what takes a part out of the analysis)."""
+        item = self.parts.itemAt(pos)
+        if item is None:
+            return
+        pid = item.data(Qt.ItemDataRole.UserRole)
+        viewer = self.app.viewer
+        menu = QMenu(self)
+        menu.addAction(tr("이 부품만 보기"), lambda: viewer.isolate_part(pid))
+        menu.addAction(tr("이 부품 숨기기 (화면에서만)"), lambda: viewer.hide_part_view(pid))
+        menu.addAction(tr("반투명 (클릭이 통과)"), lambda: viewer.set_part_translucent(pid, True))
+        menu.addAction(tr("모든 부품 다시 보이기"), viewer.show_all_parts)
+        menu.exec(self.parts.viewport().mapToGlobal(pos))
 
 
 # --- 2. material --------------------------------------------------------------------
@@ -569,6 +625,7 @@ class _FaceListStep(StepPanel):
         self.selection_label = _hint("")
         self.items = QListWidget()
         self.items.setMinimumHeight(120)
+        FaceHighlighter(app, self.items, lambda row: self.entries()[row].faces)
         self.remove = QPushButton(tr("선택한 항목 삭제"))
         self.remove.clicked.connect(self._remove)
 
@@ -606,6 +663,9 @@ class _FaceListStep(StepPanel):
             del self.entries()[row]
             self.changed.emit()
             self.refresh()
+
+    def delete_selected(self) -> None:
+        self._remove()
 
 
 class FixtureStep(_FaceListStep):
@@ -722,6 +782,11 @@ class FixtureStep(_FaceListStep):
         self.bolt_add.clicked.connect(self._add_bolt)
         layout.addWidget(self.bolt_add)
         self.bolt_list = QListWidget()
+        FaceHighlighter(
+            self.app,
+            self.bolt_list,
+            lambda row: [self.app.project.bolts[row].hole_a, self.app.project.bolts[row].hole_b],
+        )
         self.bolt_list.setMaximumHeight(100)
         layout.addWidget(self.bolt_list)
         remove = QPushButton(tr("선택한 볼트 삭제"))
@@ -778,6 +843,10 @@ class FixtureStep(_FaceListStep):
             del self.app.project.bolts[row]
             self.changed.emit()
             self.refresh()
+
+    def delete_selected(self) -> None:
+        # the bolt list when it has the keyboard focus, else the fixture list
+        (self._remove_bolt if self.bolt_list.hasFocus() else self._remove)()
 
     def refresh(self) -> None:
         super().refresh()
@@ -1297,6 +1366,9 @@ class MeshStep(StepPanel):
         self.refine_add.clicked.connect(self._add_refinement)
         layout.addWidget(self.refine_add)
         self.refinements = QListWidget()
+        FaceHighlighter(
+            app, self.refinements, lambda row: self.app.project.mesh_refinements[row].faces
+        )
         self.refinements.setMaximumHeight(90)
         layout.addWidget(self.refinements)
         remove = QPushButton(tr("선택한 항목 삭제"))
@@ -1338,6 +1410,9 @@ class MeshStep(StepPanel):
             del self.app.project.mesh_refinements[row]
             self.app.invalidate_mesh()
             self.refresh()
+
+    def delete_selected(self) -> None:
+        self._remove_refinement()
 
     def refresh(self) -> None:
         project = self.app.project

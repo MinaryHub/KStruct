@@ -60,6 +60,13 @@ for dist in ("mkl", "intel-openmp", "tbb"):
         if MKL_KEEP.match(f.name) and "_db" not in f.name:
             binaries.append((str(f.locate().resolve()), "."))
 
+# VTK parts KStruct never loads (checked by listing the libraries mapped into a full run:
+# result view, section, box selection, screenshots, VTU export): the VTK-m accelerators
+# with their viskores libraries, testing and web modules. ~115 MB.
+VTK_DROP = re.compile(r"viskores|AcceleratorsVTKm|vtk\w*Testing|vtkWeb", re.IGNORECASE)
+hiddenimports = [h for h in hiddenimports if not VTK_DROP.search(h)]
+binaries = [b for b in binaries if not VTK_DROP.search(Path(b[0]).name)]
+
 a = Analysis(
     [str(ROOT / "src" / "kstruct" / "app.py")],
     pathex=[str(ROOT / "src")],
@@ -80,6 +87,7 @@ a = Analysis(
 # netgen looks up its OCC libraries through the netgen-occt wheel metadata, whose paths are
 # wrong inside the bundle; without the metadata it falls back to the libraries shipped above
 a.datas = [d for d in a.datas if "netgen_occt-" not in d[0]]
+a.binaries = [b for b in a.binaries if not VTK_DROP.search(Path(b[0]).name)]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
@@ -92,6 +100,18 @@ exe = EXE(
     icon=str(ROOT / "packaging" / "windows" / "kstruct.ico") if sys.platform == "win32" else None,
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="KStruct")
+
+# The VTK wheel's Linux libraries carry their full symbol tables (libvtkCommonCore 150 MB,
+# 92 MB without): strip them, ~160 MB. Only VTK's: the auditwheel-repaired libraries of
+# the other wheels were rewritten by patchelf, which strip can corrupt.
+if sys.platform.startswith("linux"):
+    import shutil
+    import subprocess
+
+    vtk_dir = Path(DISTPATH) / "KStruct" / "_internal" / "vtkmodules"
+    if shutil.which("strip") and vtk_dir.is_dir():
+        for lib in vtk_dir.glob("*.so*"):
+            subprocess.run(["strip", "--strip-unneeded", str(lib)], check=False)
 
 if sys.platform == "darwin":
     app = BUNDLE(

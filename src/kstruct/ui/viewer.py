@@ -7,20 +7,27 @@ from importlib import resources
 
 import numpy as np
 import pyvista as pv
-from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QKeySequence
+from PySide6.QtWidgets import QMenu, QToolBar, QToolButton, QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
 from scipy.spatial import cKDTree
 from vtkmodules.vtkCommonCore import VTK_FONT_FILE
-from vtkmodules.vtkRenderingCore import vtkCellPicker
+from vtkmodules.vtkCommonDataModel import vtkDataObject, vtkSelectionNode
+from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkHardwareSelector
 
 from kstruct.fem.mesh import FEMesh
 from kstruct.geometry import tessellate
+from kstruct.geometry.face_info import similar_faces, tangent_faces
 from kstruct.geometry.tessellate import bounding_diagonal
+from kstruct.i18n import N_, tr
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
 
 PART_COLORS = ["#9fb4c7", "#c7b29f", "#a8c79f", "#c79fbf", "#9fc7c3", "#c7c39f"]
 SELECT_COLOR = "#ffd23f"
+HIGHLIGHT_COLOR = "#38c6f4"  # faces of the list entry under the mouse
+PROBLEM_COLOR = "#e5484d"  # parts / faces an error message is about
+TRANSLUCENT_OPACITY = 0.3
 FIXTURE_COLORS = {
     FixtureKind.FIXED: "#2e9e5b",
     FixtureKind.ROLLER: "#2aa1b3",
@@ -31,6 +38,18 @@ FIXTURE_COLORS = {
 LOAD_COLOR = "#e8743b"
 BOLT_COLOR = "#4a4f57"
 CLICK_TOLERANCE_PX = 4  # press/release further apart than this is a rotate, not a click
+
+# standard views: (name, label, shortcut); the shortcuts follow the numeric keypad habit of
+# CAD programs (1 front, 3 right, 7 top, Ctrl for the opposite side, 0 isometric)
+VIEWS = [
+    ("iso", N_("등각 보기"), "0"),
+    ("front", N_("앞에서 보기"), "1"),
+    ("back", N_("뒤에서 보기"), "Ctrl+1"),
+    ("right", N_("오른쪽에서 보기"), "3"),
+    ("left", N_("왼쪽에서 보기"), "Ctrl+3"),
+    ("top", N_("위에서 보기"), "7"),
+    ("bottom", N_("아래에서 보기"), "Ctrl+7"),
+]
 
 # Netgen TRI6 (mid nodes on edges 12, 02, 01) -> VTK quadratic triangle (01, 12, 20)
 _TRI6_TO_VTK = [0, 1, 2, 5, 3, 4]
@@ -62,6 +81,7 @@ class ResultField:
 class ModelViewer(QWidget):
     selection_changed = Signal(list)  # list[FaceRef]
     probed = Signal(str)  # text describing the value under the cursor in result mode
+    notice = Signal(str)  # one-line message for the status bar
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -70,7 +90,9 @@ class ModelViewer(QWidget):
         self.plotter = QtInteractor(self, off_screen=False)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.plotter)
+        layout.setSpacing(0)
+        layout.addWidget(self._build_strip())
+        layout.addWidget(self.plotter, 1)
 
         from kstruct.ui import theme
 
@@ -83,9 +105,16 @@ class ModelViewer(QWidget):
         self._meshes: dict[int, pv.PolyData] = {}
         self._actors: dict[int, list] = {}
         self._actor_part: dict[str, int] = {}  # vtk actor address -> part id
-        self._hidden: set[int] = set()
+        self._hidden: set[int] = set()  # parts left out of the analysis (step 1)
+        self._view_hidden: set[int] = set()  # parts only hidden on screen (isolate / hide)
+        self._translucent: set[int] = set()  # see-through parts, clicks pass through them
+        self._see_through = False  # every part see-through (clicks still hit them)
         self._selection: list[FaceRef] = []
         self._face_colors: dict[FaceRef, str] = {}
+        self._highlight: list[FaceRef] = []
+        self._problem_parts: set[int] = set()
+        self._problem_faces: list[FaceRef] = []
+        self._box_mode = False
         self._overlay: list = []  # arrows etc.
         self._mesh_actor = None
         self._result_actor = None
@@ -94,8 +123,9 @@ class ModelViewer(QWidget):
         self._result_tree: cKDTree | None = None
         self._result_field: ResultField | None = None
         self._probe_actor = None
-        self.selection_enabled = True
+        self._selection_enabled = True
         self._press_pos: tuple[int, int] | None = None
+        self._right_pos: tuple[int, int] | None = None
 
         # deformation animation: surface points = base + factor(t) * delta
         self._anim_surface: pv.PolyData | None = None
@@ -112,6 +142,144 @@ class ModelViewer(QWidget):
         self._picker.SetTolerance(0.0005)
         self.plotter.iren.add_observer("LeftButtonPressEvent", self._on_press)
         self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._on_release)
+        self.plotter.iren.add_observer("RightButtonPressEvent", self._on_right_press)
+        self.plotter.iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
+
+    # --- view strip ----------------------------------------------------------------
+
+    def _build_strip(self) -> QToolBar:
+        """Thin bar above the 3D view: standard views, see-through, selection helpers."""
+        from kstruct.ui.help import topic
+
+        strip = QToolBar()
+        strip.setObjectName("viewStrip")
+        strip.setMovable(False)
+        strip.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        strip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+        def act(text, slot, key, shortcut=None, checkable=False) -> QAction:
+            a = QAction(text, self)
+            a.setToolTip(topic(key).short)
+            a.setCheckable(checkable)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+                a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+                self.addAction(a)  # shortcuts work while the menu is closed
+            a.triggered.connect(slot)
+            return a
+
+        self.view_actions: dict[str, QAction] = {}
+        views = QMenu(self)
+        for name, label, shortcut in VIEWS:
+            a = act(tr(label), lambda _=False, n=name: self.set_view(n), "view.views", shortcut)
+            views.addAction(a)
+            self.view_actions[name] = a
+        views.addSeparator()
+        self.show_all_action = act(tr("모든 부품 다시 보이기"), self.show_all_parts, "view.isolate")
+        views.addAction(self.show_all_action)
+        button = QToolButton()
+        button.setText(tr("보기 ▾"))
+        button.setToolTip(topic("view.views").short)
+        button.setMenu(views)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        strip.addWidget(button)
+        self.see_through_action = act(
+            tr("반투명"), self.set_see_through, "view.see_through", checkable=True
+        )
+        strip.addAction(self.see_through_action)
+        self._select_separator = strip.addSeparator()
+        self.box_action = act(
+            tr("영역 선택"), self.set_box_mode, "view.box_select", "B", checkable=True
+        )
+        self.similar_action = act(tr("같은 크기 모두"), self.select_similar, "view.similar", "S")
+        self.tangent_action = act(tr("이어진 면"), self.select_tangent, "view.tangent", "T")
+        self.clear_action = act(
+            tr("선택 해제"), self.clear_selection, "view.clear_selection", "Esc"
+        )
+        self._select_actions = [
+            self.box_action,
+            self.similar_action,
+            self.tangent_action,
+            self.clear_action,
+        ]
+        for a in self._select_actions:
+            strip.addAction(a)
+        self.strip = strip
+        return strip
+
+    @property
+    def selection_enabled(self) -> bool:
+        return self._selection_enabled
+
+    @selection_enabled.setter
+    def selection_enabled(self, on: bool) -> None:
+        """Face picking is on in the steps that attach things to faces (3, 4, 5)."""
+        self._selection_enabled = on
+        self._select_separator.setVisible(on)
+        for a in self._select_actions:
+            a.setVisible(on)
+            a.setEnabled(on)
+        if not on and self._box_mode:
+            self.set_box_mode(False)
+
+    def set_view(self, name: str) -> None:
+        p = self.plotter
+        {
+            "iso": p.view_isometric,
+            "front": p.view_xz,
+            "back": lambda: p.view_xz(negative=True),
+            "right": p.view_yz,
+            "left": lambda: p.view_yz(negative=True),
+            "top": p.view_xy,
+            "bottom": lambda: p.view_xy(negative=True),
+        }[name]()
+        p.render()
+
+    def set_see_through(self, on: bool) -> None:
+        self._see_through = bool(on)
+        self.see_through_action.setChecked(self._see_through)
+        self._apply_visibility()
+        self.plotter.render()
+
+    def isolate_part(self, part_id: int) -> None:
+        """Show only this part (on screen only: the analysis still uses every part)."""
+        self._view_hidden = set(self._actors) - {part_id}
+        self._apply_visibility()
+        self.plotter.render()
+
+    def hide_part_view(self, part_id: int) -> None:
+        self._view_hidden.add(part_id)
+        self._apply_visibility()
+        self.plotter.render()
+
+    def set_part_translucent(self, part_id: int, on: bool) -> None:
+        (self._translucent.add if on else self._translucent.discard)(part_id)
+        self._apply_visibility()
+        self.plotter.render()
+
+    def show_all_parts(self) -> None:
+        self._view_hidden.clear()
+        self._translucent.clear()
+        self._apply_visibility()
+        self.plotter.render()
+
+    @property
+    def view_hidden(self) -> set[int]:
+        return set(self._view_hidden)
+
+    def _apply_visibility(self) -> None:
+        # see-through parts use plain alpha blending: depth peeling looks slightly better
+        # but leaves the renderer in a state where box selection returns hidden faces
+        cad = self._result_actor is None
+        for part_id, actors in self._actors.items():
+            visible = cad and part_id not in self._hidden and part_id not in self._view_hidden
+            for actor in actors:
+                actor.SetVisibility(visible)
+            body = actors[0]
+            translucent = self._see_through or part_id in self._translucent
+            body.prop.opacity = TRANSLUCENT_OPACITY if translucent else 1.0
+            body.SetPickable(part_id not in self._translucent)
+        self.show_all_action.setEnabled(bool(self._view_hidden or self._translucent))
 
     # --- CAD model -----------------------------------------------------------------
 
@@ -139,8 +307,13 @@ class ModelViewer(QWidget):
         self._actors.clear()
         self._actor_part.clear()
         self._hidden.clear()
+        self._view_hidden.clear()
+        self._translucent.clear()
         self._selection.clear()
         self._face_colors.clear()
+        self._highlight.clear()
+        self._problem_parts.clear()
+        self._problem_faces.clear()
         self._overlay.clear()
         self._result_extras.clear()
         self._mesh_actor = self._result_actor = self._probe_actor = None
@@ -167,15 +340,14 @@ class ModelViewer(QWidget):
             self._meshes[part.id] = mesh
             self._actors[part.id] = [body, edges]
             self._actor_part[_address(body)] = part.id
+        self._apply_visibility()
         self._repaint()
         self.plotter.reset_camera()
         self.plotter.view_isometric()
 
     def set_part_visible(self, part_id: int, visible: bool) -> None:
         (self._hidden.discard if visible else self._hidden.add)(part_id)
-        if self._result_actor is None:
-            for actor in self._actors.get(part_id, []):
-                actor.SetVisibility(visible)
+        self._apply_visibility()
         self.plotter.render()
 
     def fit(self) -> None:
@@ -190,6 +362,55 @@ class ModelViewer(QWidget):
         self._selection = list(dict.fromkeys(refs))
         self._repaint()
         self.selection_changed.emit(self.selection)
+
+    def clear_selection(self) -> None:
+        if self._box_mode:
+            self.set_box_mode(False)
+        if self._selection:
+            self.set_selection([])
+
+    def set_highlight(self, refs: list[FaceRef]) -> None:
+        """Show which faces a list entry is about (painted under the selection)."""
+        refs = list(refs)
+        if refs != self._highlight:
+            self._highlight = refs
+            self._repaint()
+
+    def mark_problem(self, parts=(), faces=()) -> None:
+        """Paint the parts / faces an error message is about; cleared by clear_problem."""
+        self._problem_parts = set(parts)
+        self._problem_faces = list(faces)
+        self._repaint()
+
+    def clear_problem(self) -> None:
+        if self._problem_parts or self._problem_faces:
+            self._problem_parts.clear()
+            self._problem_faces.clear()
+            self._repaint()
+
+    def _expand_selection(self, finder, empty_message: str) -> None:
+        if not self._selection:
+            self.notice.emit(empty_message)
+            return
+        found = list(self._selection)
+        for ref in self._selection:
+            shape = self._project.part(ref.part_id).shape
+            found += [FaceRef(ref.part_id, i) for i in finder(shape, ref.face_index)]
+        added = len(dict.fromkeys(found)) - len(self._selection)
+        self.set_selection(found)
+        self.notice.emit(tr("면 {n}개를 더 선택했습니다.", n=added))
+
+    def select_similar(self) -> None:
+        """Add every face of the same kind and size (all holes of one diameter)."""
+        self._expand_selection(
+            similar_faces, tr("먼저 면을 하나 클릭한 다음 '같은 크기 모두'를 누르세요.")
+        )
+
+    def select_tangent(self) -> None:
+        """Add the faces joined smoothly to the selection (fillets, split holes)."""
+        self._expand_selection(
+            tangent_faces, tr("먼저 면을 하나 클릭한 다음 '이어진 면'을 누르세요.")
+        )
 
     def annotate(self, fixtures: list[Fixture], loads: list[Load], bolts=()) -> None:
         """Color fixture/load/bolt faces and draw load arrows."""
@@ -289,14 +510,19 @@ class ModelViewer(QWidget):
         selected = set(self._selection)
         for part_id, mesh in self._meshes.items():
             rgb = mesh.cell_data["rgb"]
-            rgb[:] = pv.Color(PART_COLORS[part_id % len(PART_COLORS)]).int_rgb
+            base = PROBLEM_COLOR if part_id in self._problem_parts else None
+            rgb[:] = pv.Color(base or PART_COLORS[part_id % len(PART_COLORS)]).int_rgb
             face_id = mesh.cell_data["face_id"]
-            for ref, color in self._face_colors.items():
-                if ref.part_id == part_id:
-                    rgb[face_id == ref.face_index] = pv.Color(color).int_rgb
-            for ref in selected:
-                if ref.part_id == part_id:
-                    rgb[face_id == ref.face_index] = pv.Color(SELECT_COLOR).int_rgb
+            layers = [
+                (self._face_colors.items()),
+                ((ref, PROBLEM_COLOR) for ref in self._problem_faces),
+                ((ref, HIGHLIGHT_COLOR) for ref in self._highlight),
+                ((ref, SELECT_COLOR) for ref in selected),
+            ]
+            for layer in layers:
+                for ref, color in layer:
+                    if ref.part_id == part_id:
+                        rgb[face_id == ref.face_index] = pv.Color(color).int_rgb
             rgb.VTKObject.Modified()
         self.plotter.render()
 
@@ -381,9 +607,7 @@ class ModelViewer(QWidget):
         self._result_points = boundary
         self._result_tree = cKDTree(points[boundary])
         self._result_field = field
-        for actors in self._actors.values():
-            for actor in actors:
-                actor.SetVisibility(False)
+        self._apply_visibility()
         for actor in self._overlay:
             actor.SetVisibility(False)
         if self._animated and self._anim_surface is not None:
@@ -435,9 +659,7 @@ class ModelViewer(QWidget):
             self.plotter.remove_actor(self._probe_actor)
             self._probe_actor = None
         self._result_field = None
-        for part_id, actors in self._actors.items():
-            for actor in actors:
-                actor.SetVisibility(part_id not in self._hidden)
+        self._apply_visibility()
         for actor in self._overlay:
             actor.SetVisibility(True)
         if render:
@@ -497,6 +719,121 @@ class ModelViewer(QWidget):
             self.set_selection(self._selection)
         else:
             self.set_selection([ref] if ref is not None else [])
+
+    def _on_right_press(self, *_args) -> None:
+        self._right_pos = self.plotter.iren.get_event_position()
+
+    def _on_right_release(self, *_args) -> None:
+        pos = self.plotter.iren.get_event_position()
+        start, self._right_pos = self._right_pos, None
+        if start is None or np.hypot(pos[0] - start[0], pos[1] - start[1]) > CLICK_TOLERANCE_PX:
+            return  # a right-drag zooms
+        if self._result_actor is not None or self._project is None:
+            return
+        ref = self._pick(*pos)
+        # after VTK has finished with the event: a modal menu inside its callback can
+        # leave the interactor style mid-gesture
+        QTimer.singleShot(0, lambda: self._context_menu(ref))
+
+    def context_menu_actions(self, ref: FaceRef | None) -> list[tuple[str, object]]:
+        """(label, callback) pairs of the right-click menu over a part (None: empty spot)."""
+        items: list[tuple[str, object]] = []
+        if ref is not None:
+            pid = ref.part_id
+            items.append((tr("이 부품만 보기"), lambda: self.isolate_part(pid)))
+            items.append((tr("이 부품 숨기기 (화면에서만)"), lambda: self.hide_part_view(pid)))
+            items.append((tr("반투명 (클릭이 통과)"), lambda: self.set_part_translucent(pid, True)))
+            if self._selection_enabled:
+                if ref not in self._selection:
+                    items.append((tr("이 면 선택"), lambda: self.set_selection([ref])))
+                items.append((tr("같은 크기 면 모두 선택"), self._menu_select(ref, True)))
+                items.append((tr("이어진 면 선택"), self._menu_select(ref, False)))
+        if self._view_hidden or self._translucent:
+            items.append((tr("모든 부품 다시 보이기"), self.show_all_parts))
+        return items
+
+    def _menu_select(self, ref: FaceRef, similar: bool):
+        def run():
+            if ref not in self._selection:
+                self.set_selection([ref])
+            (self.select_similar if similar else self.select_tangent)()
+
+        return run
+
+    def _context_menu(self, ref: FaceRef | None) -> None:
+        items = self.context_menu_actions(ref)
+        if not items:
+            return
+        menu = QMenu(self)
+        for label, callback in items:
+            menu.addAction(label, callback)
+        menu.exec(QCursor.pos())
+
+    # --- box selection ---------------------------------------------------------------
+
+    def set_box_mode(self, on: bool) -> None:
+        """Left-drag draws a rectangle and selects the visible faces inside it (Ctrl adds
+        to the selection); rotating is off meanwhile (middle button pans, wheel zooms)."""
+        on = bool(on) and self._selection_enabled
+        if on == self._box_mode:
+            self.box_action.setChecked(on)
+            return
+        self._box_mode = on
+        self.box_action.setChecked(on)
+        iren = self.plotter.iren
+        if on:
+            self.plotter.enable_rubber_band_2d_style()
+            style = iren.interactor.GetInteractorStyle()
+            style.AddObserver("SelectionChangedEvent", self._box_selected)
+            self.notice.emit(
+                tr("영역 선택: 끌어서 사각형을 그리면 보이는 면이 선택됩니다. Ctrl을 누르면 추가.")
+            )
+        else:
+            self.plotter.enable_trackball_style()
+
+    def _box_selected(self, style, _event) -> None:
+        (x0, y0), (x1, y1) = style.GetStartPosition(), style.GetEndPosition()
+        if abs(x1 - x0) <= CLICK_TOLERANCE_PX and abs(y1 - y0) <= CLICK_TOLERANCE_PX:
+            return  # a click: handled by _on_release like any other
+        additive = bool(self.plotter.iren.interactor.GetControlKey())
+        self.box_select(x0, y0, x1, y1, additive)
+
+    def faces_in_box(self, x0: int, y0: int, x1: int, y1: int) -> list[FaceRef]:
+        """Faces with a visible (not hidden behind others) bit inside the rectangle in
+        display coordinates (origin bottom left)."""
+        selector = vtkHardwareSelector()
+        selector.SetRenderer(self.plotter.renderer)
+        selector.SetFieldAssociation(vtkDataObject.FIELD_ASSOCIATION_CELLS)
+        selector.SetArea(int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
+        # the SSAA render pass garbles the selection colour buffer ("too many props")
+        self.plotter.disable_anti_aliasing()
+        # render the current state first: an opacity changed since the last frame (parts
+        # made see-through and back) otherwise left stale depth, and faces behind showed up
+        self.plotter.render()
+        try:
+            result = selector.Select()
+        finally:
+            self.plotter.enable_anti_aliasing("ssaa")
+        found: list[FaceRef] = []
+        if result is None:
+            return found
+        for i in range(result.GetNumberOfNodes()):
+            node = result.GetNode(i)
+            prop = node.GetProperties().Get(vtkSelectionNode.PROP())
+            part_id = self._actor_part.get(_address(prop)) if prop is not None else None
+            ids = node.GetSelectionList()
+            if part_id is None or ids is None:
+                continue
+            cells = np.array([ids.GetValue(j) for j in range(ids.GetNumberOfTuples())], dtype=int)
+            face_id = self._meshes[part_id].cell_data["face_id"]
+            cells = cells[(cells >= 0) & (cells < len(face_id))]
+            found += [FaceRef(part_id, int(f)) for f in np.unique(face_id[cells])]
+        return list(dict.fromkeys(found))
+
+    def box_select(self, x0: int, y0: int, x1: int, y1: int, additive: bool = False) -> None:
+        found = self.faces_in_box(x0, y0, x1, y1)
+        self.set_selection((self._selection if additive else []) + found)
+        self.notice.emit(tr("면 {n}개를 선택했습니다.", n=len(self._selection)))
 
     def _pick(self, x: int, y: int) -> FaceRef | None:
         if not self._picker.Pick(x, y, 0, self.plotter.renderer):
