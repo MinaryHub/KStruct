@@ -34,6 +34,9 @@ CASES = {
     "friction": "normal",
 }
 RESULT_TOLERANCE = 1e-6  # relative change of a fingerprint number still called "the same"
+# friction iterates to a tolerance (contact.FRICTION_TOL): another machine's BLAS can stop
+# it at a slightly different point
+CASE_TOLERANCE = {"friction": 1e-3}
 
 
 def _bracket(case: str):
@@ -208,20 +211,21 @@ def _child(case: str, grade: str, profile: bool) -> dict:
     return json.loads(lines[-1])
 
 
-def check(rows: list[dict], baseline: dict, tolerance: float) -> list[str]:
+def check(rows: list[dict], baseline: dict, tolerance: float, times: bool = True) -> list[str]:
     """Slower than tolerance × baseline, or a fingerprint number that moved."""
     problems = []
     for row in rows:
         base = baseline.get(row["case"])
         if base is None:
             continue
-        if row["solve_s"] > tolerance * base["solve_s"] + 0.5:
+        if times and row["solve_s"] > tolerance * base["solve_s"] + 0.5:
             problems.append(
                 f"{row['case']}: solve {row['solve_s']} s > {tolerance} × {base['solve_s']} s"
             )
         for key, value in base.get("result", {}).items():
             new = row["result"].get(key)
-            if new is None or abs(new - value) > RESULT_TOLERANCE * max(abs(value), 1e-12):
+            tol = CASE_TOLERANCE.get(row["case"], RESULT_TOLERANCE)
+            if new is None or abs(new - value) > tol * max(abs(value), 1e-12):
                 problems.append(f"{row['case']}: {key} {value!r} -> {new!r}")
     return problems
 
@@ -234,6 +238,9 @@ def main() -> int:
     parser.add_argument("--json", type=Path, help="write the rows to this file")
     parser.add_argument("--check", type=Path, help="baseline JSON to compare with")
     parser.add_argument("--tolerance", type=float, default=1.5, help="allowed slow-down")
+    parser.add_argument(
+        "--results-only", action="store_true", help="--check the results, not the times"
+    )
     parser.add_argument("--one", help=argparse.SUPPRESS)  # child process
     args = parser.parse_args()
 
@@ -260,7 +267,9 @@ def main() -> int:
     if args.json:
         args.json.write_text(json.dumps({r["case"]: r for r in rows}, indent=1) + "\n")
     if args.check:
-        problems = check(rows, json.loads(args.check.read_text()), args.tolerance)
+        problems = check(
+            rows, json.loads(args.check.read_text()), args.tolerance, not args.results_only
+        )
         for p in problems:
             print("FAIL", p)
         return 1 if problems else 0
