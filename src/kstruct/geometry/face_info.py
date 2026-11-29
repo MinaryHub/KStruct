@@ -105,3 +105,96 @@ def faces_centroid(faces: list[TopoDS_Face]):
         acc += area * np.array(props.CentreOfMass().Coord())
         total += area
     return acc / total if total > 0 else acc
+
+
+SIMILAR_TOLERANCE = 5e-3  # relative difference in radius / area still called "the same"
+TANGENT_ANGLE = 0.02  # rad (≈1°): faces meeting smoother than this continue each other
+
+
+def similar_faces(shape, index: int) -> list[int]:
+    """Faces of the same kind and size as face `index` (faces_of order, itself included):
+    for a cylinder every cylinder of the same radius (all the bolt holes, both halves of
+    a split hole), otherwise faces of the same surface type and area (repeated bosses)."""
+    from kstruct.geometry.tessellate import faces_of
+
+    faces = faces_of(shape)
+
+    def key(face):
+        surface = BRepAdaptor_Surface(face)
+        kind = surface.GetType()
+        if kind == GeomAbs_Cylinder:
+            return kind, surface.Cylinder().Radius(), None
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        # planes also face the same way: the tops of repeated bosses, not a plate's top
+        # and bottom
+        normal = outward_normal(face) if kind == GeomAbs_Plane else None
+        return kind, props.Mass(), normal
+
+    kind, size, normal = key(faces[index])
+    found = []
+    for i, face in enumerate(faces):
+        k, s, n = key(face)
+        if k != kind or abs(s - size) > SIMILAR_TOLERANCE * max(abs(size), 1e-9):
+            continue
+        if normal is not None and (
+            n is None or sum(a * b for a, b in zip(n, normal, strict=True)) < 0.999
+        ):
+            continue
+        found.append(i)
+    return found
+
+
+def tangent_faces(shape, index: int) -> list[int]:
+    """Face `index` and every face joined to it through smooth (tangent) edges: a fillet
+    with the faces it rounds, a hole split into halves, a slot's walls and ends."""
+    from OCP.BRepLib import BRepLib
+    from OCP.GeomAbs import GeomAbs_C0
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    from kstruct.geometry.tessellate import faces_of
+
+    faces = faces_of(shape)
+    edges = IndexedEdges()
+    edge_faces: dict[int, set[int]] = {}
+    for i, face in enumerate(faces):
+        explorer = TopExp_Explorer(face, TopAbs_EDGE)
+        while explorer.More():
+            edge_faces.setdefault(edges.add(explorer.Current()), set()).add(i)
+            explorer.Next()
+    neighbours: dict[int, set[int]] = {}
+    for k, owners in edge_faces.items():
+        if len(owners) != 2:
+            continue  # a seam (one face) or a non-manifold edge
+        a, b = sorted(owners)
+        edge = TopoDS.Edge(edges.key(k))
+        # ContinuityOfFaces does not store anything in the shape (EncodeRegularity
+        # would, and change the brep bytes the saved mesh is keyed on)
+        if BRepLib.ContinuityOfFaces_s(edge, faces[a], faces[b], TANGENT_ANGLE) != GeomAbs_C0:
+            neighbours.setdefault(a, set()).add(b)
+            neighbours.setdefault(b, set()).add(a)
+    seen = {index}
+    todo = [index]
+    while todo:
+        for j in neighbours.get(todo.pop(), ()):
+            if j not in seen:
+                seen.add(j)
+                todo.append(j)
+    return sorted(seen)
+
+
+class IndexedEdges:
+    """Edges numbered by identity (an edge shared by two faces gets one number)."""
+
+    def __init__(self) -> None:
+        from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher
+
+        self._map = IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher()
+
+    def add(self, edge) -> int:
+        return self._map.Add(edge)
+
+    def key(self, k: int):
+        return self._map.FindKey(k)

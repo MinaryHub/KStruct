@@ -159,6 +159,10 @@ QToolBar QToolButton {{
 QToolBar QToolButton:hover {{ background: {t.raised}; }}
 QToolBar QToolButton:pressed {{ background: {t.border}; }}
 QToolBar QToolButton::menu-indicator {{ image: none; }}
+QToolBar QToolButton:checked {{ background: {t.raised}; color: {t.accent}; font-weight: 700; }}
+/* the slim bar above the 3D view */
+QToolBar#viewStrip {{ padding: 1px 8px; }}
+QToolBar#viewStrip QToolButton {{ padding: 3px 8px; }}
 QLabel#appName {{ font-size: 15pt; font-weight: 700; color: {t.text}; padding: 0 12px 0 2px; }}
 QLabel#appName[accent="true"] {{ color: {t.accent}; }}
 

@@ -43,7 +43,12 @@ Progress = Callable[[float, str], None]
 
 
 class SolverError(Exception):
-    pass
+    """An analysis that cannot be done as set up. `parts`: the parts it is about, when the
+    solver knows (the UI paints them)."""
+
+    def __init__(self, *args, parts=()) -> None:
+        super().__init__(*args)
+        self.parts = tuple(parts)
 
 
 def element_dofs(tets: np.ndarray) -> np.ndarray:

@@ -46,7 +46,13 @@
   "view.face_pick": {
     "title": "Face selection",
     "short": "Click a face of a part to select it. Ctrl+click to select several faces.",
-    "detail": "Click a face with the left mouse button and it is highlighted in yellow. Hold Ctrl while clicking to select several faces together; click an empty area to clear the selection."
+    "detail": "Click a face with the left mouse button and it is highlighted in yellow. Hold Ctrl while clicking to select several faces together; click an empty area to clear the selection.",
+    "related": [
+      "view.box_select",
+      "view.similar",
+      "view.tangent",
+      "view.isolate"
+    ]
   },
   "view.fit": {
     "title": "Fit to view",
@@ -559,5 +565,44 @@
     "title": "GitHub token (optional)",
     "short": "Usually leave this empty. Enter one only if update checks are blocked by the 'rate limit'.",
     "detail": "The KStruct repository is public, so updates can be checked and downloaded without a token. However, GitHub limits requests without sign-in to 60 per hour from the same internet address, so if your whole company goes out through one address, you may get a 'rate limit' error. In that case, create a token with no permissions (read-only access to public repositories) under GitHub → Settings → Developer settings → Personal access tokens and paste it here. The token is saved in the user data folder on this computer (prefs.json). You can also set it with the environment variable KSTRUCT_GITHUB_TOKEN, which then takes precedence."
+  },
+  "view.views": {
+    "title": "View direction",
+    "short": "Look from the front, back, sides, top, bottom or at an angle (shortcuts 1, 3, 7; with Ctrl the opposite side; 0 isometric).",
+    "detail": "Choose from the 'View' menu or press a number key, following the numeric-keypad habit of CAD programs: <b>1</b> front, <b>3</b> right, <b>7</b> top, <b>Ctrl+1/3/7</b> the opposite side (back, left, bottom), <b>0</b> isometric.<br><br>While you are typing in an input box the number goes into the box instead. The full list is under 'Keyboard shortcuts' in the info menu (Ctrl+/)."
+  },
+  "view.see_through": {
+    "title": "See-through",
+    "short": "Draws every part see-through so faces inside or behind become visible.",
+    "detail": "Clicks still hit the front-most face. To pick an inner face, right-click the part in front in the 3D view and choose 'See-through (clicks pass through)' or 'Hide this part'."
+  },
+  "view.isolate": {
+    "title": "Show and hide parts (view only)",
+    "short": "Right-click a part in the 3D view or in the part list to show only that part or hide it.",
+    "detail": "<b>Show only this part</b>, <b>Hide this part</b> and <b>See-through (clicks pass through)</b> only change the view; the analysis still uses every part. Use them to pick contact faces or holes inside an assembly. 'Show all parts again' in the 'View' menu undoes them.<br><br>To leave a part out of the analysis, untick it in the part list of step 1.",
+    "related": [
+      "view.parts",
+      "view.face_pick"
+    ]
+  },
+  "view.box_select": {
+    "title": "Box select",
+    "short": "Drag a rectangle to select every visible face inside it (shortcut B).",
+    "detail": "While it is on, a left drag draws a rectangle instead of rotating (middle drag pans, the wheel zooms). Faces hidden behind others are not selected. Hold Ctrl while dragging to add to the selection. Press it again or Esc to turn it off."
+  },
+  "view.similar": {
+    "title": "All same size",
+    "short": "Adds every face of the same kind and size as the selected one (shortcut S): all the bolt holes at once.",
+    "detail": "For a cylinder it finds the <b>cylinders of the same radius</b> (every hole of that diameter, both halves of a split hole); for a plane, the <b>planes with the same area facing the same way</b>; for other faces, faces of the same kind and area. Only within the same part."
+  },
+  "view.tangent": {
+    "title": "Connected faces",
+    "short": "Adds every face joined smoothly to the selection (shortcut T): fillets, rounded slots, split holes.",
+    "detail": "Follows the faces that continue across an edge without a corner. Selecting a fillet, for example, also selects the faces on both sides of it; selecting one wall of a slot also selects the wall and its round ends."
+  },
+  "view.clear_selection": {
+    "title": "Clear selection",
+    "short": "Deselects all faces (shortcut Esc).",
+    "detail": "Also turns box select off. Clicking an empty spot in the 3D view clears the selection too."
   }
 }

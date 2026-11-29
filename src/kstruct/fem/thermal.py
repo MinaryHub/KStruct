@@ -238,7 +238,8 @@ def solve_thermal(
                     "{names} 부품에 온도의 기준이 없습니다. 이 부품에 '고정 온도'·'대류 냉각'·"
                     "'복사 냉각' 중 하나를 지정하거나, 기준이 있는 부품과 접합(맞닿은 면 연결)하세요.",
                     names=names,
-                )
+                ),
+                parts=sorted(group),
             )
     faces = {}
     for i, ld in enumerate(loads):
