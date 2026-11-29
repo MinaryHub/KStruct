@@ -276,5 +276,21 @@
  "단위나 수식도 입력할 수 있습니다 (예: 10 kN, 2 in, =1500*9.81)": "Units and arithmetic are accepted too (e.g. 10 kN, 2 in, =1500*9.81)",
  "측정": "Measure",
  "측정: 면을 클릭하면 면적·지름을, 두 점을 차례로 클릭하면 거리를 알려 줍니다.": "Measure: click a face for its area and diameter, two points in turn for their distance.",
- "점 {n}: {face}": "Point {n}: {face}"
+ "점 {n}: {face}": "Point {n}: {face}",
+ "결과 비교": "Compare results",
+ "이 결과를 비교 기준으로": "Use this result as the reference",
+ "기준과의 차이를 색으로 보기": "Show the difference from the reference in colour",
+ "기준 결과를 화면에 보기": "Show the reference result",
+ "이 결과를 비교 기준으로 정했습니다.": "This result is now the reference for comparison.",
+ "판정 안전율": "Governing safety factor",
+ "같은 메시라 차이를 색으로 볼 수 있습니다.": "Same mesh: the difference can be shown in colour.",
+ "메시가 달라(형상·메시 변경) 숫자만 비교합니다.": "The mesh differs (shape or mesh changed): only the numbers are compared.",
+ "기준: {label}": "Reference: {label}",
+ "기준": "Reference",
+ "지금": "Now",
+ "변화": "Change",
+ "기준: {title}": "Reference: {title}",
+ "차이 (지금 − 기준): {title}": "Difference (now − reference): {title}",
+ "색으로 본 차이: 최대 {d:.4g} {unit}": "Difference shown in colour: largest {d:.4g} {unit}",
+ "<b>차이 없음</b>: 두 결과가 같습니다(최대 차이 0).": "<b>No difference</b>: the two results are the same (largest difference 0)."
 }

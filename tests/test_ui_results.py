@@ -178,3 +178,50 @@ def test_vibration_response_in_the_window(qtbot, tmp_path):
         lambda: window.result is not None and window.result.harmonic is None, timeout=120_000
     )
     assert not panel.freq_box.isVisibleTo(panel)
+
+
+def test_compare_with_a_reference_result(qtbot):
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot)
+    panel = window.panels[mw.STEP_RESULT]
+    assert panel.compare_box.isVisibleTo(panel) and not panel.compare_diff.isVisibleTo(panel)
+    window.pin_reference()
+    assert window.reference is not None and panel.compare_diff.isEnabled()
+    fos = window.summary.governing_fos
+
+    window.solve()  # the same model again: the same mesh, the same answer
+    qtbot.waitUntil(lambda: window.result is not window.reference[2], timeout=120_000)
+    panel.compare_diff.setChecked(True)
+    assert window.compare_view == "diff"
+    assert window.compare_difference[0] == 0.0
+    assert "차이 없음" in panel.compare_text.text()
+
+    # twice the load: the difference map shows the change, the table the numbers
+    window.project.loads[0].vector = (0, 0, -4000.0)
+    window._project_changed()
+    before = window.result
+    window.solve()
+    qtbot.waitUntil(
+        lambda: window.result is not None and window.result is not before, timeout=120_000
+    )
+    assert window.same_mesh_as_reference()
+    panel.compare_diff.setChecked(True)
+    field = window.result_field("vm")
+    ref = window._with_reference(lambda: window.result.von_mises)
+    assert field.values == pytest.approx(window.result.von_mises - ref, abs=1e-9)
+    assert f"{fos:.2f}" in panel.compare_text.text()
+    assert f"{window.summary.governing_fos:.2f}" in panel.compare_text.text()
+    panel.compare_ref.setChecked(True)
+    assert window.compare_view == "ref" and not panel.compare_diff.isChecked()
+    assert window.result_field("vm").title.startswith("기준")
+
+    window.project.mesh_quality = "normal"  # another mesh: numbers only
+    window.invalidate_mesh()
+    before = window.result
+    window.solve()
+    qtbot.waitUntil(
+        lambda: window.result is not None and window.result is not before, timeout=120_000
+    )
+    assert not window.same_mesh_as_reference() and not panel.compare_diff.isEnabled()
+    assert "숫자만" in panel.compare_text.text()

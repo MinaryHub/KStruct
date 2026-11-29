@@ -203,6 +203,10 @@ class MainWindow(QMainWindow):
         self.overview: CaseOverview | None = None
         # key numbers of the previous strength run, for the "compared with last time" line
         self.previous: dict | None = None
+        # result kept for comparison: (label, mesh, result, summary) and what is shown
+        self.reference: tuple | None = None
+        self.compare_view: str | None = None  # None, "diff" (now − reference) or "ref"
+        self.compare_difference = (0.0, "")  # largest |now − reference| shown, unit
         self._trial_material: str | None = None  # material the result now shows, if tried
         self._envelope: tuple | None = None  # (result, summary) of the worst-of-all-cases view
         self._mesh_check_line: str | None = None  # outcome of the last mesh check
@@ -1014,6 +1018,7 @@ class MainWindow(QMainWindow):
         self.mesh = self.result = self.summary = None
         self.case_results = self.overview = None
         self.previous = None
+        self.reference, self.compare_view = None, None
         self.viewer.load_project(project)
         for part in project.parts:
             if not part.visible:
@@ -1562,6 +1567,7 @@ class MainWindow(QMainWindow):
             panel.set_modes(None)
             panel.animate.setChecked(False)
         self._configure_frequencies(panel)
+        self._configure_compare(panel)
         if self.case_results and len(self.case_results) > 1:
             labels = [
                 f"{name} — {VERDICT_STYLE[s.verdict][0]} {s.governing_fos:.2f}"
@@ -1631,6 +1637,120 @@ class MainWindow(QMainWindow):
         self.summary = summarize(project, self.result, standards.effective_pack(project))
         self._configure_result_panel()
         self.show_result()
+
+    # --- comparing with a reference result ----------------------------------------------
+
+    def pin_reference(self) -> None:
+        """Keep the shown strength result as the reference the next ones are compared
+        with (side by side numbers; colours of the difference on the same mesh)."""
+        r = self.result
+        if not isinstance(r, StaticResult) or not isinstance(self.summary, Summary):
+            return
+        label = (self._key_numbers() or {}).get("label", "")
+        self.reference = (label, self.mesh, r, self.summary)
+        self.compare_view = None
+        self._configure_compare(self.panels[STEP_RESULT])
+        self.show_result()
+        self.statusBar().showMessage(tr("이 결과를 비교 기준으로 정했습니다."), 5000)
+
+    def same_mesh_as_reference(self) -> bool:
+        if self.reference is None or self.mesh is None:
+            return False
+        ref = self.reference[1]
+        return (
+            ref is self.mesh
+            or ref.nodes.shape == self.mesh.nodes.shape
+            and ref.tets.shape == self.mesh.tets.shape
+            and np.array_equal(ref.nodes, self.mesh.nodes)
+            and np.array_equal(ref.tets, self.mesh.tets)
+        )
+
+    def set_compare_view(self, view: str | None) -> None:
+        if view == "diff" and not self.same_mesh_as_reference():
+            view = None
+        if view == "ref" and self.reference is None:
+            view = None
+        self.compare_view = view
+        self._configure_compare(self.panels[STEP_RESULT])
+        self.show_result()
+
+    def _configure_compare(self, panel) -> None:
+        r = self.result
+        strength = isinstance(r, StaticResult) and isinstance(self.summary, Summary)
+        panel.compare_box.setVisible(strength)
+        has_ref = self.reference is not None and strength
+        same = has_ref and self.same_mesh_as_reference()
+        if not same and self.compare_view == "diff" or not has_ref:
+            self.compare_view = None
+        for box, view, enabled in (
+            (panel.compare_diff, "diff", same),
+            (panel.compare_ref, "ref", has_ref),
+        ):
+            box.blockSignals(True)
+            box.setChecked(self.compare_view == view)
+            box.setEnabled(enabled)
+            box.setVisible(has_ref)
+            box.blockSignals(False)
+        panel.compare_text.setText(self._compare_html(same) if has_ref else "")
+
+    def _compare_html(self, same_mesh: bool) -> str:
+        """Reference and current key numbers side by side."""
+        label, _, _, ref = self.reference
+        now = self.summary
+        us = system_of(self.project)
+
+        def change(a, b):
+            return f"{(b - a) / a * 100:+.1f}%" if a else ""
+
+        rows = [
+            (
+                tr("판정 안전율"),
+                f"{ref.governing_fos:.2f}",
+                f"{now.governing_fos:.2f}",
+                change(ref.governing_fos, now.governing_fos),
+            ),
+            (
+                tr("최대 응력"),
+                fmt(us, "stress", max(p.max_stress for p in ref.parts), ",.1f"),
+                fmt(us, "stress", max(p.max_stress for p in now.parts), ",.1f"),
+                change(max(p.max_stress for p in ref.parts), max(p.max_stress for p in now.parts)),
+            ),
+            (
+                tr("최대 변형"),
+                fmt(us, "length", ref.max_disp),
+                fmt(us, "length", now.max_disp),
+                change(ref.max_disp, now.max_disp),
+            ),
+        ]
+        cells = "".join(
+            f"<tr><td>{name}</td><td align='right'>{a}</td><td align='right'><b>{b}</b></td>"
+            f"<td align='right'>{d}</td></tr>"
+            for name, a, b, d in rows
+        )
+        note = (
+            tr("같은 메시라 차이를 색으로 볼 수 있습니다.")
+            if same_mesh
+            else tr("메시가 달라(형상·메시 변경) 숫자만 비교합니다.")
+        )
+        return (
+            tr("기준: {label}", label=html.escape(label))
+            + "<table cellspacing='0' cellpadding='2' width='100%'>"
+            + f"<tr><th></th><th align='right'>{tr('기준')}</th>"
+            + f"<th align='right'>{tr('지금')}</th><th align='right'>{tr('변화')}</th></tr>"
+            + cells
+            + "</table>"
+            + note
+        )
+
+    def _with_reference(self, fn):
+        """Run fn with the reference result standing in for the current one."""
+        _, mesh, result, summary = self.reference
+        saved = self.mesh, self.result, self.summary
+        self.mesh, self.result, self.summary = mesh, result, summary
+        try:
+            return fn()
+        finally:
+            self.mesh, self.result, self.summary = saved
 
     def check_mesh(self) -> None:
         """Solve the shown load case once more on the next finer mesh and report how much
@@ -1898,6 +2018,30 @@ class MainWindow(QMainWindow):
         return r.displacement
 
     def result_field(self, key: str) -> ResultField:
+        """The field to show, in display units; with a reference result pinned, the
+        reference's field or the difference (now − reference) on the same mesh."""
+        if self.compare_view == "diff" and self.same_mesh_as_reference():
+            now = self._display_field(key)
+            ref = self._with_reference(lambda: self._display_field(key))
+            diff = now.values - ref.values  # in display units: a °F offset cancels
+            lim = float(np.abs(diff).max())
+            field = ResultField(
+                diff,
+                tr("차이 (지금 − 기준): {title}", title=now.title),
+                "coolwarm",
+                (-lim, lim) if lim > 0 else (-1.0, 1.0),
+                now.unit,
+            )
+            field.extreme = "both" if lim > 0 else "none"
+            self.compare_difference = (lim, now.unit)
+            return field
+        if self.compare_view == "ref" and self.reference is not None:
+            field = self._with_reference(lambda: self._display_field(key))
+            field.title = tr("기준: {title}", title=field.title)
+            return field
+        return self._display_field(key)
+
+    def _display_field(self, key: str) -> ResultField:
         field = self._result_field_internal(key)
         # the end worth pointing at: the weakest spot for safety factors and life, both
         # ends for signed values, else the largest
@@ -2046,9 +2190,29 @@ class MainWindow(QMainWindow):
             normal = np.zeros(3)
             normal[axis] = -1.0  # keep the lower side, look at the cut face
             clip = (normal, origin)
+        if self.compare_view == "diff":
+            lim, unit = self.compare_difference
+            panel.compare_text.setText(
+                self._compare_html(True)
+                + "<br>"
+                + (
+                    tr("색으로 본 차이: 최대 {d:.4g} {unit}", d=lim, unit=unit)
+                    if lim > 0
+                    else tr("<b>차이 없음</b>: 두 결과가 같습니다(최대 차이 0).")
+                )
+            )
+        mesh, displacement = self.mesh, self._displacement()
+        if self.compare_view == "ref" and self.reference is not None:
+            mesh, displacement, scale = self._with_reference(
+                lambda: (
+                    self.mesh,
+                    self._displacement(),
+                    self.deformation_scale(panel.scale_key()),
+                )
+            )
         self.viewer.show_result(
-            self.mesh,
-            self._displacement(),
+            mesh,
+            displacement,
             field,
             scale,
             symmetric=isinstance(self.result, (ModalResult, BucklingResult)),

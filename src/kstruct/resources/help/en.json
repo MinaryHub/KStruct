@@ -677,5 +677,10 @@
     "title": "Measure",
     "short": "Measures face area, hole diameter and axis, and the distance between two points (shortcut M).",
     "detail": "While it is on, clicking a face shows its area (needed to convert pressure to force and back) and, for a hole or shaft, its diameter and axis direction in the status bar. Clicking a second point shows the distance between the two points and their X, Y, Z differences and draws a line. A third click starts a new measurement.<br><br>While measuring, clicks do not select faces. Press it again to turn it off."
+  },
+  "result.compare": {
+    "title": "Compare results",
+    "short": "Keep this result as the reference and compare it side by side with the result after a design change.",
+    "detail": "After 'Use this result as the reference', change thickness, material, loads etc. and analyse again: the governing safety factor, the largest stress and the largest deflection are shown for the reference and now, side by side.<br><br>On an identical mesh (shape and mesh grade unchanged) the <b>difference can be shown in colour</b>: now − reference. 'Show the reference result' brings the reference back on screen to switch between the two. The reference stays until another model is opened."
   }
 }
