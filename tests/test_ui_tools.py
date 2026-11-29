@@ -344,3 +344,35 @@ def test_unheld_part_is_painted_and_the_fix_step_offered(qtbot):
     assert window.viewer._problem_parts == {1}
     window._project_changed()  # the next edit clears the marking
     assert window.viewer._problem_parts == set()
+
+
+def test_symmetry_button_and_templates_in_the_window(qtbot, monkeypatch, tmp_path):
+    from kstruct import paths
+    from kstruct.geometry.face_info import face_at
+    from kstruct.model import FaceRef, Fixture, FixtureKind
+    from kstruct.ui import main_window as mw
+
+    monkeypatch.setattr(paths, "templates_path", lambda: tmp_path / "templates.json")
+    window = _window(qtbot)
+    window.warn = lambda text, *a, **k: pytest.fail(text)
+    window.open_sample("bracket")
+    window._go(mw.STEP_FIXTURE)
+    panel = window.panels[mw.STEP_FIXTURE]
+    shape = window.project.parts[0].shape
+    back = FaceRef(0, face_at(shape, (0, 30, 40)))
+    window.viewer.set_selection([back])
+    panel.symmetry_btn.click()
+    (fx,) = window.project.fixtures
+    assert fx.kind == FixtureKind.ROLLER and fx.symmetry and fx.faces == [back]
+    assert panel.items.item(0).text().startswith("대칭면")
+
+    window.project.fixtures = [Fixture(FixtureKind.FIXED, [back])]
+    window.save_template("뒷면 고정")
+    assert "뒷면 고정" in window.template_names()
+    window.project.fixtures = []
+    assert window.apply_template("뒷면 고정") == (1, 0, 0)
+    assert window.project.fixtures[0].faces == [back]
+    assert window.apply_template("자중 (중력 −Z)") == (0, 1, 0)
+    assert window.project.loads[-1].vector == (0, 0, -9810.0)
+    window.undo()  # a template is one undoable edit
+    assert not window.project.loads

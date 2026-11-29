@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import sys
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QListWidgetItem,
     QMainWindow,
@@ -37,6 +39,7 @@ from PySide6.QtWidgets import (
 from kstruct import diagnose, i18n, meshcheck, standards, whatif
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
 from kstruct.fem.buckling import BucklingResult, solve_buckling
+from kstruct.fem.harmonic import solve_harmonic
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.modal import ModalResult, solve_modal
 from kstruct.fem.nonlinear import unsupported as nonlinear_unsupported
@@ -201,6 +204,10 @@ class MainWindow(QMainWindow):
         self.overview: CaseOverview | None = None
         # key numbers of the previous strength run, for the "compared with last time" line
         self.previous: dict | None = None
+        # result kept for comparison: (label, mesh, result, summary) and what is shown
+        self.reference: tuple | None = None
+        self.compare_view: str | None = None  # None, "diff" (now − reference) or "ref"
+        self.compare_difference = (0.0, "")  # largest |now − reference| shown, unit
         self._trial_material: str | None = None  # material the result now shows, if tried
         self._envelope: tuple | None = None  # (result, summary) of the worst-of-all-cases view
         self._mesh_check_line: str | None = None  # outcome of the last mesh check
@@ -1012,6 +1019,7 @@ class MainWindow(QMainWindow):
         self.mesh = self.result = self.summary = None
         self.case_results = self.overview = None
         self.previous = None
+        self.reference, self.compare_view = None, None
         self.viewer.load_project(project)
         for part in project.parts:
             if not part.visible:
@@ -1291,7 +1299,7 @@ class MainWindow(QMainWindow):
             ),
         ]
         thermal_bcs = [ld for ld in p.loads if ld.kind in THERMAL_LOADS]
-        if p.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING):
+        if p.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC):
             checks.append(
                 (
                     bool(p.fixtures),
@@ -1317,7 +1325,12 @@ class MainWindow(QMainWindow):
                 text = tr("하중: {n}개", n=len(p.loads)) if p.loads else tr("하중이 없습니다")
                 if len(p.cases) > 1:
                     text += tr(" ('{case}' 케이스만 사용)", case=p.case.name)
-                checks.append((bool(mech or thermal_bcs), text))
+                if p.analysis == AnalysisKind.HARMONIC:
+                    if not mech:
+                        text = tr("흔들릴 하중이 없습니다 (열 조건은 진동시키지 않습니다)")
+                    checks.append((bool(mech), text))
+                else:
+                    checks.append((bool(mech or thermal_bcs), text))
         elif p.analysis == AnalysisKind.MODAL:
             checks.append(
                 (
@@ -1457,6 +1470,8 @@ class MainWindow(QMainWindow):
                 return m, solve_thermal(project, m, materials, progress)
             if kind == AnalysisKind.BUCKLING:
                 return m, solve_buckling(project, m, materials, project.n_modes, progress)
+            if kind == AnalysisKind.HARMONIC:
+                return m, solve_harmonic(project, m, materials, progress)
             return m, solve_cases(project, m, materials, progress)
 
         def done(value):
@@ -1489,6 +1504,9 @@ class MainWindow(QMainWindow):
             elif isinstance(self.result, BucklingResult):
                 pack = standards.effective_pack(project)
                 self.summary = summarize_buckling(project, self.result, pack)
+            else:  # vibration response: the worst state over the sweep
+                self.case_results = self.overview = None
+                self.summary = summarize(project, self.result, standards.effective_pack(project))
             panel.set_progress(None, "")
             self._configure_result_panel()
             self._update_nav()
@@ -1549,6 +1567,8 @@ class MainWindow(QMainWindow):
             panel.set_fields(_translated(fields))
             panel.set_modes(None)
             panel.animate.setChecked(False)
+        self._configure_frequencies(panel)
+        self._configure_compare(panel)
         if self.case_results and len(self.case_results) > 1:
             labels = [
                 f"{name} — {VERDICT_STYLE[s.verdict][0]} {s.governing_fos:.2f}"
@@ -1564,10 +1584,239 @@ class MainWindow(QMainWindow):
         panel.scale.setEnabled(has_shape)
         panel.animate.setEnabled(has_shape)
         self._fill_material_trial(panel)
-        linear = isinstance(r, StaticResult) and r.nonlinear is None
+        linear = isinstance(r, StaticResult) and r.nonlinear is None and r.harmonic is None
         panel.mesh_check_box.setVisible(linear and not self.showing_envelope)
         panel.mesh_check.setEnabled(not self._busy)
         panel.mesh_check_text.setText(self._mesh_check_line or "")
+
+    def _configure_frequencies(self, panel) -> None:
+        """Vibration response: the frequency selector and the response curve."""
+        r = self.result
+        h = r.harmonic if isinstance(r, StaticResult) else None
+        if h is None:
+            panel.set_frequencies(None)
+            return
+        lo, hi = h.range
+        options = [(tr("가장 불리: {f:,.1f} Hz", f=h.governing), h.governing)]
+        for i, fn in enumerate(h.natural):
+            if lo <= fn <= hi:
+                options.append((tr("{i}차 공진: {f:,.1f} Hz", i=i + 1, f=fn), float(fn)))
+        op = self.project.operating_frequency
+        if op > 0 and lo <= op <= hi:
+            options.append((tr("운전 진동수: {f:,.1f} Hz", f=op), op))
+        shown = r.harmonic_frequency
+        current = next((i for i, (_, f) in enumerate(options) if abs(f - shown) < 1e-9), None)
+        if current is None:
+            options.append((tr("고른 진동수: {f:,.1f} Hz", f=shown), shown))
+            current = len(options) - 1
+        panel.set_frequencies(options, current)
+        stress = quantity(system_of(self.project), "stress")
+        capacity = min(
+            m.yield_strength if m.ductile else m.tensile_strength for m in r.materials.values()
+        )
+        panel.curve.set_data(
+            h.frequencies,
+            stress.show(h.stress),
+            h.peaks(),
+            stress.unit,
+            stress.show(capacity),
+        )
+        panel.curve.set_selected(shown)
+
+    def select_frequency(self, freq: float) -> None:
+        """Result panel: show the vibration response at another frequency."""
+        r = self.result
+        h = r.harmonic if isinstance(r, StaticResult) else None
+        if h is None or self._busy:
+            return
+        lo, hi = h.range
+        freq = min(max(float(freq), lo), hi)
+        if abs(freq - r.harmonic_frequency) < 1e-9:
+            return
+        project = active_project(self.project)
+        self.result = h.state(freq)
+        self.summary = summarize(project, self.result, standards.effective_pack(project))
+        self._configure_result_panel()
+        self.show_result()
+
+    # --- condition templates -------------------------------------------------------------
+
+    def save_template(self, name: str | None = None) -> None:
+        """Keep the fixtures and the active case's loads as a named template."""
+        from kstruct import paths, templates
+
+        p = self.project
+        if p is None or not (p.fixtures or p.loads):
+            self.warn(tr("저장할 고정이나 하중이 없습니다."))
+            return
+        if name is None:
+            name, ok = QInputDialog.getText(
+                self, tr("조건 묶음 저장"), tr("묶음 이름 (예: 볼트 구멍 고정)")
+            )
+            if not ok or not name.strip():
+                return
+        library = templates.load_library(paths.templates_path())
+        library[name.strip()] = templates.make_template(p, p.fixtures, p.loads)
+        templates.save_library(paths.templates_path(), library)
+        self.statusBar().showMessage(
+            tr("조건 묶음 '{name}'을 저장했습니다.", name=name.strip()), 5000
+        )
+
+    def template_names(self) -> dict[str, dict]:
+        """Shown name -> template: the built-in ones first, then the saved ones."""
+        from kstruct import paths, templates
+
+        out = {tr(k): v for k, v in templates.BUILT_IN.items()}
+        out.update(templates.load_library(paths.templates_path()))
+        return out
+
+    def choose_template(self) -> None:
+        if self.project is None:
+            return
+        names = list(self.template_names())
+        name, ok = QInputDialog.getItem(
+            self, tr("조건 묶음 불러오기"), tr("이 모델에 넣을 묶음"), names, 0, False
+        )
+        if ok and name:
+            self.apply_template(name)
+
+    def apply_template(self, name: str) -> tuple[int, int, int]:
+        """Add a template's fixtures and loads on this model's matching faces."""
+        from kstruct import templates
+
+        template = self.template_names().get(name)
+        if template is None or self.project is None:
+            return 0, 0, 0
+        fixtures, loads, missed = templates.apply_template(self.project, template)
+        self.project.fixtures.extend(fixtures)
+        self.project.loads.extend(loads)
+        self._project_changed()
+        for step in (STEP_FIXTURE, STEP_LOAD):
+            self.panels[step].refresh()
+        text = tr(
+            "'{name}': 고정 {f}개, 하중 {n}개를 넣었습니다.",
+            name=name,
+            f=len(fixtures),
+            n=len(loads),
+        )
+        if missed:
+            text += tr(" 맞는 면을 찾지 못한 {m}개는 뺐습니다.", m=missed)
+        self.statusBar().showMessage(text, 8000)
+        return len(fixtures), len(loads), missed
+
+    # --- comparing with a reference result ----------------------------------------------
+
+    def pin_reference(self) -> None:
+        """Keep the shown strength result as the reference the next ones are compared
+        with (side by side numbers; colours of the difference on the same mesh)."""
+        r = self.result
+        if not isinstance(r, StaticResult) or not isinstance(self.summary, Summary):
+            return
+        label = (self._key_numbers() or {}).get("label", "")
+        self.reference = (label, self.mesh, r, self.summary)
+        self.compare_view = None
+        self._configure_compare(self.panels[STEP_RESULT])
+        self.show_result()
+        self.statusBar().showMessage(tr("이 결과를 비교 기준으로 정했습니다."), 5000)
+
+    def same_mesh_as_reference(self) -> bool:
+        if self.reference is None or self.mesh is None:
+            return False
+        ref = self.reference[1]
+        return (
+            ref is self.mesh
+            or ref.nodes.shape == self.mesh.nodes.shape
+            and ref.tets.shape == self.mesh.tets.shape
+            and np.array_equal(ref.nodes, self.mesh.nodes)
+            and np.array_equal(ref.tets, self.mesh.tets)
+        )
+
+    def set_compare_view(self, view: str | None) -> None:
+        if view == "diff" and not self.same_mesh_as_reference():
+            view = None
+        if view == "ref" and self.reference is None:
+            view = None
+        self.compare_view = view
+        self._configure_compare(self.panels[STEP_RESULT])
+        self.show_result()
+
+    def _configure_compare(self, panel) -> None:
+        r = self.result
+        strength = isinstance(r, StaticResult) and isinstance(self.summary, Summary)
+        panel.compare_box.setVisible(strength)
+        has_ref = self.reference is not None and strength
+        same = has_ref and self.same_mesh_as_reference()
+        if not same and self.compare_view == "diff" or not has_ref:
+            self.compare_view = None
+        for box, view, enabled in (
+            (panel.compare_diff, "diff", same),
+            (panel.compare_ref, "ref", has_ref),
+        ):
+            box.blockSignals(True)
+            box.setChecked(self.compare_view == view)
+            box.setEnabled(enabled)
+            box.setVisible(has_ref)
+            box.blockSignals(False)
+        panel.compare_text.setText(self._compare_html(same) if has_ref else "")
+
+    def _compare_html(self, same_mesh: bool) -> str:
+        """Reference and current key numbers side by side."""
+        label, _, _, ref = self.reference
+        now = self.summary
+        us = system_of(self.project)
+
+        def change(a, b):
+            return f"{(b - a) / a * 100:+.1f}%" if a else ""
+
+        rows = [
+            (
+                tr("판정 안전율"),
+                f"{ref.governing_fos:.2f}",
+                f"{now.governing_fos:.2f}",
+                change(ref.governing_fos, now.governing_fos),
+            ),
+            (
+                tr("최대 응력"),
+                fmt(us, "stress", max(p.max_stress for p in ref.parts), ",.1f"),
+                fmt(us, "stress", max(p.max_stress for p in now.parts), ",.1f"),
+                change(max(p.max_stress for p in ref.parts), max(p.max_stress for p in now.parts)),
+            ),
+            (
+                tr("최대 변형"),
+                fmt(us, "length", ref.max_disp),
+                fmt(us, "length", now.max_disp),
+                change(ref.max_disp, now.max_disp),
+            ),
+        ]
+        cells = "".join(
+            f"<tr><td>{name}</td><td align='right'>{a}</td><td align='right'><b>{b}</b></td>"
+            f"<td align='right'>{d}</td></tr>"
+            for name, a, b, d in rows
+        )
+        note = (
+            tr("같은 메시라 차이를 색으로 볼 수 있습니다.")
+            if same_mesh
+            else tr("메시가 달라(형상·메시 변경) 숫자만 비교합니다.")
+        )
+        return (
+            tr("기준: {label}", label=html.escape(label))
+            + "<table cellspacing='0' cellpadding='2' width='100%'>"
+            + f"<tr><th></th><th align='right'>{tr('기준')}</th>"
+            + f"<th align='right'>{tr('지금')}</th><th align='right'>{tr('변화')}</th></tr>"
+            + cells
+            + "</table>"
+            + note
+        )
+
+    def _with_reference(self, fn):
+        """Run fn with the reference result standing in for the current one."""
+        _, mesh, result, summary = self.reference
+        saved = self.mesh, self.result, self.summary
+        self.mesh, self.result, self.summary = mesh, result, summary
+        try:
+            return fn()
+        finally:
+            self.mesh, self.result, self.summary = saved
 
     def check_mesh(self) -> None:
         """Solve the shown load case once more on the next finer mesh and report how much
@@ -1835,6 +2084,30 @@ class MainWindow(QMainWindow):
         return r.displacement
 
     def result_field(self, key: str) -> ResultField:
+        """The field to show, in display units; with a reference result pinned, the
+        reference's field or the difference (now − reference) on the same mesh."""
+        if self.compare_view == "diff" and self.same_mesh_as_reference():
+            now = self._display_field(key)
+            ref = self._with_reference(lambda: self._display_field(key))
+            diff = now.values - ref.values  # in display units: a °F offset cancels
+            lim = float(np.abs(diff).max())
+            field = ResultField(
+                diff,
+                tr("차이 (지금 − 기준): {title}", title=now.title),
+                "coolwarm",
+                (-lim, lim) if lim > 0 else (-1.0, 1.0),
+                now.unit,
+            )
+            field.extreme = "both" if lim > 0 else "none"
+            self.compare_difference = (lim, now.unit)
+            return field
+        if self.compare_view == "ref" and self.reference is not None:
+            field = self._with_reference(lambda: self._display_field(key))
+            field.title = tr("기준: {title}", title=field.title)
+            return field
+        return self._display_field(key)
+
+    def _display_field(self, key: str) -> ResultField:
         field = self._result_field_internal(key)
         # the end worth pointing at: the weakest spot for safety factors and life, both
         # ends for signed values, else the largest
@@ -1983,9 +2256,29 @@ class MainWindow(QMainWindow):
             normal = np.zeros(3)
             normal[axis] = -1.0  # keep the lower side, look at the cut face
             clip = (normal, origin)
+        if self.compare_view == "diff":
+            lim, unit = self.compare_difference
+            panel.compare_text.setText(
+                self._compare_html(True)
+                + "<br>"
+                + (
+                    tr("색으로 본 차이: 최대 {d:.4g} {unit}", d=lim, unit=unit)
+                    if lim > 0
+                    else tr("<b>차이 없음</b>: 두 결과가 같습니다(최대 차이 0).")
+                )
+            )
+        mesh, displacement = self.mesh, self._displacement()
+        if self.compare_view == "ref" and self.reference is not None:
+            mesh, displacement, scale = self._with_reference(
+                lambda: (
+                    self.mesh,
+                    self._displacement(),
+                    self.deformation_scale(panel.scale_key()),
+                )
+            )
         self.viewer.show_result(
-            self.mesh,
-            self._displacement(),
+            mesh,
+            displacement,
             field,
             scale,
             symmetric=isinstance(self.result, (ModalResult, BucklingResult)),
@@ -2127,6 +2420,11 @@ class MainWindow(QMainWindow):
                         tref=self.project.reference_temperature,
                     )
                 )
+        advice = getattr(s, "advice", None)
+        if advice:
+            lines.append(
+                tr("<b>개선 방법</b>") + "".join(f"<br>&nbsp;• {html.escape(a)}" for a in advice)
+            )
         for note in s.notes:
             lines.append(f"<span style='color:{self.theme.warn}'>※ {note}</span>")
         panel.summary.setText("<br><br>".join(lines))
@@ -2225,6 +2523,8 @@ class MainWindow(QMainWindow):
         panel.mode.blockSignals(False)
         self.show_result()
         self.viewer.set_animated(animated)
+        if isinstance(r, StaticResult) and r.harmonic is not None:
+            images.insert(0, (tr("응답 곡선 (진동수별 최대 응력)"), panel.curve.to_png()))
         return images
 
     # --- dialogs ---------------------------------------------------------------------

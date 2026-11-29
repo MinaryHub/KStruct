@@ -24,6 +24,8 @@ def why_not_exact(project: Project, result: StaticResult, new: Material) -> str 
     """The reason the swap needs a new analysis, or None when it is exact."""
     if result.nonlinear is not None:
         return tr("항복·대변형 해석은 재료에 따라 응력 분포가 달라집니다.")
+    if result.harmonic is not None:
+        return tr("진동 응답은 탄성계수와 밀도로 정해지는 고유진동수에 따라 달라집니다.")
     if len({m.id for m in result.materials.values()}) != 1:
         return tr("부품마다 재료가 달라 강성 비율이 바뀝니다.")
     current = next(iter(result.materials.values()))

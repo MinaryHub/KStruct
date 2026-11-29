@@ -66,6 +66,8 @@ def describe_fixture(project: Project, fx: Fixture, faces: FaceNamer | None = No
         detail = f" ({', '.join(parts)})" if parts else ""
     elif fx.kind == FixtureKind.ELASTIC:
         detail = f" ({fmt(system, 'stiffness', fx.stiffness)})"
+    if fx.symmetry:
+        return tr("대칭면 (미끄럼 지지): {faces}", faces=faces(fx.faces))
     return f"{tr(FIXTURE_NAMES[fx.kind])}{detail}: {faces(fx.faces)}"
 
 

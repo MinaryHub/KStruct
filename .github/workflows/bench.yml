@@ -9,10 +9,17 @@ on:
     - cron: "17 3 * * 1"  # Mondays 03:17 UTC
   workflow_dispatch:
 
+# The macOS leg has no MKL: it measures the SuperLU / AMG path (results must still match;
+# its times are only recorded) and never fails the run while macOS runners are scarce.
 jobs:
   bench:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'macos-14' }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +32,9 @@ jobs:
 
       - name: Benchmark
         run: |
-          if [ -f packaging/bench_baseline_ci.json ]; then
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            uv run python packaging/bench.py --json bench.json --check packaging/bench_baseline.json --results-only
+          elif [ -f packaging/bench_baseline_ci.json ]; then
             uv run python packaging/bench.py --json bench.json --check packaging/bench_baseline_ci.json
           else
             uv run python packaging/bench.py --json bench.json --check packaging/bench_baseline.json --results-only
@@ -34,5 +43,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench
+          name: bench-${{ matrix.os }}
           path: bench.json

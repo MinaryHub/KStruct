@@ -26,7 +26,11 @@ def solve_estimate(project: Project, mesh: FEMesh) -> tuple[str, bool]:
     nonlinear = project.analysis == AnalysisKind.STATIC and (
         project.plasticity or project.large_deformation
     )
-    heavy = contact or nonlinear or project.analysis in (AnalysisKind.MODAL, AnalysisKind.BUCKLING)
+    heavy = (
+        contact
+        or nonlinear
+        or project.analysis in (AnalysisKind.MODAL, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC)
+    )
     if project.analysis == AnalysisKind.THERMAL:
         dof //= 3  # one unknown per node
     limits = _FACTORIZED if heavy else _PLAIN_STATIC

@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QLabel,
@@ -31,6 +30,7 @@ from kstruct.i18n import tr
 from kstruct.model import Material
 from kstruct.paths import environment_summary, log_path, notices_text, user_materials_path
 from kstruct.ui.help import with_help
+from kstruct.ui.unit_spin import UnitSpinBox
 from kstruct.units import quantity
 
 log = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ class MaterialDialog(QDialog):
         form.addRow(tr("종류"), self.category)
 
         def spin(value, lo, hi, decimals, suffix):
-            box = QDoubleSpinBox()
+            box = UnitSpinBox()
             box.setRange(lo, hi)
             box.setDecimals(decimals)
             box.setSuffix(f" {suffix}")

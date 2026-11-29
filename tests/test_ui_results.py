@@ -124,3 +124,104 @@ def test_mesh_check_tour_and_next_step_hints(qtbot):
     window._project_changed()
     window._go(mw.STEP_FIXTURE)
     assert window.statusBar().currentMessage().startswith("다음에 할 일")
+
+
+def test_vibration_response_in_the_window(qtbot, tmp_path):
+    from PySide6.QtCore import QPointF, Qt
+
+    from kstruct.model import AnalysisKind
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot)
+    project = window.project
+    project.analysis = AnalysisKind.HARMONIC
+    project.damping_ratio = 0.02
+    window._project_changed()
+    solve = window.panels[mw.STEP_SOLVE]
+    solve.refresh()
+    assert solve.harmonic_box.isVisibleTo(solve) and solve.run.isEnabled()
+    window.solve()
+    qtbot.waitUntil(lambda: getattr(window.result, "harmonic", None) is not None, timeout=120_000)
+    h = window.result.harmonic
+    panel = window.panels[mw.STEP_RESULT]
+    assert panel.freq_box.isVisibleTo(panel) and panel.curve_box.isVisibleTo(panel)
+    assert panel.freq.itemText(0).startswith("가장 불리")
+    assert window.result.harmonic_frequency == h.governing
+    assert window.summary.notes[0].startswith("진동 응답")
+    assert len(panel.curve.freqs) == len(h.frequencies) and panel.curve.selected == h.governing
+
+    panel.freq.setCurrentIndex(1)  # the first resonance
+    assert window.result.harmonic_frequency == pytest.approx(h.natural[0])
+    # clicking the curve at its left end: close to 0 Hz, the static response
+    rect = panel.curve._plot_rect()
+    qtbot.mouseClick(
+        panel.curve,
+        Qt.MouseButton.LeftButton,
+        pos=QPointF(rect.left(), rect.center().y()).toPoint(),
+    )
+    assert window.result.harmonic_frequency == pytest.approx(h.frequencies[0])
+    assert panel.freq.currentText().startswith("고른 진동수")
+    assert not panel.mesh_check_box.isVisibleTo(panel)
+
+    from kstruct.report.pdf import build_html, write_pdf
+
+    images = window.capture_result_images()
+    assert images[0][0].startswith("응답 곡선") and images[0][1][:4] == b"\x89PNG"
+    page = build_html(window.project, window.result, window.summary, images, window.materials)
+    assert "진동수별 응답" in page and "1차 공진" in page and "모드 중첩" in page
+    assert write_pdf(page, tmp_path / "vibration.pdf").stat().st_size > 10_000
+
+    project.analysis = AnalysisKind.STATIC  # back to strength: the frequency tools go away
+    window._project_changed()
+    window.solve()
+    qtbot.waitUntil(
+        lambda: window.result is not None and window.result.harmonic is None, timeout=120_000
+    )
+    assert not panel.freq_box.isVisibleTo(panel)
+
+
+def test_compare_with_a_reference_result(qtbot):
+    from kstruct.ui import main_window as mw
+
+    window = _solved(qtbot)
+    panel = window.panels[mw.STEP_RESULT]
+    assert panel.compare_box.isVisibleTo(panel) and not panel.compare_diff.isVisibleTo(panel)
+    window.pin_reference()
+    assert window.reference is not None and panel.compare_diff.isEnabled()
+    fos = window.summary.governing_fos
+
+    window.solve()  # the same model again: the same mesh, the same answer
+    qtbot.waitUntil(lambda: window.result is not window.reference[2], timeout=120_000)
+    panel.compare_diff.setChecked(True)
+    assert window.compare_view == "diff"
+    assert window.compare_difference[0] == 0.0
+    assert "차이 없음" in panel.compare_text.text()
+
+    # twice the load: the difference map shows the change, the table the numbers
+    window.project.loads[0].vector = (0, 0, -4000.0)
+    window._project_changed()
+    before = window.result
+    window.solve()
+    qtbot.waitUntil(
+        lambda: window.result is not None and window.result is not before, timeout=120_000
+    )
+    assert window.same_mesh_as_reference()
+    panel.compare_diff.setChecked(True)
+    field = window.result_field("vm")
+    ref = window._with_reference(lambda: window.result.von_mises)
+    assert field.values == pytest.approx(window.result.von_mises - ref, abs=1e-9)
+    assert f"{fos:.2f}" in panel.compare_text.text()
+    assert f"{window.summary.governing_fos:.2f}" in panel.compare_text.text()
+    panel.compare_ref.setChecked(True)
+    assert window.compare_view == "ref" and not panel.compare_diff.isChecked()
+    assert window.result_field("vm").title.startswith("기준")
+
+    window.project.mesh_quality = "normal"  # another mesh: numbers only
+    window.invalidate_mesh()
+    before = window.result
+    window.solve()
+    qtbot.waitUntil(
+        lambda: window.result is not None and window.result is not before, timeout=120_000
+    )
+    assert not window.same_mesh_as_reference() and not panel.compare_diff.isEnabled()
+    assert "숫자만" in panel.compare_text.text()

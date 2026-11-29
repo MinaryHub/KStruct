@@ -59,6 +59,8 @@ from kstruct.report.describe import describe_connection, describe_fixture, descr
 from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
+from kstruct.ui.response_curve import ResponseCurve
+from kstruct.ui.unit_spin import UnitSpinBox
 from kstruct.units import quantity, system_of
 
 if TYPE_CHECKING:
@@ -296,7 +298,7 @@ class OpenStep(StepPanel):
         self.conn_kind.activated.connect(self._kind_chosen)
         self.connections.currentRowChanged.connect(self._connection_selected)
         conn.addWidget(with_help(self.conn_kind, "connection.contact"))
-        self.friction = QDoubleSpinBox()
+        self.friction = UnitSpinBox()
         self.friction.setRange(0.0, 2.0)
         self.friction.setSingleStep(0.05)
         self.friction.setDecimals(2)
@@ -669,6 +671,15 @@ class _FaceListStep(StepPanel):
         self._remove()
 
 
+def _template_row(app: MainWindow) -> QWidget:
+    """Save the fixtures and loads as a template / put a template on this model."""
+    save = QPushButton(tr("조건 묶음 저장…"))
+    save.clicked.connect(app.save_template)
+    use = QPushButton(tr("조건 묶음 불러오기…"))
+    use.clicked.connect(app.choose_template)
+    return with_help(_row(save, use), "fixture.template")
+
+
 class FixtureStep(_FaceListStep):
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("3. 고정"), "step.fixture")
@@ -684,9 +695,32 @@ class FixtureStep(_FaceListStep):
         self.add_btn = _primary(QPushButton(tr("선택한 면을 고정")))
         self.add_btn.clicked.connect(self._add)
         self.add(self.add_btn)
+        self.symmetry_btn = QPushButton(tr("선택한 평면을 대칭면으로"))
+        self.symmetry_btn.clicked.connect(self._add_symmetry)
+        self.add(with_help(self.symmetry_btn, "fixture.symmetry"))
+        self.add(_template_row(app))
         self.finish_layout()
         self._build_bolt_box()
         self._kind_changed()
+
+    def _add_symmetry(self) -> None:
+        """A plane of symmetry: the faces may slide in their plane but not move through
+        it (a roller), flagged so the summary explains what the results then mean."""
+        refs = self.app.viewer.selection
+        if not refs:
+            self.app.warn(tr("3D 화면에서 대칭면(잘린 평면)을 먼저 고르세요."))
+            return
+        project = self.app.project
+        if any(
+            outward_normal(faces_of(project.part(r.part_id).shape)[r.face_index]) is None
+            for r in refs
+        ):
+            self.app.warn(tr("대칭면은 평면이어야 합니다."))
+            return
+        project.fixtures.append(Fixture(FixtureKind.ROLLER, list(refs), symmetry=True))
+        self.app.viewer.clear_selection()
+        self.changed.emit()
+        self.refresh()
 
     def _build_value_box(self) -> None:
         """Inputs of the two fixtures that carry a value: the movement of a prescribed
@@ -696,7 +730,7 @@ class FixtureStep(_FaceListStep):
         self.move_axes: list[tuple[QCheckBox, QDoubleSpinBox]] = []
         for axis in "XYZ":
             check = QCheckBox(tr("{axis} 방향", axis=axis))
-            spin = QDoubleSpinBox()
+            spin = UnitSpinBox()
             spin.setRange(-1e4, 1e4)
             spin.setDecimals(4)
             spin.setSingleStep(0.01)
@@ -712,7 +746,7 @@ class FixtureStep(_FaceListStep):
             )
         )
         form.addRow(self.move_hint)
-        self.stiffness = QDoubleSpinBox()
+        self.stiffness = UnitSpinBox()
         self.stiffness.setRange(1e-6, 1e12)
         self.stiffness.setDecimals(1)
         self.stiffness.setValue(10_000.0)
@@ -764,7 +798,7 @@ class FixtureStep(_FaceListStep):
         for name in bolt_grades():
             self.bolt_grade.addItem(name, name)
         self.bolt_grade.setCurrentIndex(self.bolt_grade.findData("8.8"))
-        self.bolt_preload = QDoubleSpinBox()
+        self.bolt_preload = UnitSpinBox()
         self.bolt_preload.setRange(0, 1e7)
         self.bolt_preload.setDecimals(0)
         self.bolt_preload.setSuffix(" N")
@@ -950,7 +984,7 @@ class LoadStep(_FaceListStep):
         self.add(_row(self.kind, self.kind_help))
 
         form = QFormLayout()
-        self.value = QDoubleSpinBox()
+        self.value = UnitSpinBox()
         self.value.setRange(-1e9, 1e9)
         self.value.setDecimals(2)
         self.value.setValue(1000)
@@ -967,12 +1001,12 @@ class LoadStep(_FaceListStep):
             self.axis.addItem(tr(label))
         self.axis_label = QLabel(tr("회전축"))
         form.addRow(self.axis_label, with_help(self.axis, "load.axis"))
-        self.ambient = QDoubleSpinBox()
+        self.ambient = UnitSpinBox()
         self.ambient.setRange(-100, 2000)
         self.ambient.setValue(20)
         self.ambient_label = QLabel(tr("주변 공기 온도 (°C)"))
         form.addRow(self.ambient_label, self.ambient)
-        self.offset = [QDoubleSpinBox() for _ in range(3)]
+        self.offset = [UnitSpinBox() for _ in range(3)]
         for spin in self.offset:
             spin.setRange(-1e6, 1e6)
             spin.setDecimals(2)
@@ -996,6 +1030,7 @@ class LoadStep(_FaceListStep):
         self.add_btn = _primary(QPushButton(tr("하중 추가")))
         self.add_btn.clicked.connect(self._add)
         self.add(self.add_btn)
+        self.add(_template_row(app))
         self.finish_layout()
         self._shown_system = None
         self._kind_changed()
@@ -1357,7 +1392,7 @@ class MeshStep(StepPanel):
         self.selection_label = _hint("")
         layout.addWidget(self.selection_label)
         form = QFormLayout()
-        self.refine_size = QDoubleSpinBox()
+        self.refine_size = UnitSpinBox()
         self.refine_size.setRange(0.01, 1e4)
         self.refine_size.setDecimals(2)
         self.refine_size.setSuffix(" mm")
@@ -1465,6 +1500,11 @@ ANALYSIS_LABELS = [
     (AnalysisKind.MODAL, N_("진동 — 어떤 진동수에서 흔들릴까? (공진)"), "analysis.modal"),
     (AnalysisKind.THERMAL, N_("열 — 온도가 몇 도까지 오를까?"), "analysis.thermal"),
     (AnalysisKind.BUCKLING, N_("좌굴 — 눌리면 옆으로 휘며 무너지지 않을까?"), "analysis.buckling"),
+    (
+        AnalysisKind.HARMONIC,
+        N_("진동 응답 — 흔들리는 하중에 얼마나 떨리고 버틸까?"),
+        "analysis.harmonic",
+    ),
 ]
 
 
@@ -1486,7 +1526,7 @@ class SolveStep(StepPanel):
         self.n_modes.setRange(1, 30)
         self.n_modes.valueChanged.connect(self._modal_changed)
         form.addRow(tr("구할 진동수 개수"), with_help(self.n_modes, "modal.count"))
-        self.speed = QDoubleSpinBox()
+        self.speed = UnitSpinBox()
         self.speed.setRange(0, 1e6)
         self.speed.setDecimals(1)
         self.speed_unit = QComboBox()
@@ -1498,12 +1538,34 @@ class SolveStep(StepPanel):
         form.addRow(self.speed_label, self.speed_row)
         self.add(self.modal_box)
 
+        self.harmonic_box = QGroupBox(tr("진동 응답 설정"))
+        vform = QFormLayout(self.harmonic_box)
+        self.damping = UnitSpinBox()
+        self.damping.setRange(0.1, 20.0)
+        self.damping.setDecimals(1)
+        self.damping.setSingleStep(0.5)
+        self.damping.setSuffix(" %")
+        self.damping.valueChanged.connect(self._harmonic_changed)
+        vform.addRow(tr("감쇠비"), with_help(self.damping, "harmonic.damping"))
+        self.f_min, self.f_max = UnitSpinBox(), UnitSpinBox()
+        for spin in (self.f_min, self.f_max):
+            spin.setRange(0, 1e6)
+            spin.setDecimals(1)
+            spin.setSuffix(" Hz")
+            spin.valueChanged.connect(self._harmonic_changed)
+        self.f_max.setSpecialValueText(tr("자동"))
+        vform.addRow(
+            tr("흔들리는 진동수"),
+            with_help(_row(self.f_min, QLabel("~"), self.f_max), "harmonic.range"),
+        )
+        self.add(self.harmonic_box)
+
         self.thermal_box = QGroupBox(tr("열 해석 설정"))
         hform = QFormLayout(self.thermal_box)
         self.transient = QCheckBox(tr("시간에 따른 변화 보기 (데워지고 식는 과정)"))
         self.transient.toggled.connect(self._thermal_changed)
         hform.addRow(with_help(self.transient, "analysis.transient"))
-        self.duration = QDoubleSpinBox()
+        self.duration = UnitSpinBox()
         self.duration.setRange(1, 1e7)
         self.duration.setDecimals(0)
         self.duration_unit = QComboBox()
@@ -1515,7 +1577,7 @@ class SolveStep(StepPanel):
         self.duration_label = QLabel(tr("계산할 시간"))
         self.duration_row = _row(self.duration, self.duration_unit)
         hform.addRow(self.duration_label, self.duration_row)
-        self.initial = QDoubleSpinBox()
+        self.initial = UnitSpinBox()
         self.initial.setRange(-200, 3000)
         self.initial.setDecimals(1)
         self.initial.valueChanged.connect(self._thermal_changed)
@@ -1529,7 +1591,8 @@ class SolveStep(StepPanel):
         for key, label in CYCLE_LABELS:
             self.cycle.addItem(tr(label), key)
         self.cycle.currentIndexChanged.connect(self._cycle_changed)
-        sform.addRow(tr("하중이 반복되나요?"), with_help(self.cycle, "fatigue.cycle"))
+        self.cycle_box = with_help(self.cycle, "fatigue.cycle")
+        sform.addRow(tr("하중이 반복되나요?"), self.cycle_box)
         self.surface = QComboBox()
         for key, (label, _a, _b) in SURFACE_FACTORS.items():
             self.surface.addItem(tr_data(label), key)
@@ -1546,10 +1609,12 @@ class SolveStep(StepPanel):
         sform.addRow(self.reliability_label, self.reliability_box)
         self.plasticity = QCheckBox(tr("항복한 뒤까지 계산 (영구 변형·붕괴 하중)"))
         self.plasticity.toggled.connect(self._nonlinear_changed)
-        sform.addRow(with_help(self.plasticity, "analysis.plasticity"))
+        self.plasticity_box = with_help(self.plasticity, "analysis.plasticity")
+        sform.addRow(self.plasticity_box)
         self.large = QCheckBox(tr("큰 변형 고려 (얇고 많이 휘는 부품)"))
         self.large.toggled.connect(self._nonlinear_changed)
-        sform.addRow(with_help(self.large, "analysis.large_deformation"))
+        self.large_box = with_help(self.large, "analysis.large_deformation")
+        sform.addRow(self.large_box)
         self.add(self.static_box)
 
         self.target_box = QGroupBox(tr("권장 안전율"))
@@ -1564,7 +1629,7 @@ class SolveStep(StepPanel):
             ("brittle", tr("취성재 (주철 등)")),
             ("buckling", tr("좌굴 하중 배수")),
         ):
-            spin = QDoubleSpinBox()
+            spin = UnitSpinBox()
             spin.setRange(1.0, 20.0)
             spin.setSingleStep(0.1)
             spin.setDecimals(2)
@@ -1602,7 +1667,13 @@ class SolveStep(StepPanel):
         for b in self.kinds.buttons():
             b.setChecked(b.property("kind") == project.analysis)
         self.modal_box.setVisible(project.analysis == AnalysisKind.MODAL)
-        self.static_box.setVisible(project.analysis == AnalysisKind.STATIC)
+        # a vibration response is always a reversed load: only the fatigue corrections
+        harmonic = project.analysis == AnalysisKind.HARMONIC
+        self.static_box.setVisible(project.analysis == AnalysisKind.STATIC or harmonic)
+        self.static_box.setTitle(tr("피로 검토 설정") if harmonic else tr("강도 해석 설정"))
+        for w in (self.cycle_box, self.plasticity_box, self.large_box):
+            w.setVisible(not harmonic)
+        self.static_box.layout().labelForField(self.cycle_box).setVisible(not harmonic)
         self._show_thermal(project)
         self.modal_box.setTitle(
             tr("좌굴 해석 설정")
@@ -1622,7 +1693,7 @@ class SolveStep(StepPanel):
             box.blockSignals(True)
             box.setChecked(value)
             box.blockSignals(False)
-        repeated = project.load_cycle != "none"
+        repeated = project.load_cycle != "none" or harmonic
         for w in (
             self.surface_label,
             self.surface_box,
@@ -1644,7 +1715,17 @@ class SolveStep(StepPanel):
         self.speed.setValue(hz * 60 if self.speed_unit.currentText() == "rpm" else hz)
         for w in (self.n_modes, self.speed, self.speed_unit):
             w.blockSignals(False)
-        self.target_box.setVisible(project.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING))
+        self.harmonic_box.setVisible(project.analysis == AnalysisKind.HARMONIC)
+        for w in (self.damping, self.f_min, self.f_max):
+            w.blockSignals(True)
+        self.damping.setValue(project.damping_ratio * 100)
+        self.f_min.setValue(project.harmonic_range[0])
+        self.f_max.setValue(project.harmonic_range[1])
+        for w in (self.damping, self.f_min, self.f_max):
+            w.blockSignals(False)
+        self.target_box.setVisible(
+            project.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC)
+        )
         pack = standards.effective_pack(project)
         values = {
             "ductile": pack.target_ductile,
@@ -1753,6 +1834,12 @@ class SolveStep(StepPanel):
         self.changed.emit()
         self.refresh()
 
+    def _harmonic_changed(self) -> None:
+        project = self.app.project
+        project.damping_ratio = self.damping.value() / 100
+        project.harmonic_range = (self.f_min.value(), self.f_max.value())
+        self.changed.emit()
+
     def _modal_changed(self) -> None:
         project = self.app.project
         project.n_modes = self.n_modes.value()
@@ -1825,7 +1912,7 @@ class ResultStep(StepPanel):
             self.scale.addItem(tr(label), key)
         self.scale.currentIndexChanged.connect(self._scale_changed)
         form.addRow(tr("변형"), with_help(self.scale, "result.scale"))
-        self.scale_factor = QDoubleSpinBox()
+        self.scale_factor = UnitSpinBox()
         self.scale_factor.setRange(0.1, 1e7)
         self.scale_factor.setDecimals(1)
         self.scale_factor.setPrefix("× ")
@@ -1839,6 +1926,11 @@ class ResultStep(StepPanel):
         self.mode_label = QLabel(tr("진동 모드"))
         self.mode_box = with_help(self.mode, "result.mode")
         form.addRow(self.mode_label, self.mode_box)
+        self.freq = QComboBox()
+        self.freq.currentIndexChanged.connect(self._frequency_chosen)
+        self.freq_label = QLabel(tr("진동수"))
+        self.freq_box = with_help(self.freq, "result.frequency")
+        form.addRow(self.freq_label, self.freq_box)
         self.scale_note = _hint("")
         form.addRow("", self.scale_note)
         # the finer display settings fold away: the verdict and its reasons come first
@@ -1853,7 +1945,7 @@ class ResultStep(StepPanel):
         self.range_manual = QCheckBox(tr("색 범위 직접 정하기"))
         self.range_manual.toggled.connect(self._range_toggled)
         more.addRow("", with_help(self.range_manual, "result.range"))
-        self.range_min, self.range_max = QDoubleSpinBox(), QDoubleSpinBox()
+        self.range_min, self.range_max = UnitSpinBox(), UnitSpinBox()
         for spin in (self.range_min, self.range_max):
             spin.setRange(-1e12, 1e12)
             spin.setDecimals(3)
@@ -1885,6 +1977,11 @@ class ResultStep(StepPanel):
         box = QWidget()
         box.setLayout(form)
         self.add(box)
+        self.curve = ResponseCurve()
+        self.curve.picked.connect(app.select_frequency)
+        self.curve_box = with_help(self.curve, "result.response")
+        self.add(self.curve_box)
+        self.set_frequencies(None)
         self.more_toggle = QToolButton()
         self.more_toggle.setText(tr("표시 설정 더 보기"))
         self.more_toggle.setCheckable(True)
@@ -1912,6 +2009,24 @@ class ResultStep(StepPanel):
         self.mesh_check_text = _hint("")
         self.mesh_check_text.setTextFormat(Qt.TextFormat.RichText)
         self.add(self.mesh_check_text)
+
+        # compare with a result kept as the reference (before / after a design change)
+        self.compare_box = QGroupBox(tr("결과 비교"))
+        compare = QVBoxLayout(self.compare_box)
+        self.pin = QPushButton(tr("이 결과를 비교 기준으로"))
+        self.pin.clicked.connect(app.pin_reference)
+        compare.addWidget(with_help(self.pin, "result.compare"))
+        self.compare_text = QLabel()
+        self.compare_text.setWordWrap(True)
+        self.compare_text.setTextFormat(Qt.TextFormat.RichText)
+        compare.addWidget(self.compare_text)
+        self.compare_diff = QCheckBox(tr("기준과의 차이를 색으로 보기"))
+        self.compare_diff.toggled.connect(lambda on: app.set_compare_view("diff" if on else None))
+        compare.addWidget(self.compare_diff)
+        self.compare_ref = QCheckBox(tr("기준 결과를 화면에 보기"))
+        self.compare_ref.toggled.connect(lambda on: app.set_compare_view("ref" if on else None))
+        compare.addWidget(self.compare_ref)
+        self.add(self.compare_box)
 
         # what if the part were made of another material (no new analysis when exact)
         self.trial_box = QGroupBox(tr("재료 바꿔 보기"))
@@ -1963,6 +2078,24 @@ class ResultStep(StepPanel):
         if labels:
             self.case.setCurrentIndex(min(current, len(labels) - 1))
         self.case.blockSignals(False)
+
+    def set_frequencies(self, options: list[tuple[str, float]] | None, current: int = 0) -> None:
+        """Vibration response: the frequencies to look at (label, Hz) and the response
+        curve; None hides both."""
+        visible = bool(options)
+        for w in (self.freq_box, self.freq_label, self.curve_box):
+            w.setVisible(visible)
+        self.freq.blockSignals(True)
+        self.freq.clear()
+        for label, hz in options or []:
+            self.freq.addItem(label, hz)
+        if options:
+            self.freq.setCurrentIndex(min(current, len(options) - 1))
+        self.freq.blockSignals(False)
+
+    def _frequency_chosen(self, index: int) -> None:
+        if index >= 0:
+            self.app.select_frequency(self.freq.itemData(index))
 
     def set_modes(self, frequencies, labels: list[str] | None = None, title=None) -> None:
         """Fill the mode selector (vibration / buckling modes, or the moments of a

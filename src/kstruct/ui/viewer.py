@@ -126,6 +126,10 @@ class ModelViewer(QWidget):
         self._problem_parts: set[int] = set()
         self._problem_faces: list[FaceRef] = []
         self._box_mode = False
+        self._measure_mode = False
+        self._measure_points: list[np.ndarray] = []
+        self._measure_actors: list = []
+        self.measure_message = ""  # what the last measuring click found
         self._overlay: list = []  # arrows etc.
         self._mesh_actor = None
         self._result_actor = None
@@ -203,6 +207,10 @@ class ModelViewer(QWidget):
             tr("반투명"), self.set_see_through, "view.see_through", checkable=True
         )
         strip.addAction(self.see_through_action)
+        self.measure_action = act(
+            tr("측정"), self.set_measure_mode, "view.measure", "M", checkable=True
+        )
+        strip.addAction(self.measure_action)
         self._select_separator = strip.addSeparator()
         self.box_action = act(
             tr("영역 선택"), self.set_box_mode, "view.box_select", "B", checkable=True
@@ -318,6 +326,8 @@ class ModelViewer(QWidget):
 
     def load_project(self, project: Project) -> None:
         self.plotter.clear_actors()
+        self._measure_actors = []  # cleared with the scene
+        self._measure_points = []
         self._project = project
         self._meshes.clear()
         self._actors.clear()
@@ -764,6 +774,9 @@ class ModelViewer(QWidget):
         if self._result_actor is not None:
             self._probe(*pos)
             return
+        if self._measure_mode:
+            self._measure_click(*pos)
+            return
         if not self.selection_enabled:
             return
         ref = self._pick(*pos)
@@ -826,12 +839,87 @@ class ModelViewer(QWidget):
             menu.addAction(label, callback)
         menu.exec(QCursor.pos())
 
+    # --- measuring -------------------------------------------------------------------
+
+    def set_measure_mode(self, on: bool) -> None:
+        """Clicks measure instead of selecting: the face under the cursor (area, hole
+        diameter and axis) and, from the second click, the distance between the last two
+        points."""
+        on = bool(on)
+        self.measure_action.setChecked(on)
+        if on == self._measure_mode:
+            return
+        self._measure_mode = on
+        if on and self._box_mode:
+            self.set_box_mode(False)
+        self._clear_measure()
+        if on:
+            self.notice.emit(
+                tr("측정: 면을 클릭하면 면적·지름을, 두 점을 차례로 클릭하면 거리를 알려 줍니다.")
+            )
+        self.plotter.render()
+
+    def _clear_measure(self) -> None:
+        for actor in self._measure_actors:
+            self.plotter.remove_actor(actor)
+        self._measure_actors = []
+        self._measure_points = []
+        self.measure_message = ""
+
+    def measure_at(self, ref: FaceRef, point) -> str:
+        """One measuring click at `point` on face `ref`: describe the face, and the
+        distance from the previous point (a third click starts over)."""
+        from kstruct.geometry.measure import distance_text, face_text
+        from kstruct.geometry.tessellate import faces_of
+        from kstruct.units import system_of
+
+        system = system_of(self._project)
+        point = np.asarray(point, dtype=float)
+        if len(self._measure_points) >= 2:
+            self._clear_measure()
+        self._measure_points.append(point)
+        face = faces_of(self._project.part(ref.part_id).shape)[ref.face_index]
+        n = len(self._measure_points)
+        text = tr("점 {n}: {face}", n=n, face=face_text(face, system, point))
+        self._measure_actors.append(
+            self.plotter.add_point_labels(
+                [point],
+                [str(n)],
+                point_size=10,
+                point_color="#e8743b",
+                font_size=13,
+                shape_opacity=0.85,
+                always_visible=True,
+                pickable=False,
+            )
+        )
+        if n == 2:
+            first = self._measure_points[0]
+            self._measure_actors.append(
+                self.plotter.add_mesh(
+                    pv.Line(first, point), color="#e8743b", line_width=3, pickable=False
+                )
+            )
+            text = distance_text(first, point, system) + " · " + text
+        self.measure_message = text
+        self.notice.emit(text)
+        self.plotter.render()
+        return text
+
+    def _measure_click(self, x: int, y: int) -> None:
+        ref = self._pick(x, y)
+        if ref is None:
+            return
+        self.measure_at(ref, self._picker.GetPickPosition())
+
     # --- box selection ---------------------------------------------------------------
 
     def set_box_mode(self, on: bool) -> None:
         """Left-drag draws a rectangle and selects the visible faces inside it (Ctrl adds
         to the selection); rotating is off meanwhile (middle button pans, wheel zooms)."""
         on = bool(on) and self._selection_enabled
+        if on and self._measure_mode:
+            self.set_measure_mode(False)
         if on == self._box_mode:
             self.box_action.setChecked(on)
             return

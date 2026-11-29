@@ -17,8 +17,10 @@ singular, or the plastic strain runs away) the analysis stops and reports the lo
 factor it reached: the part collapses at about that share of the load.
 
 Constraints are eliminated exactly where possible (u = T û, as for the multigrid path of
-the linear solver), else enforced by penalty springs. Contact, bolts and the per-case
-reuse of factorizations of the linear solver are not supported here.
+the linear solver), else enforced by penalty springs. Bolts are the linear solver's
+springs, tightened as a first loading stage; frictionless contact opens and closes
+inside the Newton iterations (small sliding). Friction and the per-case reuse of
+factorizations of the linear solver are not supported here.
 """
 
 from __future__ import annotations
@@ -55,6 +57,11 @@ MAX_NEWTON = 12  # iterations per increment
 TOLERANCE = 1e-5  # residual norm relative to the load (or to the first residual)
 RUNAWAY_PLASTIC_STRAIN = 0.5  # beyond this the part has collapsed for any practical use
 ITERATIVE_MIN_DOF = 30_000  # p-multigrid CG for the Newton systems from this size
+CONTACT_EXTRA_ITERATIONS = 20  # contact pairs opening and closing need more iterations
+MAX_FLIPS = 3  # open/closed changes of one contact pair within an increment
+LOCK_ITERATIONS = 4  # corrections of the bolt pulls towards the exact preload
+LOCK_TOLERANCE = 1e-4  # relative to the largest preload
+STAB_SHARE = 0.1  # load share on the contact stabilising springs: a part is not held
 _THERMAL = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
 _SHEAR_PAIRS = ((0, 1), (1, 2), (2, 0))  # Voigt 3, 4, 5
 
@@ -261,8 +268,20 @@ class _Space:
     """The unknowns of the Newton systems: û with u = T û + λ u_set when the constraints
     can be eliminated exactly, else the free DOFs with penalty springs P."""
 
-    def __init__(self, c: Constraints, mesh: FEMesh, scale: float):
+    def __init__(
+        self,
+        c: Constraints,
+        mesh: FEMesh,
+        scale: float,
+        bolts: sp.csr_matrix | None = None,
+        contacts: _Contacts | None = None,
+    ):
         self.c, self.mesh, self.scale = c, mesh, scale
+        self.bolts, self.contacts = bolts, contacts
+        # parts held only by contact (or by bolts through contact) are free to slide
+        # along it: a tiny spring everywhere keeps the tangent regular (like the linear
+        # contact solver); it carries a negligible share of the load
+        self.stab = 1e-9 * scale if contacts is not None else 0.0
         self.n_dof = mesh.n_nodes * 3
         self.u_set = c.prescribed()
         eliminated = c.elimination()
@@ -285,26 +304,55 @@ class _Space:
     def exact(self) -> bool:
         return self.P is None
 
-    def internal(self, f_int: np.ndarray, u: np.ndarray) -> np.ndarray:
-        """Add the linear parts (supports, penalty springs) to the internal forces."""
+    def internal(self, f_int: np.ndarray, u: np.ndarray, penalty: bool = True) -> np.ndarray:
+        """Add the other parts (supports, bolts, contact, penalty springs) to the internal
+        forces of the elements."""
         if self.springs is not None:
             f_int = f_int + self.springs @ u
-        if self.P is not None:
+        if self.bolts is not None:
+            f_int = f_int + self.bolts @ u
+        if self.contacts is not None:
+            f_int = f_int + self.contacts.force(u) + self.stab * u
+        if self.P is not None and penalty:
             f_int = f_int + self.P @ u
         return f_int
 
+    def full(self, K: sp.csr_matrix) -> sp.csr_matrix:
+        """Tangent over all DOFs: elements plus the linear parts and the closed contacts."""
+        for extra in (self.springs, self.bolts, self.P):
+            if extra is not None:
+                K = K + extra
+        if self.contacts is not None:
+            K = K + self.contacts.matrix() + sp.identity(K.shape[0], format="csr") * self.stab
+        return K
+
     def tangent(self, K: sp.csr_matrix) -> sp.csr_matrix:
-        if self.springs is not None:
-            K = K + self.springs
-        if self.P is not None:
-            K = K + self.P
-        return (self.TT @ K @ self.T).tocsr()
+        return (self.TT @ self.full(K) @ self.T).tocsr()
 
     def solver(self, A: sp.csr_matrix):
         """Solve A x = b for the reduced tangent: p-multigrid CG for large exact systems,
         a factorization otherwise. A singular / indefinite tangent means the structure
-        can no longer carry an increase of the load."""
-        if self.exact and A.shape[0] >= ITERATIVE_MIN_DOF:
+        can no longer carry an increase of the load. The tangent repeats exactly while
+        nothing yields and no contact changes (small strain): then the last
+        factorization is used again."""
+        last = getattr(self, "_last", None)
+        if (
+            last is not None
+            and last[0].shape == A.shape
+            and last[0].nnz == A.nnz
+            and np.array_equal(last[0].indptr, A.indptr)
+            and np.array_equal(last[0].indices, A.indices)
+            and np.array_equal(last[0].data, A.data)
+        ):
+            return last[1]
+        solve = self._new_solver(A)
+        self._last = (A.copy(), solve)
+        return solve
+
+    def _new_solver(self, A: sp.csr_matrix):
+        # penalty contact or bolt springs: multigrid does not converge with them
+        direct = self.contacts is not None or self.bolts is not None
+        if self.exact and not direct and A.shape[0] >= ITERATIVE_MIN_DOF:
             from kstruct.fem.static import _coarse_dofs
 
             coarse_free = np.flatnonzero(~self.c.fixed[_coarse_dofs(self.mesh)])
@@ -327,15 +375,100 @@ class _Space:
             raise NotCarried("singular tangent") from e
 
 
+class _Contacts:
+    """Frictionless node-to-surface contact inside the Newton iterations. A closed pair is
+    a penalty spring on its gap g = g0 + c·u (small sliding: the pairing and normals of
+    the undeformed mesh, as in the linear contact solver). After every Newton iteration
+    the pairs are chosen again: a closed pair stays closed while it is compressed (g ≤ 0)
+    and an open one closes once it penetrates. A pair may change at most MAX_FLIPS times
+    per increment (no chatter)."""
+
+    def __init__(self, sets, alpha: float, n_dof: int):
+        self.sets, self.alpha, self.n_dof = sets, alpha, n_dof
+        self.flips = [np.zeros(len(cs.active), dtype=int) for cs in sets]
+        self._matrix = None  # (state, K_c) of the last assembly
+
+    def snapshot(self) -> list[np.ndarray]:
+        return [cs.active.copy() for cs in self.sets]
+
+    def restore(self, saved: list[np.ndarray]) -> None:
+        for cs, active, flips in zip(self.sets, saved, self.flips, strict=True):
+            cs.active[:] = active
+            flips[:] = 0
+
+    def matrix(self) -> sp.csr_matrix:
+        key = tuple(cs.active.tobytes() for cs in self.sets)
+        if self._matrix is None or self._matrix[0] != key:
+            K = sp.csr_matrix((self.n_dof, self.n_dof))
+            for cs in self.sets:
+                K = K + cs.penalty(self.n_dof, self.alpha)[0]
+            self._matrix = (key, K.tocsr())
+        return self._matrix[1]
+
+    def force(self, u: np.ndarray) -> np.ndarray:
+        """Spring forces of the closed pairs: α g c (pushes apart while penetrating)."""
+        f = np.zeros(self.n_dof)
+        for cs in self.sets:
+            act = cs.active
+            g = cs.gap(u)[act]
+            np.add.at(f, cs.dofs[act].ravel(), (self.alpha * cs.coefs[act] * g[:, None]).ravel())
+        return f
+
+    def update(self, u: np.ndarray) -> bool:
+        """Choose the closed pairs for u; True when any changed."""
+        changed = False
+        for cs, flips in zip(self.sets, self.flips, strict=True):
+            g = cs.gap(u)
+            new = np.where(cs.active, g <= 0.0, g < -cs.tol)
+            new = np.where(flips >= MAX_FLIPS, cs.active, new)
+            diff = new != cs.active
+            if diff.any():
+                flips += diff
+                cs.active[:] = new
+                changed = True
+        return changed
+
+    def new_increment(self) -> None:
+        for flips in self.flips:
+            flips[:] = 0
+
+    def stats(self) -> list[tuple[int, int, int]]:
+        return [(int(cs.active.sum()), len(cs.active), 0) for cs in self.sets]
+
+
+@dataclass
+class _Path:
+    """One loading stage: λ runs 0 → 1 between the external forces f0 and f1, the imposed
+    displacements between the factors set0 and set1 of their full value and the thermal
+    strain between th0 and th1 of its full value."""
+
+    f0: np.ndarray
+    f1: np.ndarray
+    set0: float = 0.0
+    set1: float = 0.0
+    th0: float = 0.0
+    th1: float = 0.0
+
+    def force(self, lam: float) -> np.ndarray:
+        return self.f0 + lam * (self.f1 - self.f0)
+
+    def moved(self, lam: float) -> float:
+        return self.set0 + lam * (self.set1 - self.set0)
+
+    def heat(self, lam: float) -> float:
+        return self.th0 + lam * (self.th1 - self.th0)
+
+
 # --- driver ---------------------------------------------------------------------------
 
 
 def unsupported(project: Project) -> str | None:
     """Why this project cannot be solved nonlinearly (None: it can)."""
-    if any(c.kind == ConnectionKind.CONTACT for c in project.connections):
-        return tr("접촉 연결이 있는 모델은 비선형(항복·큰 변형) 해석을 아직 지원하지 않습니다.")
-    if project.bolts:
-        return tr("볼트가 있는 모델은 비선형(항복·큰 변형) 해석을 아직 지원하지 않습니다.")
+    if any(c.kind == ConnectionKind.CONTACT and c.friction > 0 for c in project.connections):
+        return tr(
+            "마찰이 있는 접촉은 비선형(항복·큰 변형) 해석에서 아직 지원하지 않습니다. "
+            "마찰 계수를 0으로 하면 계산할 수 있습니다."
+        )
     return None
 
 
@@ -346,7 +479,19 @@ def solve_nonlinear(
     progress: Progress | None = None,
 ):
     """Static analysis with yielding and/or large deformation (project.plasticity,
-    project.large_deformation). Returns a StaticResult with `nonlinear` filled in."""
+    project.large_deformation). Returns a StaticResult with `nonlinear` filled in.
+
+    Bolts are springs as in the linear analysis; their tightening is the first loading
+    stage (the pulls are then corrected so every bolt carries exactly its preload), and
+    the other loads follow with the bolts held tight. Contacts (frictionless) open and
+    close inside the Newton iterations."""
+    from kstruct.fem.bolts import (
+        axial_vectors,
+        bolt_stiffness_and_preload,
+        build_bolts,
+        evaluate,
+    )
+    from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact
     from kstruct.fem.static import (
         StaticResult,
         _load_vector,
@@ -381,10 +526,31 @@ def solve_nonlinear(
     from kstruct.fem.assembly import stiffness_matrix
 
     K0 = stiffness_matrix(mesh, materials)
-    space = _Space(c, mesh, K0.diagonal().max())
-    if not np.any(f_mech) and not np.any(space.u_set) and dT is None:
+    scale = K0.diagonal().max()
+    connectors = build_bolts(project, mesh)
+    K_bolts = bolt_stiffness_and_preload(connectors, n_dof)[0] if connectors else None
+    contact_links = [x for x in project.connections if x.kind == ConnectionKind.CONTACT]
+    contacts = (
+        _Contacts(
+            [build_contact(mesh, x) for x in contact_links], CONTACT_PENALTY_FACTOR * scale, n_dof
+        )
+        if contact_links
+        else None
+    )
+    space = _Space(c, mesh, scale, K_bolts, contacts)
+    preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
+    if preload.any():
+        joined = {
+            frozenset((x.faces_a[0].part_id, x.faces_b[0].part_id)) for x in project.connections
+        }
+        for bc in connectors:
+            pair = frozenset((bc.bolt.hole_a.part_id, bc.bolt.hole_b.part_id))
+            if bc.bolt.preload and pair not in joined:
+                raise SolverError("bolt without contact")
+    if not np.any(f_mech) and not np.any(space.u_set) and dT is None and not preload.any():
         raise SolverError(tr("하중이 없습니다. 힘, 압력, 중력 또는 온도 하중을 추가하세요."))
     size = float(np.ptp(mesh.nodes, axis=0).max())
+    max_newton = MAX_NEWTON + (CONTACT_EXTRA_ITERATIONS if contacts is not None else 0)
 
     # thermal strain also ramps with λ: it is part of the load
     def thermal_scale(lam):
@@ -394,44 +560,37 @@ def solve_nonlinear(
 
     base_thermal = [t.copy() if t is not None else None for t in el.thermal]
 
-    state = zero_state
-    u = np.zeros(n_dof)
-    lam, step = 0.0, FIRST_STEP
-    increments = iterations = 0
-    limit_reason = ""
-    stress_points = np.zeros((el.n, 4, 6))
+    counts = {"increments": 0, "iterations": 0}
 
-    def increment(target: float, u_start: np.ndarray, committed, lam_start: float):
-        """Newton iterations to equilibrium at load factor `target`, starting with a
+    def increment(target: float, u_start: np.ndarray, committed, lam_start: float, path: _Path):
+        """Newton iterations to equilibrium at `target` on the path, starting with a
         tangent predictor: the whole increment (load and imposed movement) is first
         applied through the last converged tangent. Moving only the imposed DOFs and
         iterating from there yields a thin layer of spurious plastic strain next to them
         that Newton's method then chases for many iterations."""
-        nonlocal iterations
         moved = space.u_set != 0
-        f_ext = target * f_mech
-        thermal_scale(lam_start)
+        f_ext = path.force(target)
+        thermal_scale(path.heat(lam_start))
         f_int, K, _, _ = _evaluate(el, mesh, u_start, committed, large)
         du_set = np.zeros(n_dof)
-        du_set[moved] = (target - lam_start) * space.u_set[moved]
-        thermal_scale(target)
+        du_set[moved] = (path.moved(target) - path.moved(lam_start)) * space.u_set[moved]
+        thermal_scale(path.heat(target))
         A = space.tangent(K)
         # linearised residual at the end of the increment (thermal strain enters through
         # the internal forces of the next evaluation, not the predictor)
-        Kfull = K if space.P is None else K + space.P
-        if space.springs is not None:
-            Kfull = Kfull + space.springs
+        Kfull = space.full(K)
         r_pred = space.TT @ (space.internal(f_int, u_start) + Kfull @ du_set - f_ext)
         u = u_start + du_set + space.T @ space.solver(A)(-r_pred)
         reference = max(np.linalg.norm(space.TT @ f_ext), np.linalg.norm(r_pred), 1e-30)
         previous = np.inf
-        for _ in range(MAX_NEWTON):
+        for _ in range(max_newton):
             f_int, K, trial, S = _evaluate(el, mesh, u, committed, large)
+            changed = contacts.update(u) if contacts is not None else False
             r = space.TT @ (space.internal(f_int, u) - f_ext)
             norm = np.linalg.norm(r)
-            if norm <= TOLERANCE * reference:
+            if norm <= TOLERANCE * reference and not changed:
                 return u, trial, S
-            if norm > 10 * previous:
+            if norm > 10 * previous and not changed:
                 raise NotCarried("diverging")
             previous = norm
             du = space.solver(space.tangent(K))(-r)
@@ -447,33 +606,116 @@ def solve_nonlinear(
                     break
                 step_du = 0.5 * step_du
             u = trial_u
-            iterations += 1
+            counts["iterations"] += 1
             if np.abs(u).max() > 0.5 * size:
                 raise NotCarried("runaway displacement")
         raise NotCarried("no convergence")
 
-    report(0.1, tr("비선형 해석 시작"))
-    while lam < 1.0 - 1e-12:
-        target = min(1.0, lam + step)
-        try:
-            u_new, trial, S = increment(target, u, state, lam)
-            if trial[1].max() > RUNAWAY_PLASTIC_STRAIN:
-                raise NotCarried("runaway plastic strain")
-        except NotCarried as e:
-            step /= 2
-            if step < MIN_STEP:
-                limit_reason = str(e)
-                log.info("nonlinear: load not carried beyond %.3f (%s)", lam, e)
-                break
-            continue
-        u, state, stress_points, lam = u_new, trial, S, target
-        increments += 1
-        report(
-            0.1 + 0.75 * lam,
-            tr("하중 {pct:.0f}% 계산 완료 (증분 {n})", pct=lam * 100, n=increments),
+    def ramp(path: _Path, u, state, stress_points, lo: float, hi: float, first=FIRST_STEP):
+        """Follow the path from λ = 0 to 1 in adaptive increments. Returns the last
+        converged state and the λ reached (< 1: the load was not carried in full)."""
+        lam, step, why = 0.0, first, ""
+        while lam < 1.0 - 1e-12:
+            target = min(1.0, lam + step)
+            saved = contacts.snapshot() if contacts is not None else None
+            if contacts is not None:
+                contacts.new_increment()
+            try:
+                u_new, trial, S = increment(target, u, state, lam, path)
+                if trial[1].max() > RUNAWAY_PLASTIC_STRAIN:
+                    raise NotCarried("runaway plastic strain")
+            except NotCarried as e:
+                if contacts is not None:
+                    contacts.restore(saved)
+                step /= 2
+                if step < MIN_STEP:
+                    why = str(e)
+                    log.info("nonlinear: load not carried beyond %.3f (%s)", lam, e)
+                    break
+                continue
+            if space.stab:
+                # the stabilising springs balance a real share of the load: a part is
+                # held by contact alone and came loose (as the linear contact solver
+                # says). Their resultant, not their sum: a collapsing part moves a lot
+                # too, but the springs then carry only ~1 % of the load.
+                free = ~space.c.fixed
+                held = np.zeros(n_dof)
+                held[free] = space.stab * u_new[free]
+                resultant = np.linalg.norm(held.reshape(-1, 3).sum(axis=0))
+                total = np.abs(path.force(target)).reshape(-1, 3).sum()
+                if resultant > STAB_SHARE * max(total, 1e-30):
+                    raise SolverError("contact unstable")
+            u, state, stress_points, lam = u_new, trial, S, target
+            counts["increments"] += 1
+            report(
+                lo + (hi - lo) * lam,
+                tr("하중 {pct:.0f}% 계산 완료 (증분 {n})", pct=lam * 100, n=counts["increments"]),
+            )
+            step = min(step * 1.5, 0.25)  # easy increments: larger steps
+        return u, state, stress_points, lam, why
+
+    state = zero_state
+    u = np.zeros(n_dof)
+    stress_points = np.zeros((el.n, 4, 6))
+    zero = np.zeros(n_dof)
+
+    pulls = preload.astype(float)
+    f_base = zero
+    u_tight = None
+    if preload.any():
+        # stage 1: tighten the bolts, then correct the pulls until every bolt carries
+        # exactly its preload (the parts give a little as the bolts pull them together)
+        report(0.1, tr("볼트 체결 상태 계산 중"))
+        axial = axial_vectors(connectors, n_dof)
+        k = np.array([bc.k_axial for bc in connectors])
+
+        def f_pull(t):
+            return bolt_stiffness_and_preload(connectors, n_dof, t)[1]
+
+        u, state, stress_points, lam, why = ramp(
+            _Path(zero, f_pull(pulls)), u, state, stress_points, 0.1, 0.25
         )
-        step = min(step * 1.5, 0.25)  # easy increments: larger steps
-    if increments == 0:
+        if lam < 1.0 - 1e-9:
+            raise SolverError(
+                tr("볼트 체결력만으로도 부품이 버티지 못합니다. 체결력이나 볼트 자리를 확인하세요.")
+            )
+        for _ in range(LOCK_ITERATIONS):
+            carried = pulls + k * (axial @ u)
+            if np.abs(preload - carried).max() <= LOCK_TOLERANCE * preload.max():
+                break
+            _, K, _, _ = _evaluate(el, mesh, u, state, large)
+            solve = space.solver(space.tangent(K))
+            U = np.column_stack(
+                [space.T @ solve(space.TT @ -axial[j]) for j in range(len(connectors))]
+            )
+            change = np.linalg.solve(np.eye(len(k)) + k[:, None] * (axial @ U), preload - carried)
+            u, state, stress_points, lam, why = ramp(
+                _Path(f_pull(pulls), f_pull(pulls + change)),
+                u,
+                state,
+                stress_points,
+                0.25,
+                0.3,
+                first=1.0,  # a small correction: one increment unless it fails
+            )
+            if lam < 1.0 - 1e-9:
+                raise SolverError(
+                    tr(
+                        "볼트 체결력만으로도 부품이 버티지 못합니다. "
+                        "체결력이나 볼트 자리를 확인하세요."
+                    )
+                )
+            pulls = pulls + change
+        f_base = f_pull(pulls)
+        u_tight = u.copy()
+
+    report(0.3 if preload.any() else 0.1, tr("비선형 해석 시작"))
+    loading = _Path(f_base, f_base + f_mech, 0.0, 1.0, 0.0, 1.0)
+    before = counts["increments"]
+    u, state, stress_points, lam, limit_reason = ramp(
+        loading, u, state, stress_points, 0.3 if preload.any() else 0.1, 0.85
+    )
+    if counts["increments"] == before:
         raise SolverError(
             tr("처음 하중 단계부터 풀리지 않습니다. 부품이 충분히 고정되었는지 확인하세요.")
             if limit_reason
@@ -482,6 +724,8 @@ def solve_nonlinear(
 
     report(0.88, tr("응력 계산 중"))
     loaded_u = u.copy()
+    contact_state = contacts.stats() if contacts is not None else []
+    bolt_results = evaluate(connectors, loaded_u, pulls) if connectors else []
     points = _cauchy(stress_points, el, mesh, u) if large else stress_points.copy()
     # in elements that yielded the stress is capped by the flow stress: a linear
     # extrapolation to the corners overshoots it (676 MPa shown for a 360 MPa material),
@@ -493,9 +737,7 @@ def solve_nonlinear(
     f_int, _, _, _ = _evaluate(el, mesh, u, state, large, False)
     # equilibrium residual without the penalty springs: at the fixed DOFs it is the support
     # force; on the free DOFs it is what the constraint equations carry
-    residual = f_int - lam * f_mech
-    if space.springs is not None:
-        residual = residual + space.springs @ u
+    residual = space.internal(f_int, u, penalty=False) - loading.force(lam)
     reactions = _reactions(c, space, residual, u)
 
     permanent = None
@@ -503,8 +745,9 @@ def solve_nonlinear(
         report(0.94, tr("하중을 뺀 뒤 남는 변형 계산 중"))
         try:
             for start, target in ((1.0, 0.5), (0.5, 0.0)):
-                u, state, _ = increment(target, u, state, start)
-            permanent = u.reshape(-1, 3)
+                u, state, _ = increment(target, u, state, start, loading)
+            # with bolts: what remains of the working load, the bolts still tight
+            permanent = (u - (u_tight if u_tight is not None else 0.0)).reshape(-1, 3)
         except NotCarried:
             log.info("nonlinear: unloading did not converge; no permanent deformation")
     thermal_scale(lam)  # leave the element data as loaded
@@ -515,8 +758,8 @@ def solve_nonlinear(
         load_factor=lam,
         plastic_strain=peeq,
         permanent=permanent,
-        increments=increments,
-        iterations=iterations,
+        increments=counts["increments"],
+        iterations=counts["iterations"],
         limit_reason=limit_reason,
     )
     report(1.0, tr("완료"))
@@ -528,9 +771,13 @@ def solve_nonlinear(
         reactions=reactions,
         applied_load=lam * f_mech.reshape(-1, 3).sum(axis=0),
         thermal=thermal,
-        contact=[],
-        bolts=[],
-        bolt_nodes=np.zeros(0, dtype=int),
+        contact=contact_state,
+        bolts=bolt_results,
+        bolt_nodes=np.unique(
+            np.concatenate([np.r_[b.weights_a[0], b.weights_b[0]] for b in connectors])
+        )
+        if connectors
+        else np.zeros(0, dtype=int),
         nonlinear=info,
     )
 

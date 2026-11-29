@@ -27,7 +27,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-14, ubuntu-22.04]
+        include:
+          # macOS (arm64, no MKL: SuperLU / AMG path) is built when a runner is assigned,
+          # but its failure or cancellation never holds back the Windows/Linux release
+          - os: macos-14
+            optional: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 

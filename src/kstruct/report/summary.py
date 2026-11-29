@@ -16,7 +16,7 @@ from kstruct.fem.fatigue import (
 from kstruct.fem.singularity import CONCAVE_EDGE, KIND_NAMES, NONE, find_singularities
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
-from kstruct.model import ConnectionKind, FixtureKind, Project
+from kstruct.model import THERMAL_LOADS, ConnectionKind, FixtureKind, LoadKind, Project
 from kstruct.standards import StandardPack, Verdict, verdict
 from kstruct.units import fmt, system_of
 
@@ -68,6 +68,15 @@ class PartSummary:
     fatigue_verdict: Verdict | None = None
     fatigue_excludes_singularity: bool = False  # fatigue values taken outside the zone
     plastic_strain: float | None = None  # nonlinear run with yielding: governing peeq
+    weakest_node: int = -1  # node of min_fos
+    hotspot_node: int | None = None  # node of hotspot_fos
+
+    @property
+    def governing_node(self) -> int:
+        """Node the governing safety factor belongs to."""
+        if self.hotspot_fos is not None and self.ductile:
+            return self.hotspot_node
+        return self.weakest_node
 
     @property
     def governing_fos(self) -> float:
@@ -93,6 +102,7 @@ class Summary:
     fatigue: object | None = None  # fem.fatigue.FatigueResult
     bolts: list = field(default_factory=list)  # fem.bolts.BoltResult
     governing_fos: float = 0.0  # the number in the headline
+    advice: list[str] = field(default_factory=list)  # what to change (report/advice.py)
 
 
 def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
@@ -137,6 +147,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             verdict=verdict(float(fos[weakest]), target),
             max_disp=float(disp[nodes].max()),
             at_fixture=bool(np.isin(peak, fixture_nodes)),
+            weakest_node=int(weakest),
         )
         zone = singular.zone(mesh, pid)
         outside = nodes[~zone[nodes]]
@@ -145,6 +156,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             if kind != NONE:
                 hot = float(demand[outside].max())
                 hot_fos = float(fos[outside].min())
+                part.hotspot_node = int(outside[int(np.argmin(fos[outside]))])
                 part.singular_kind = KIND_NAMES[kind]
                 part.hotspot_stress = hot
                 part.hotspot_fos = hot_fos
@@ -155,6 +167,9 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
     fatigue = None
     cycle = LoadCycle(project.load_cycle)
     nonlinear = getattr(result, "nonlinear", None)
+    harmonic = getattr(result, "harmonic", None)
+    if harmonic is not None:
+        cycle = LoadCycle.REVERSED  # a vibration swings both ways about zero
     if cycle != LoadCycle.NONE and nonlinear is not None:
         cycle = LoadCycle.NONE  # stresses beyond yield: the fatigue model does not apply
         skipped_fatigue = True
@@ -409,6 +424,17 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             )
         )
 
+    if any(fx.symmetry for fx in project.fixtures):
+        notes.append(
+            tr(
+                "대칭면을 지정해 부품의 일부만 계산했습니다. 응력·변형·안전율은 전체 부품과 "
+                "같지만, 반력과 하중 합은 계산한 부분만의 값입니다(반 모델이면 전체의 1/2, "
+                "1/4 모델이면 1/4). 하중과 형상이 대칭일 때만 맞는 방법입니다."
+            )
+        )
+    if harmonic is not None:
+        notes[:0] = _harmonic_notes(project, result)
+
     title = VERDICT_STYLE[worst_verdict][0]
     label = tr("최소 안전율")
     if fatigue is not None and worst_fos == min(s.fatigue_fos for s in parts):
@@ -432,7 +458,57 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
     )
     if nonlinear is not None:
         _judge_nonlinear(summary, project, result, singular, us)
+    else:
+        from kstruct.report.advice import design_advice
+
+        summary.advice = design_advice(project, result, summary)
     return summary
+
+
+def _harmonic_notes(project: Project, result) -> list[str]:
+    """What a vibration response result means: where in the sweep it was taken, how much
+    the vibration amplifies the loads there, and what was left out."""
+    h, freq = result.harmonic, result.harmonic_frequency
+    lo, hi = h.range
+    notes = [
+        tr(
+            "진동 응답: 하중이 {lo:,.1f}~{hi:,.1f} Hz로 흔들릴 때 {f:,.1f} Hz의 상태입니다. "
+            "변형은 같은 하중을 가만히 걸 때의 약 {a:,.1f}배이고, 응력·변형은 한 주기 동안의 "
+            "가장 큰 값입니다(양방향 반복으로 피로도 판정).",
+            lo=lo,
+            hi=hi,
+            f=freq,
+            a=h.amplification(freq),
+        )
+    ]
+    near = [i for i, fn in enumerate(h.natural) if abs(freq - fn) <= 3 * h.damping * fn]
+    if near:
+        i = near[0]
+        notes.append(
+            tr(
+                "{i}차 고유진동수 {fn:,.1f} Hz의 공진입니다. 공진 응답은 감쇠비(가정 {z:.1f}%)에 "
+                "반비례해 실제 감쇠가 작으면 더 커집니다. 가진 진동수가 이 값의 ±20 % 밖에 "
+                "있게 하거나 두께·리브로 고유진동수를 옮기면 응답이 크게 줄어듭니다.",
+                i=i + 1,
+                fn=float(h.natural[i]),
+                z=h.damping * 100,
+            )
+        )
+    left_out = []
+    if any(ld.kind in THERMAL_LOADS or ld.kind == LoadKind.TEMPERATURE for ld in project.loads):
+        left_out.append(tr("열 조건"))
+    if any(fx.kind == FixtureKind.DISPLACEMENT for fx in project.fixtures):
+        left_out.append(tr("강제 변위(움직이지 않는 지지로 봄)"))
+    if any(b.preload for b in project.bolts):
+        left_out.append(tr("볼트 예압"))
+    if left_out:
+        notes.append(
+            tr(
+                "진동 응답 계산에서 빠진 조건: {items}. 흔들리는 하중만 계산합니다.",
+                items=", ".join(left_out),
+            )
+        )
+    return notes
 
 
 # beyond this equivalent plastic strain a part is permanently bent for practical purposes;

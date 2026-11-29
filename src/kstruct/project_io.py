@@ -99,6 +99,8 @@ def to_document(project: Project) -> dict:
         "large_deformation": project.large_deformation,
         "operating_frequency": project.operating_frequency,
         "n_modes": project.n_modes,
+        "damping_ratio": project.damping_ratio,
+        "harmonic_range": list(project.harmonic_range),
         "load_cycle": project.load_cycle,
         "fatigue_surface": project.fatigue_surface,
         "fatigue_reliability": project.fatigue_reliability,
@@ -115,6 +117,7 @@ def to_document(project: Project) -> dict:
                 "faces": _refs(f.faces),
                 "displacement": list(f.displacement),
                 "stiffness": f.stiffness,
+                "symmetry": f.symmetry,
             }
             for f in project.fixtures
         ],
@@ -268,6 +271,8 @@ def from_document(doc: dict, shapes: dict) -> Project:
         large_deformation=bool(doc.get("large_deformation", False)),
         operating_frequency=doc.get("operating_frequency", 0.0),
         n_modes=doc.get("n_modes", 6),
+        damping_ratio=doc.get("damping_ratio", 0.02),
+        harmonic_range=tuple(doc.get("harmonic_range", (0.0, 0.0))),
         load_cycle=doc.get("load_cycle", "none"),
         fatigue_surface=doc.get("fatigue_surface", "machined"),
         fatigue_reliability=str(doc.get("fatigue_reliability", "90")),
@@ -293,6 +298,7 @@ def from_document(doc: dict, shapes: dict) -> Project:
             _unrefs(f["faces"]),
             tuple(None if d is None else float(d) for d in f.get("displacement", [None] * 3)),
             float(f.get("stiffness", 0.0)),
+            bool(f.get("symmetry", False)),
         )
         for f in doc["fixtures"]
     ]
