@@ -53,6 +53,9 @@ def selftest_gui(screenshot: Path) -> int:
 
     app = QApplication(sys.argv)
     window = MainWindow()
+    # app.quit() closes the window, and the unsaved sample would ask "save changes?":
+    # the test then sat in that dialog until the 3-minute safety quit
+    window.ask_before_close = False
     window.resize(1400, 860)
     window.show()
     window.open_sample("bracket")
