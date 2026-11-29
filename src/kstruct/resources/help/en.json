@@ -672,5 +672,10 @@
     "title": "Response curve",
     "short": "The largest stress in the model at each frequency. Dashed lines are natural frequencies, the red dashed line the strength. Click to view that frequency.",
     "detail": "The peaks are resonances; their height is inversely proportional to the damping ratio. An operating frequency away from the peaks gives a much smaller response.<br><br>The vertical axis is logarithmic: one grid step is a factor of 10."
+  },
+  "view.measure": {
+    "title": "Measure",
+    "short": "Measures face area, hole diameter and axis, and the distance between two points (shortcut M).",
+    "detail": "While it is on, clicking a face shows its area (needed to convert pressure to force and back) and, for a hole or shaft, its diameter and axis direction in the status bar. Clicking a second point shows the distance between the two points and their X, Y, Z differences and draws a line. A third click starts a new measurement.<br><br>While measuring, clicks do not select faces. Press it again to turn it off."
   }
 }

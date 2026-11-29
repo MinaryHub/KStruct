@@ -273,5 +273,8 @@
  "감쇠비": "Damping ratio",
  "자동": "Auto",
  "흔들리는 진동수": "Vibrating frequencies",
- "단위나 수식도 입력할 수 있습니다 (예: 10 kN, 2 in, =1500*9.81)": "Units and arithmetic are accepted too (e.g. 10 kN, 2 in, =1500*9.81)"
+ "단위나 수식도 입력할 수 있습니다 (예: 10 kN, 2 in, =1500*9.81)": "Units and arithmetic are accepted too (e.g. 10 kN, 2 in, =1500*9.81)",
+ "측정": "Measure",
+ "측정: 면을 클릭하면 면적·지름을, 두 점을 차례로 클릭하면 거리를 알려 줍니다.": "Measure: click a face for its area and diameter, two points in turn for their distance.",
+ "점 {n}: {face}": "Point {n}: {face}"
 }
