@@ -293,3 +293,43 @@ def test_unsettled_contact_iteration_is_flagged(monkeypatch):
     assert not cut.contact_converged
     summary = summarize(project, cut, standards.effective_pack(project))
     assert "수렴하지 않았습니다" in summary.notes[0]
+
+
+def test_rim_pairs_opening_during_friction_sweeps_do_not_exhaust_the_loop(monkeypatch):
+    """Under a bolt preload with friction the clamped area shrinks while the anchors
+    settle: rim pairs open one or two at a time between friction sweeps. Those openings
+    follow the friction relaxation and must not use up the active-set iteration budget;
+    they did, and the three-bolt sample at the normal mesh came back "not converged"
+    (here the budget is cut to 5 so the coarse mesh shows it)."""
+    import kstruct.fem.contact as contact
+    from kstruct.fem.bolts import hole_axis, recommended_preload, suggest_size
+    from kstruct.geometry.contacts import find_touching_faces
+    from kstruct.geometry.samples import bolted_plates, write_step
+    from kstruct.geometry.step_import import load_cad
+    from kstruct.model import Bolt
+
+    project = load_cad(write_step(bolted_plates(), _tmp_step()))
+    lower, upper = (p.shape for p in project.parts)
+    project.connections = find_touching_faces(project)
+    project.connections[0].kind = ConnectionKind.CONTACT
+    project.connections[0].friction = 0.2
+    for x, y in ((10, 10), (70, 10), (40, 50)):
+        a = FaceRef(0, face_at(lower, (x + 5.5, y, 2.5)))
+        b = FaceRef(1, face_at(upper, (x + 5.5, y, 7.5)))
+        size = suggest_size(min(hole_axis(project, r)[2] for r in (a, b)))
+        project.bolts.append(Bolt(a, b, size, "8.8", recommended_preload(size, "8.8")))
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(lower, (40, 30, 0)))])]
+    project.loads = [
+        Load(LoadKind.FORCE, [FaceRef(1, face_at(upper, (40, 30, 10)))], vector=(1500.0, 0, 0))
+    ]
+    monkeypatch.setattr(contact, "MAX_ITERATIONS", 5)
+    _, result = _solve(project)
+    assert result.contact_converged
+    assert result.applied_load[0] == pytest.approx(1500.0)
+
+
+def _tmp_step():
+    import tempfile
+    from pathlib import Path
+
+    return Path(tempfile.mkdtemp()) / "bolted.step"

@@ -56,6 +56,7 @@ FRICTION_TOL = 1e-3  # anchor movement (as force) relative to the friction force
 GROSS_SLIP_SHARE = 0.9
 GROSS_GRIP_SHARE = 0.98
 MAX_FRICTION_SWEEPS = 400  # back-substitutions allowed for the anchor iteration of a solve
+ANDERSON_DEPTH = 5  # past sweeps the anchor extrapolation uses
 # Contact uses a softer penalty than ties (constraints.PENALTY_FACTOR = 1e6): penetration
 # stays ~1e-3 of the contact displacement, and releasing a pair can then be done as a
 # low-rank update of the factorization (with 1e6 the subtraction cancels catastrophically)
@@ -78,7 +79,7 @@ class ContactSet:
     gross: bool = False  # the interface slides as a whole: no springs, mu N along `slide`
     slide: np.ndarray | None = None  # (2,) unit direction of the friction force when gross
     slip_force: np.ndarray | None = None  # (P, 2) friction force on the slave when gross
-    aitken: tuple | None = None  # (last anchor step, its relaxation, closed pairs) of a solve
+    aitken: tuple | None = None  # anchor history of the solve (ContactSolver._accelerate)
     normal: np.ndarray | None = None  # (P,) compressive normal force of the last iteration (N)
 
     def __post_init__(self) -> None:
@@ -136,12 +137,15 @@ class ContactSet:
             self.stick[:] = True
         self.base = self.anchor.copy()
 
-    def reset_friction(self) -> None:
+    def reset_friction(self, keep_anchor: bool = False) -> None:
         """Every pair sticks again with relaxed springs (a new load is a new solution, not
-        an increment of the last one)."""
+        an increment of the last one). keep_anchor: the anchors of the last solve stay as
+        the first guess of the iteration (the problem itself, measured from base = 0, is
+        the same; it only starts closer to its answer)."""
         self.stick[:] = True
         self.slip_force[:] = 0.0
-        self.anchor[:] = 0.0
+        if not keep_anchor or self.gross:
+            self.anchor[:] = 0.0
         self.base[:] = 0.0
         self.gross = False
 
@@ -267,6 +271,14 @@ class ContactSolver:
         self._fact_solve = None
         self._fact_state: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._update = None  # (signature, C, Y, S) of the last Woodbury update
+        # penalty matrix of the last spring state: friction sweeps only move anchors and
+        # forces, so the matrix (and K_ff + it) repeats for hundreds of iterations
+        self._matrix_cache: tuple | None = None  # (signature, K_c)
+        self._last: tuple | None = None  # (signature, x) of the last Woodbury solve
+        # K u - f is only needed on the slave nodes (their contact forces)
+        rows = np.unique(np.concatenate([cs.dofs[:, :3].ravel() for cs in contacts]))
+        self._slave_rows = rows
+        self._K_slave = K[rows].tocsr()
         # how many update columns (back-substitutions) one refactorization is worth; set
         # from the factorization's size, never from wall-clock time (that made the result
         # of a contact solve change from run to run)
@@ -277,6 +289,7 @@ class ContactSolver:
         # the result then belongs to an arbitrary intermediate contact/friction state
         self.converged = True
         self._offset = np.zeros(self.n_dof)  # imposed displacement of the current solve
+        self._friction_tol = FRICTION_TOL
 
     # --- assembly --------------------------------------------------------------------
 
@@ -301,14 +314,35 @@ class ContactSolver:
         return out
 
     def _penalty(self) -> tuple[sp.csr_matrix, np.ndarray]:
+        return self._penalty_matrix() - self.K_ff, self._penalty_force()
+
+    def _penalty_matrix(self) -> sp.csr_matrix:
+        """K_ff plus the springs of the current state, reused while the state repeats:
+        friction sweeps only move anchors and forces, so the same matrix (same values,
+        same order: the result does not change by a bit) serves hundreds of them."""
+        signature = self._signature()
+        if self._matrix_cache is not None and self._matrix_cache[0] == signature:
+            return self._matrix_cache[1]
         rows, cols, vals = [], [], []
-        f_c = np.zeros(len(self.free))
         for cs in self.contacts:
             for mask, coefs, stiffness in self._springs(cs, cs.active, cs.sprung):
                 dofs, c = self._rows(cs, mask, coefs)
                 rows.append(np.repeat(dofs, 21, axis=1).ravel())
                 cols.append(np.tile(dofs, (1, 21)).ravel())
                 vals.append(stiffness * np.einsum("pi,pj->pij", c, c).ravel())
+        K_pen = sp.csr_matrix(
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=self.K_ff.shape,
+        )
+        K_c = self.K_ff + K_pen
+        self._matrix_cache = (signature, K_c)
+        return K_c
+
+    def _penalty_force(self) -> np.ndarray:
+        """Right-hand side of the springs: gaps closed at the imposed displacement, the
+        anchors of the tangential springs, and the Coulomb forces of a gross slide."""
+        f_c = np.zeros(len(self.free))
+        for cs in self.contacts:
             dofs, c = self._rows(cs, cs.active)
             # a moved fixed node shifts the gap; its coefficient is not in the matrix
             gap0 = cs.gap(self._offset)[cs.active]
@@ -325,11 +359,7 @@ class ContactSolver:
                     dofs, c = self._rows(cs, gross, cs.tcoefs[:, k])
                     force = cs.slip_force[gross, k]
                     np.add.at(f_c, dofs.ravel(), (c * force[:, None]).ravel())
-        K_pen = sp.csr_matrix(
-            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-            shape=self.K_ff.shape,
-        )
-        return K_pen, f_c
+        return f_c
 
     def _state(self) -> list[tuple[np.ndarray, np.ndarray]]:
         return [(cs.active.copy(), cs.sprung) for cs in self.contacts]
@@ -339,7 +369,7 @@ class ContactSolver:
 
     def matrix(self) -> sp.csr_matrix:
         """Reduced matrix of the current active set."""
-        return self.K_ff + self._penalty()[0]
+        return self._penalty_matrix()
 
     # --- linear solves ---------------------------------------------------------------
 
@@ -383,6 +413,7 @@ class ContactSolver:
         change = self._change()
         k = change[0].shape[0] if change is not None else MAX_UPDATE_RANK + 1
         if k == 0:
+            self._last = None
             return self._fact_solve(rhs)
         # the update costs about k back-substitutions; refactorize when that is more than
         # a fresh factorization is worth (small systems factorize fast)
@@ -395,6 +426,7 @@ class ContactSolver:
         self._breakeven = float(getattr(self._fact_solve, "breakeven", 0.0))
         self._fact_state = self._state()
         self._update = None
+        self._last = None
         self.factorizations += 1
         return self._fact_solve(rhs)
 
@@ -426,18 +458,30 @@ class ContactSolver:
             y = self._fact_solve(b)
             return y - Y @ (S_inv @ (C @ y))
 
-        x = apply(rhs)
-        if not np.all(np.isfinite(x)):
-            return None
-        # The update alone is only as accurate as cond(S)·eps allows: on a lap joint
-        # cond(S) ~ 1e6 left 8e-7 of the peak displacement (a fresh factorization agrees
-        # with another ordering to 6e-10), and on Windows CI it crossed 1e-6. One step of
-        # iterative refinement with the same operator brings it to 1.5e-9. The residual
-        # itself is no accuracy measure (the penalty rows amplify round-off), so the step
-        # is kept only when it is a small correction; otherwise the plain update stands.
-        dx = apply(rhs - K_c @ x)
-        if np.all(np.isfinite(dx)) and np.abs(dx).max() <= 1e-3 * np.abs(x).max():
-            x = x + dx
+        last = self._last
+        if last is not None and last[0] == signature:
+            # Same matrix as the previous solve (a friction sweep moved only anchors and
+            # forces): continue from that solution, x + K_c⁻¹(rhs − K_c x). This one
+            # back-substitution is the new solve and a refinement step at once, so the
+            # accuracy below holds with half the back-substitutions.
+            x = last[1] + apply(rhs - K_c @ last[1])
+            if not np.all(np.isfinite(x)):
+                return None
+        else:
+            x = apply(rhs)
+            if not np.all(np.isfinite(x)):
+                return None
+            # The update alone is only as accurate as cond(S)·eps allows: on a lap joint
+            # cond(S) ~ 1e6 left 8e-7 of the peak displacement (a fresh factorization
+            # agrees with another ordering to 6e-10), and on Windows CI it crossed 1e-6.
+            # One step of iterative refinement with the same operator brings it to
+            # 1.5e-9. The residual itself is no accuracy measure (the penalty rows amplify
+            # round-off), so the step is kept only when it is a small correction;
+            # otherwise the plain update stands.
+            dx = apply(rhs - K_c @ x)
+            if np.all(np.isfinite(dx)) and np.abs(dx).max() <= 1e-3 * np.abs(x).max():
+                x = x + dx
+        self._last = (signature, x)
         self.updates += 1
         return x
 
@@ -458,7 +502,9 @@ class ContactSolver:
             return self.solve(f, offset=offset)
         u = np.zeros(self.n_dof)
         if np.any(f_start):
-            u = self.solve(f_start)[0]
+            # the bolt preload was settled once already (under the nominal pulls): start
+            # the anchors from there
+            u = self.solve(f_start, warm=True)[0]
         else:
             for cs in self.contacts:
                 cs.reset_friction()
@@ -474,14 +520,22 @@ class ContactSolver:
         return u, K_c  # the last increment's stick/slip state is the reported one
 
     def solve(
-        self, f: np.ndarray, keep_friction: bool = False, offset: np.ndarray | None = None
+        self,
+        f: np.ndarray,
+        keep_friction: bool = False,
+        offset: np.ndarray | None = None,
+        warm: bool = False,
+        friction_tol: float = FRICTION_TOL,
     ) -> tuple[np.ndarray, sp.csr_matrix]:
         """Settle the active set (and the stick/slip state) under the full-size load f.
         Returns the displacement and the reduced matrix of the final contact state.
         keep_friction starts from the committed friction state (an increment of
         solve_path) instead of relaxing every tangential spring at zero sliding.
-        offset: displacement imposed on the fixed DOFs (prescribed movements)."""
+        offset: displacement imposed on the fixed DOFs (prescribed movements).
+        warm: a fresh solve (not an increment) that starts its anchor iteration from the
+        last solve's anchors, for a load close to the last one."""
         self._offset = np.zeros(self.n_dof) if offset is None else offset
+        self._friction_tol = friction_tol
         f_f = (f - self.K @ self._offset)[self.free]
         load_scale = max(np.abs(f).max(), np.abs(f_f).max(), 1e-30)
         u = self._offset.copy()
@@ -490,15 +544,15 @@ class ContactSolver:
         for cs in self.contacts:  # the open/closed state carries over, friction starts afresh
             cs.aitken = None
             if not keep_friction:
-                cs.reset_friction()
+                cs.reset_friction(keep_anchor=warm)
         seen = {self._signature()}
         flips = [np.zeros(len(cs.active), dtype=int) for cs in self.contacts]
         exhausted = True
         changes = 0  # iterations that changed the springs (each needs a new solve matrix)
         sweeps = 0  # iterations that only moved anchors / friction forces (same matrix)
         while True:
-            K_pen, f_c = self._penalty()
-            K_c = self.K_ff + K_pen
+            K_c = self._penalty_matrix()
+            f_c = self._penalty_force()
             u = self._offset.copy()
             u[self.free] = self.reduced_solve(K_c, f_f + f_c)
             # Decide by the spring force, not the gap: a stiff penalty keeps even a
@@ -509,7 +563,8 @@ class ContactSolver:
             # penetrates noticeably on the scale of the displacements. Pairs carrying
             # next to nothing would otherwise chatter between the two states for many
             # iterations, so each pair may change state only a few times per solve.
-            residual = self.K @ u - f
+            residual = np.zeros(self.n_dof)
+            residual[self._slave_rows] = self._K_slave @ u - f[self._slave_rows]
             geom_tol = 1e-6 * max(np.abs(u).max(), 1e-30)
             changed = False  # the springs changed (pairs opened / closed, gross slide)
             forces_changed = False  # only anchors or Coulomb forces moved (same matrix)
@@ -543,7 +598,8 @@ class ContactSolver:
             if not changed and not forces_changed:
                 exhausted = False
                 break
-            if changed:
+            if changed and not forces_changed:
+                # a pure open/closed change: the active-set loop proper
                 changes += 1
                 signature = self._signature()
                 if signature in seen:  # chattering between two states: keep the current one
@@ -554,6 +610,13 @@ class ContactSolver:
                 if changes >= MAX_ITERATIONS:
                     break
             else:
+                # The friction forces are still moving. Pairs that open or close meanwhile
+                # follow the friction relaxation (under a bolt preload the rim of the
+                # clamped area opens pair by pair as the anchors settle): they count as
+                # sweeps, not as active-set iterations, or the loop gave up after 40 of
+                # them with the anchors half settled. MAX_FLIPS still bounds every pair.
+                if changed:
+                    seen.add(self._signature())
                 sweeps += 1
                 if sweeps >= MAX_FRICTION_SWEEPS:
                     break
@@ -625,22 +688,12 @@ class ContactSolver:
             change = np.abs(new_force - cs.slip_force).sum()
             cs.slip_force = new_force
             cs.stick[:] = False
-            return False, bool(change > FRICTION_TOL * max(np.abs(new_force).sum(), force_tol))
+            return False, bool(
+                change > self._friction_tol * max(np.abs(new_force).sum(), force_tol)
+            )
         anchor = np.where(new_active[:, None], sliding + force / self.alpha_t, cs.anchor)
         movement = self.alpha_t * np.abs(anchor - cs.anchor)[new_active].sum()
-        # Aitken (Irons-Tuck) acceleration of the anchor fixed point: each plain sweep only
-        # removes a small share of the error when the springs are stiff against the parts
-        step = (anchor - cs.anchor)[new_active].ravel()
-        prev = cs.aitken
-        omega = 1.0
-        if prev is not None and prev[0].shape == step.shape and np.array_equal(prev[2], new_active):
-            d = step - prev[0]
-            dd = float(d @ d)
-            if dd > 0:
-                omega = float(np.clip(-prev[1] * (prev[0] @ d) / dd, 0.1, 20.0))
-        cs.aitken = (step, omega, new_active.copy())
-        if omega != 1.0:
-            anchor[new_active] = cs.anchor[new_active] + omega * (anchor - cs.anchor)[new_active]
+        anchor = self._accelerate(cs, anchor, new_active)
         total = np.abs(force[new_active]).sum()
         log.debug(
             "friction: closed %d, slipping %d, anchor movement %.3g N of %.3g N",
@@ -651,7 +704,35 @@ class ContactSolver:
         )
         cs.anchor = anchor
         cs.stick = ~over
-        return False, bool(movement > FRICTION_TOL * max(total, force_tol))
+        return False, bool(movement > self._friction_tol * max(total, force_tol))
+
+    def _accelerate(self, cs: ContactSet, plain: np.ndarray, active: np.ndarray) -> np.ndarray:
+        """Anderson acceleration of the anchor fixed point a -> G(a) (G = one sweep:
+        solve, then return mapping). Each plain sweep only removes a small share of the
+        error when the springs are stiff against the parts; the last few sweeps tell
+        how the error shrinks and the next anchors are extrapolated from them. The
+        history restarts when the set of closed pairs changes (the map changes)."""
+        x = cs.anchor.ravel()
+        g = plain.ravel()
+        hist = cs.aitken
+        if hist is None or not np.array_equal(hist[2], active):
+            cs.aitken = ([x.copy()], [g.copy()], active.copy())
+            return plain
+        xs, gs, _ = hist
+        xs.append(x.copy())
+        gs.append(g.copy())
+        del xs[: -(ANDERSON_DEPTH + 1)], gs[: -(ANDERSON_DEPTH + 1)]
+        F = np.array(gs) - np.array(xs)  # residuals G(x) - x, oldest first
+        dF = np.diff(F, axis=0)  # (m, n)
+        dG = np.diff(np.array(gs), axis=0)
+        try:
+            gamma, *_ = np.linalg.lstsq(dF.T, F[-1], rcond=1e-10)
+        except np.linalg.LinAlgError:
+            return plain
+        accelerated = g - gamma @ dG
+        if not np.all(np.isfinite(accelerated)):
+            return plain
+        return np.where(active[:, None], accelerated.reshape(plain.shape), plain)
 
     def current_solver(self):
         """Exact solver for the current active set on full-size right-hand sides (used for

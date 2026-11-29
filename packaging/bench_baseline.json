@@ -1,0 +1,99 @@
+{
+ "static": {
+  "case": "static",
+  "grade": "fine",
+  "dof": 93882,
+  "mesh_s": 3.22,
+  "solve_s": 3.45,
+  "result": {
+   "u_max": 0.6148712826394954,
+   "reaction_sum": 2999.99999999448
+  }
+ },
+ "modal": {
+  "case": "modal",
+  "grade": "fine",
+  "dof": 93882,
+  "mesh_s": 2.92,
+  "solve_s": 6.24,
+  "result": {
+   "f1_Hz": 752.9813674740799,
+   "f2_Hz": 2487.1129989711603,
+   "f3_Hz": 4201.504471717304
+  }
+ },
+ "buckling": {
+  "case": "buckling",
+  "grade": "fine",
+  "dof": 93882,
+  "mesh_s": 2.94,
+  "solve_s": 20.38,
+  "result": {
+   "factor1": 15.253100392167076
+  }
+ },
+ "thermal": {
+  "case": "thermal",
+  "grade": "fine",
+  "dof": 93882,
+  "mesh_s": 2.96,
+  "solve_s": 1.64,
+  "result": {
+   "T_max": 105.26156752990501,
+   "heat_out_W": 14.99999999999801
+  }
+ },
+ "transient": {
+  "case": "transient",
+  "grade": "fine",
+  "dof": 93882,
+  "mesh_s": 2.97,
+  "solve_s": 10.09,
+  "result": {
+   "T_max": 59.01558376962769,
+   "heat_out_W": 5.055528889887546,
+   "T_peak": 59.01558376962769
+  }
+ },
+ "nonlinear": {
+  "case": "nonlinear",
+  "grade": "normal",
+  "dof": 37569,
+  "mesh_s": 2.24,
+  "solve_s": 14.75,
+  "result": {
+   "u_max": 1.9767629589439504,
+   "reaction_sum": 9000.000000256243,
+   "load_factor": 1.0,
+   "plastic_max": 0.0025735638439601527
+  }
+ },
+ "bolted": {
+  "case": "bolted",
+  "grade": "normal",
+  "dof": 82368,
+  "mesh_s": 2.47,
+  "solve_s": 12.88,
+  "result": {
+   "u_max": 0.05427366723451584,
+   "reaction_sum": 2999.632703831554,
+   "bolt1_N": 25876.94913403714,
+   "bolt2_N": 25884.79054106082,
+   "bolt3_N": 25770.680738234023
+  }
+ },
+ "friction": {
+  "case": "friction",
+  "grade": "normal",
+  "dof": 82368,
+  "mesh_s": 2.56,
+  "solve_s": 120.81,
+  "result": {
+   "u_max": 0.016223985003561547,
+   "reaction_sum": 1499.989566745452,
+   "bolt1_N": 25650.628618452713,
+   "bolt2_N": 25693.1623020419,
+   "bolt3_N": 25613.52056877596
+  }
+ }
+}
