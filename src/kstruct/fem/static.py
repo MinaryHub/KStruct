@@ -66,6 +66,8 @@ class StaticResult:
     bolts: list | None = None  # fem.bolts.BoltResult per bolt
     bolt_nodes: np.ndarray | None = None  # nodes under bolt heads / nuts
     nonlinear: object | None = None  # fem.nonlinear.NonlinearInfo for yield / large runs
+    harmonic: object | None = None  # fem.harmonic.HarmonicResult: a vibration response
+    harmonic_frequency: float | None = None  # Hz this state belongs to
 
     @property
     def von_mises(self) -> np.ndarray:

@@ -209,5 +209,6 @@
  "회전 속도": "Speed",
  "회전축": "Axis",
  "회전축을 정할 수 없습니다. 축이나 구멍의 원통면을 고르거나 '회전축'에서 X·Y·Z 축을 지정하세요.": "Cannot determine the rotation axis. Select the cylindrical face of a shaft or hole, or choose an X, Y or Z axis under 'Axis'.",
- "힘": "Force"
+ "힘": "Force",
+ "피로 검토 설정": "Fatigue check settings"
 }

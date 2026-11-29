@@ -59,6 +59,7 @@ from kstruct.report.describe import describe_connection, describe_fixture, descr
 from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
+from kstruct.ui.response_curve import ResponseCurve
 from kstruct.units import quantity, system_of
 
 if TYPE_CHECKING:
@@ -1465,6 +1466,11 @@ ANALYSIS_LABELS = [
     (AnalysisKind.MODAL, N_("진동 — 어떤 진동수에서 흔들릴까? (공진)"), "analysis.modal"),
     (AnalysisKind.THERMAL, N_("열 — 온도가 몇 도까지 오를까?"), "analysis.thermal"),
     (AnalysisKind.BUCKLING, N_("좌굴 — 눌리면 옆으로 휘며 무너지지 않을까?"), "analysis.buckling"),
+    (
+        AnalysisKind.HARMONIC,
+        N_("진동 응답 — 흔들리는 하중에 얼마나 떨리고 버틸까?"),
+        "analysis.harmonic",
+    ),
 ]
 
 
@@ -1498,6 +1504,28 @@ class SolveStep(StepPanel):
         form.addRow(self.speed_label, self.speed_row)
         self.add(self.modal_box)
 
+        self.harmonic_box = QGroupBox(tr("진동 응답 설정"))
+        vform = QFormLayout(self.harmonic_box)
+        self.damping = QDoubleSpinBox()
+        self.damping.setRange(0.1, 20.0)
+        self.damping.setDecimals(1)
+        self.damping.setSingleStep(0.5)
+        self.damping.setSuffix(" %")
+        self.damping.valueChanged.connect(self._harmonic_changed)
+        vform.addRow(tr("감쇠비"), with_help(self.damping, "harmonic.damping"))
+        self.f_min, self.f_max = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin in (self.f_min, self.f_max):
+            spin.setRange(0, 1e6)
+            spin.setDecimals(1)
+            spin.setSuffix(" Hz")
+            spin.valueChanged.connect(self._harmonic_changed)
+        self.f_max.setSpecialValueText(tr("자동"))
+        vform.addRow(
+            tr("흔들리는 진동수"),
+            with_help(_row(self.f_min, QLabel("~"), self.f_max), "harmonic.range"),
+        )
+        self.add(self.harmonic_box)
+
         self.thermal_box = QGroupBox(tr("열 해석 설정"))
         hform = QFormLayout(self.thermal_box)
         self.transient = QCheckBox(tr("시간에 따른 변화 보기 (데워지고 식는 과정)"))
@@ -1529,7 +1557,8 @@ class SolveStep(StepPanel):
         for key, label in CYCLE_LABELS:
             self.cycle.addItem(tr(label), key)
         self.cycle.currentIndexChanged.connect(self._cycle_changed)
-        sform.addRow(tr("하중이 반복되나요?"), with_help(self.cycle, "fatigue.cycle"))
+        self.cycle_box = with_help(self.cycle, "fatigue.cycle")
+        sform.addRow(tr("하중이 반복되나요?"), self.cycle_box)
         self.surface = QComboBox()
         for key, (label, _a, _b) in SURFACE_FACTORS.items():
             self.surface.addItem(tr_data(label), key)
@@ -1546,10 +1575,12 @@ class SolveStep(StepPanel):
         sform.addRow(self.reliability_label, self.reliability_box)
         self.plasticity = QCheckBox(tr("항복한 뒤까지 계산 (영구 변형·붕괴 하중)"))
         self.plasticity.toggled.connect(self._nonlinear_changed)
-        sform.addRow(with_help(self.plasticity, "analysis.plasticity"))
+        self.plasticity_box = with_help(self.plasticity, "analysis.plasticity")
+        sform.addRow(self.plasticity_box)
         self.large = QCheckBox(tr("큰 변형 고려 (얇고 많이 휘는 부품)"))
         self.large.toggled.connect(self._nonlinear_changed)
-        sform.addRow(with_help(self.large, "analysis.large_deformation"))
+        self.large_box = with_help(self.large, "analysis.large_deformation")
+        sform.addRow(self.large_box)
         self.add(self.static_box)
 
         self.target_box = QGroupBox(tr("권장 안전율"))
@@ -1602,7 +1633,13 @@ class SolveStep(StepPanel):
         for b in self.kinds.buttons():
             b.setChecked(b.property("kind") == project.analysis)
         self.modal_box.setVisible(project.analysis == AnalysisKind.MODAL)
-        self.static_box.setVisible(project.analysis == AnalysisKind.STATIC)
+        # a vibration response is always a reversed load: only the fatigue corrections
+        harmonic = project.analysis == AnalysisKind.HARMONIC
+        self.static_box.setVisible(project.analysis == AnalysisKind.STATIC or harmonic)
+        self.static_box.setTitle(tr("피로 검토 설정") if harmonic else tr("강도 해석 설정"))
+        for w in (self.cycle_box, self.plasticity_box, self.large_box):
+            w.setVisible(not harmonic)
+        self.static_box.layout().labelForField(self.cycle_box).setVisible(not harmonic)
         self._show_thermal(project)
         self.modal_box.setTitle(
             tr("좌굴 해석 설정")
@@ -1622,7 +1659,7 @@ class SolveStep(StepPanel):
             box.blockSignals(True)
             box.setChecked(value)
             box.blockSignals(False)
-        repeated = project.load_cycle != "none"
+        repeated = project.load_cycle != "none" or harmonic
         for w in (
             self.surface_label,
             self.surface_box,
@@ -1644,7 +1681,17 @@ class SolveStep(StepPanel):
         self.speed.setValue(hz * 60 if self.speed_unit.currentText() == "rpm" else hz)
         for w in (self.n_modes, self.speed, self.speed_unit):
             w.blockSignals(False)
-        self.target_box.setVisible(project.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING))
+        self.harmonic_box.setVisible(project.analysis == AnalysisKind.HARMONIC)
+        for w in (self.damping, self.f_min, self.f_max):
+            w.blockSignals(True)
+        self.damping.setValue(project.damping_ratio * 100)
+        self.f_min.setValue(project.harmonic_range[0])
+        self.f_max.setValue(project.harmonic_range[1])
+        for w in (self.damping, self.f_min, self.f_max):
+            w.blockSignals(False)
+        self.target_box.setVisible(
+            project.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC)
+        )
         pack = standards.effective_pack(project)
         values = {
             "ductile": pack.target_ductile,
@@ -1753,6 +1800,12 @@ class SolveStep(StepPanel):
         self.changed.emit()
         self.refresh()
 
+    def _harmonic_changed(self) -> None:
+        project = self.app.project
+        project.damping_ratio = self.damping.value() / 100
+        project.harmonic_range = (self.f_min.value(), self.f_max.value())
+        self.changed.emit()
+
     def _modal_changed(self) -> None:
         project = self.app.project
         project.n_modes = self.n_modes.value()
@@ -1839,6 +1892,11 @@ class ResultStep(StepPanel):
         self.mode_label = QLabel(tr("진동 모드"))
         self.mode_box = with_help(self.mode, "result.mode")
         form.addRow(self.mode_label, self.mode_box)
+        self.freq = QComboBox()
+        self.freq.currentIndexChanged.connect(self._frequency_chosen)
+        self.freq_label = QLabel(tr("진동수"))
+        self.freq_box = with_help(self.freq, "result.frequency")
+        form.addRow(self.freq_label, self.freq_box)
         self.scale_note = _hint("")
         form.addRow("", self.scale_note)
         # the finer display settings fold away: the verdict and its reasons come first
@@ -1885,6 +1943,11 @@ class ResultStep(StepPanel):
         box = QWidget()
         box.setLayout(form)
         self.add(box)
+        self.curve = ResponseCurve()
+        self.curve.picked.connect(app.select_frequency)
+        self.curve_box = with_help(self.curve, "result.response")
+        self.add(self.curve_box)
+        self.set_frequencies(None)
         self.more_toggle = QToolButton()
         self.more_toggle.setText(tr("표시 설정 더 보기"))
         self.more_toggle.setCheckable(True)
@@ -1963,6 +2026,24 @@ class ResultStep(StepPanel):
         if labels:
             self.case.setCurrentIndex(min(current, len(labels) - 1))
         self.case.blockSignals(False)
+
+    def set_frequencies(self, options: list[tuple[str, float]] | None, current: int = 0) -> None:
+        """Vibration response: the frequencies to look at (label, Hz) and the response
+        curve; None hides both."""
+        visible = bool(options)
+        for w in (self.freq_box, self.freq_label, self.curve_box):
+            w.setVisible(visible)
+        self.freq.blockSignals(True)
+        self.freq.clear()
+        for label, hz in options or []:
+            self.freq.addItem(label, hz)
+        if options:
+            self.freq.setCurrentIndex(min(current, len(options) - 1))
+        self.freq.blockSignals(False)
+
+    def _frequency_chosen(self, index: int) -> None:
+        if index >= 0:
+            self.app.select_frequency(self.freq.itemData(index))
 
     def set_modes(self, frequencies, labels: list[str] | None = None, title=None) -> None:
         """Fill the mode selector (vibration / buckling modes, or the moments of a

@@ -169,6 +169,7 @@ class AnalysisKind(Enum):
     MODAL = "modal"  # natural frequencies
     THERMAL = "thermal"  # steady-state temperature only
     BUCKLING = "buckling"  # load factor at which slender parts collapse sideways
+    HARMONIC = "harmonic"  # response to loads that vibrate (frequency sweep)
 
 
 @dataclass
@@ -193,6 +194,8 @@ class Project:
     large_deformation: bool = False  # geometry changes under load (large rotations)
     operating_frequency: float = 0.0  # Hz, excitation to compare natural frequencies with
     n_modes: int = 6
+    damping_ratio: float = 0.02  # modal damping ζ for the harmonic response
+    harmonic_range: tuple[float, float] = (0.0, 0.0)  # Hz; upper 0 = automatic
     load_cycle: str = "none"  # fem.fatigue.LoadCycle value
     fatigue_surface: str = "machined"  # fem.fatigue.SURFACE_FACTORS key
     fatigue_reliability: str = "90"  # fem.fatigue.RELIABILITY_FACTORS key (%)

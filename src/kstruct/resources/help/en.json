@@ -642,5 +642,35 @@
     "title": "Try another material",
     "short": "Shows what the verdict would be with another material, straight away when no new analysis is needed.",
     "detail": "When every part has the same material and the analysis is linear, another material leaves the stresses unchanged and scales the deformation by the stiffness ratio, so only the verdict (safety factor, fatigue) is worked out again <b>without solving</b>. The Poisson's ratios must match, as within one family (steels, aluminium alloys).<br><br>With a different Poisson's ratio, thermal stress, self-weight (different density), imposed displacements, elastic supports or bolts the result really changes: you are told why and asked whether to run the analysis again.<br><br>'Use this material' also changes the material in the project; the result stays valid."
+  },
+  "analysis.harmonic": {
+    "title": "Vibration response",
+    "short": "How much the part shakes and how high the stresses get when the loads vibrate at a steady frequency.",
+    "detail": "When the same load keeps swinging, as from a motor, a pump or a rotor, the deflection and stress grow to several or even tens of times their static values the closer the frequency comes to a natural frequency of the part (resonance).<br><br>The loads from step 5 are taken as the <b>amplitude of the vibrating load</b>. The whole <b>frequency range</b> set in step 6 is swept, and strength and fatigue (fully reversed) are checked at the worst frequency. The curve in the results shows the largest stress per frequency; click it to see another frequency.<br><br>The natural modes are superposed (mode superposition) and the share of the higher modes left out is added as a static correction. Thermal conditions, bolt preload and imposed displacements do not vibrate and are left out; contacts act bonded.",
+    "related": [
+      "harmonic.damping",
+      "harmonic.range",
+      "analysis.modal"
+    ]
+  },
+  "harmonic.damping": {
+    "title": "Damping ratio",
+    "short": "How quickly vibration dies away by itself. If unsure, use 2 % (a common value for bolted or welded steel structures).",
+    "detail": "The response at resonance is nearly inversely proportional to the damping ratio: with 2 % it is about 25 times the static response, with 1 % about 50 times.<br><br>Rough values: a part machined in one piece 0.5-1 %, bolted or welded assemblies 2-5 %, rubber mounts or structures with much friction 5-10 %. When in doubt the smaller value is on the safe side."
+  },
+  "harmonic.range": {
+    "title": "Vibrating frequencies",
+    "short": "The range of frequencies the loads can vibrate at. With the upper end on 'Auto' it covers all natural frequencies found.",
+    "detail": "For example, a motor whose speed varies from 600 to 3000 rpm gives 10-50 Hz (rpm / 60). The check is taken at the worst frequency in the range, so a range that contains a natural frequency is judged at resonance.<br><br>A range wider than the machine really runs can fail a design needlessly."
+  },
+  "result.frequency": {
+    "title": "Frequency",
+    "short": "Choose the frequency to view the vibration response at. The verdict is taken at the 'worst' one.",
+    "detail": "'Worst' is the frequency in the range where the stress comes closest to the strength; 'resonance n' is the state at a natural frequency. You can also click the curve below to choose another frequency.<br><br>Stresses and deflections are the largest each point reaches during one cycle."
+  },
+  "result.response": {
+    "title": "Response curve",
+    "short": "The largest stress in the model at each frequency. Dashed lines are natural frequencies, the red dashed line the strength. Click to view that frequency.",
+    "detail": "The peaks are resonances; their height is inversely proportional to the damping ratio. An operating frequency away from the peaks gives a much smaller response.<br><br>The vertical axis is logarithmic: one grid step is a factor of 10."
   }
 }

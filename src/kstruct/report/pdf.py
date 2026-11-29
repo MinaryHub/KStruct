@@ -258,9 +258,16 @@ def _static_html(
             iterations=nl.iterations,
             reached=nl.load_factor * 100,
         )
+    harmonic, kind = (
+        "",
+        (N_("비선형 정적 유한요소해석") if nl is not None else N_("선형 정적 유한요소해석")),
+    )
+    if result.harmonic is not None:
+        method, harmonic, kind = _harmonic_html(result, us)
     body = f"""
 {f"<p><b>{tr('참고')}</b></p><ul>{notes}</ul>" if notes else ""}
 {_cases_html(project, overview, us)}
+{harmonic}
 <h2>{tr("1. 부품별 결과")}</h2>
 <table width="100%" border="1" cellspacing="0" cellpadding="4">
 <tr style="background:#eef1f5;"><th>{tr("부품")}</th><th>{tr("재료")}</th><th>{tr("최대 응력")}</th><th>{tr("재료 강도")}</th>
@@ -296,10 +303,44 @@ def _static_html(
         summary.verdict,
         body,
         result.mesh,
-        N_("비선형 정적 유한요소해석")
-        if result.nonlinear is not None
-        else N_("선형 정적 유한요소해석"),
+        kind,
     )
+
+
+def _harmonic_html(result: StaticResult, us) -> tuple[str, str, str]:
+    """(method line, response table, disclaimer kind) of a vibration response result."""
+    h, shown = result.harmonic, result.harmonic_frequency
+    lo, hi = h.range
+    method = tr(
+        "진동 응답(주파수 응답) 해석: 고유 모드 {m}개 중첩 + 나머지 모드의 정적 보정, "
+        "감쇠비 {z:.1f}%, {lo:,.1f}~{hi:,.1f} Hz를 {n}개 진동수로 계산. 응력·변형은 "
+        "{f:,.1f} Hz에서 한 주기 동안의 최댓값이며 피로는 양방향 반복으로 판정",
+        m=len(h.natural),
+        z=h.damping * 100,
+        lo=lo,
+        hi=hi,
+        n=len(h.frequencies),
+        f=shown,
+    )
+    picks = [(tr("판정 진동수"), shown)]
+    if abs(h.governing - shown) > 1e-9:
+        picks.append((tr("가장 불리"), h.governing))
+    picks += [(tr("{i}차 공진", i=i + 1), f) for i, f in enumerate(h.natural) if lo <= f <= hi]
+    rows = "".join(
+        f"<tr><td>{label}</td><td>{f:,.1f} Hz</td>"
+        f"<td>{fmt(us, 'length', float(np.interp(f, h.frequencies, h.displacement)))}</td>"
+        f"<td>{fmt(us, 'stress', float(np.interp(f, h.frequencies, h.stress)), ',.1f')}</td>"
+        f"<td>×{h.amplification(f):,.1f}</td></tr>"
+        for label, f in picks
+    )
+    table = (
+        f"<h2>{tr('진동수별 응답')}</h2>"
+        "<table width='100%' border='1' cellspacing='0' cellpadding='4'>"
+        f"<tr style='background:#eef1f5;'><th></th><th>{tr('진동수')}</th>"
+        f"<th>{tr('최대 변형 진폭')}</th><th>{tr('최대 응력 진폭')}</th>"
+        f"<th>{tr('정지 하중 대비')}</th></tr>{rows}</table>"
+    )
+    return method, table, N_("진동 응답 유한요소해석(모드 중첩)")
 
 
 # --- modal / thermal / buckling -------------------------------------------------------

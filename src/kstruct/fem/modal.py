@@ -40,6 +40,55 @@ class ModalResult:
         return [i for i, f in enumerate(self.frequencies) if abs(f - frequency) <= band * frequency]
 
 
+@dataclass
+class ModalSystem:
+    """Stiffness and mass restricted to the free DOFs, shared by the modal and the
+    harmonic (frequency response) analyses."""
+
+    K: object  # full (3N, 3N) stiffness, constraints' penalty and springs included
+    M: object
+    free: np.ndarray
+    Kf: object  # csc, free DOFs
+    Mf: object
+    constraints: object  # fem.constraints.Constraints
+    scale: float  # penalty stiffness scale (for the penalty equations' forces)
+
+
+def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material]) -> ModalSystem:
+    n_dof = mesh.n_nodes * 3
+    if project.fixtures:
+        c = build_constraints(project, mesh)
+    else:  # free-free modal is legitimate: rigid modes come out at ~0 Hz and are skipped
+        from kstruct.fem.constraints import Constraints, add_bonded
+
+        c = Constraints(fixed=np.zeros(n_dof, dtype=bool))
+        for conn in project.connections:
+            add_bonded(c, mesh, conn)
+    K = stiffness_matrix(mesh, materials)
+    scale = K.diagonal().max()
+    K = K + c.penalty_matrix(n_dof, scale) + c.spring_matrix()
+    K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
+    M = mass_matrix(mesh, materials)
+    free = np.flatnonzero(~c.fixed)
+    return ModalSystem(K, M, free, K[free][:, free].tocsc(), M[free][:, free].tocsc(), c, scale)
+
+
+def eigenmodes(system: ModalSystem, mesh: FEMesh, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """The k lowest eigenpairs (ω², φ over the free DOFs), ascending."""
+    k = min(k, len(system.free) - 2)
+    # shift slightly below zero so rigid-body (zero) modes don't make K - σM singular
+    sigma = -1.0 * (2 * np.pi) ** 2
+    Kf, Mf = system.Kf, system.Mf
+    try:
+        # K - σM = K + |σ|M is positive definite even for a free-floating part
+        OPinv = inverse_operator(Kf - sigma * Mf, rigid_body_modes(mesh.nodes)[system.free])
+        omega2, phi = spla.eigsh(Kf, k=k, M=Mf, sigma=sigma, which="LM", OPinv=OPinv)
+    except (RuntimeError, spla.ArpackNoConvergence) as e:
+        raise SolverError("not converged") from e
+    order = np.argsort(omega2)
+    return omega2[order], phi[:, order]
+
+
 def solve_modal(
     project: Project,
     mesh: FEMesh,
@@ -50,36 +99,13 @@ def solve_modal(
     report = progress or (lambda frac, msg: None)
     n_dof = mesh.n_nodes * 3
     report(0.05, tr("경계조건 준비 중"))
-    if project.fixtures:
-        c = build_constraints(project, mesh)
-    else:  # free-free modal is legitimate: rigid modes come out at ~0 Hz and are skipped
-        from kstruct.fem.constraints import Constraints, add_bonded
-
-        c = Constraints(fixed=np.zeros(n_dof, dtype=bool))
-        for conn in project.connections:
-            add_bonded(c, mesh, conn)
-
     report(0.15, tr("강성·질량 행렬 조립 중"))
-    K = stiffness_matrix(mesh, materials)
-    K = K + c.penalty_matrix(n_dof, K.diagonal().max()) + c.spring_matrix()
-    K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
-    M = mass_matrix(mesh, materials)
-    free = np.flatnonzero(~c.fixed)
-    Kf, Mf = K[free][:, free].tocsc(), M[free][:, free].tocsc()
+    system = modal_system(project, mesh, materials)
+    M, free = system.M, system.free
 
     report(0.4, tr("고유진동수 계산 중"))
     extra = 0 if project.fixtures else 6
-    k = min(n_modes + extra, len(free) - 2)
-    # shift slightly below zero so rigid-body (zero) modes don't make K - σM singular
-    sigma = -1.0 * (2 * np.pi) ** 2
-    try:
-        # K - σM = K + |σ|M is positive definite even for a free-floating part
-        OPinv = inverse_operator(Kf - sigma * Mf, rigid_body_modes(mesh.nodes)[free])
-        omega2, phi = spla.eigsh(Kf, k=k, M=Mf, sigma=sigma, which="LM", OPinv=OPinv)
-    except (RuntimeError, spla.ArpackNoConvergence) as e:
-        raise SolverError("not converged") from e
-    order = np.argsort(omega2)
-    omega2, phi = omega2[order], phi[:, order]
+    omega2, phi = eigenmodes(system, mesh, n_modes + extra)
     freq = np.sqrt(np.clip(omega2, 0, None)) / (2 * np.pi)
     keep = freq > RIGID_HZ
     rigid = int((~keep).sum())

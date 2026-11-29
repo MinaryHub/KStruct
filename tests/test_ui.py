@@ -11,7 +11,7 @@ from kstruct.geometry.tessellate import faces_of
 from kstruct.ui import help as kshelp
 
 UI_SRC = Path(__file__).parents[1] / "src" / "kstruct" / "ui"  # help keys live in UI code
-PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|fatigue|bolt"
+PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|harmonic|fatigue|bolt"
 HELP_KEY = rf'"((?:{PREFIXES})\.[a-z_]+)"'
 
 

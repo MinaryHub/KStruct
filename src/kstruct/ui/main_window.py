@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 from kstruct import diagnose, i18n, meshcheck, standards, whatif
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
 from kstruct.fem.buckling import BucklingResult, solve_buckling
+from kstruct.fem.harmonic import solve_harmonic
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.modal import ModalResult, solve_modal
 from kstruct.fem.nonlinear import unsupported as nonlinear_unsupported
@@ -1291,7 +1292,7 @@ class MainWindow(QMainWindow):
             ),
         ]
         thermal_bcs = [ld for ld in p.loads if ld.kind in THERMAL_LOADS]
-        if p.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING):
+        if p.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC):
             checks.append(
                 (
                     bool(p.fixtures),
@@ -1317,7 +1318,12 @@ class MainWindow(QMainWindow):
                 text = tr("하중: {n}개", n=len(p.loads)) if p.loads else tr("하중이 없습니다")
                 if len(p.cases) > 1:
                     text += tr(" ('{case}' 케이스만 사용)", case=p.case.name)
-                checks.append((bool(mech or thermal_bcs), text))
+                if p.analysis == AnalysisKind.HARMONIC:
+                    if not mech:
+                        text = tr("흔들릴 하중이 없습니다 (열 조건은 진동시키지 않습니다)")
+                    checks.append((bool(mech), text))
+                else:
+                    checks.append((bool(mech or thermal_bcs), text))
         elif p.analysis == AnalysisKind.MODAL:
             checks.append(
                 (
@@ -1457,6 +1463,8 @@ class MainWindow(QMainWindow):
                 return m, solve_thermal(project, m, materials, progress)
             if kind == AnalysisKind.BUCKLING:
                 return m, solve_buckling(project, m, materials, project.n_modes, progress)
+            if kind == AnalysisKind.HARMONIC:
+                return m, solve_harmonic(project, m, materials, progress)
             return m, solve_cases(project, m, materials, progress)
 
         def done(value):
@@ -1489,6 +1497,9 @@ class MainWindow(QMainWindow):
             elif isinstance(self.result, BucklingResult):
                 pack = standards.effective_pack(project)
                 self.summary = summarize_buckling(project, self.result, pack)
+            else:  # vibration response: the worst state over the sweep
+                self.case_results = self.overview = None
+                self.summary = summarize(project, self.result, standards.effective_pack(project))
             panel.set_progress(None, "")
             self._configure_result_panel()
             self._update_nav()
@@ -1549,6 +1560,7 @@ class MainWindow(QMainWindow):
             panel.set_fields(_translated(fields))
             panel.set_modes(None)
             panel.animate.setChecked(False)
+        self._configure_frequencies(panel)
         if self.case_results and len(self.case_results) > 1:
             labels = [
                 f"{name} — {VERDICT_STYLE[s.verdict][0]} {s.governing_fos:.2f}"
@@ -1564,10 +1576,60 @@ class MainWindow(QMainWindow):
         panel.scale.setEnabled(has_shape)
         panel.animate.setEnabled(has_shape)
         self._fill_material_trial(panel)
-        linear = isinstance(r, StaticResult) and r.nonlinear is None
+        linear = isinstance(r, StaticResult) and r.nonlinear is None and r.harmonic is None
         panel.mesh_check_box.setVisible(linear and not self.showing_envelope)
         panel.mesh_check.setEnabled(not self._busy)
         panel.mesh_check_text.setText(self._mesh_check_line or "")
+
+    def _configure_frequencies(self, panel) -> None:
+        """Vibration response: the frequency selector and the response curve."""
+        r = self.result
+        h = r.harmonic if isinstance(r, StaticResult) else None
+        if h is None:
+            panel.set_frequencies(None)
+            return
+        lo, hi = h.range
+        options = [(tr("가장 불리: {f:,.1f} Hz", f=h.governing), h.governing)]
+        for i, fn in enumerate(h.natural):
+            if lo <= fn <= hi:
+                options.append((tr("{i}차 공진: {f:,.1f} Hz", i=i + 1, f=fn), float(fn)))
+        op = self.project.operating_frequency
+        if op > 0 and lo <= op <= hi:
+            options.append((tr("운전 진동수: {f:,.1f} Hz", f=op), op))
+        shown = r.harmonic_frequency
+        current = next((i for i, (_, f) in enumerate(options) if abs(f - shown) < 1e-9), None)
+        if current is None:
+            options.append((tr("고른 진동수: {f:,.1f} Hz", f=shown), shown))
+            current = len(options) - 1
+        panel.set_frequencies(options, current)
+        stress = quantity(system_of(self.project), "stress")
+        capacity = min(
+            m.yield_strength if m.ductile else m.tensile_strength for m in r.materials.values()
+        )
+        panel.curve.set_data(
+            h.frequencies,
+            stress.show(h.stress),
+            h.peaks(),
+            stress.unit,
+            stress.show(capacity),
+        )
+        panel.curve.set_selected(shown)
+
+    def select_frequency(self, freq: float) -> None:
+        """Result panel: show the vibration response at another frequency."""
+        r = self.result
+        h = r.harmonic if isinstance(r, StaticResult) else None
+        if h is None or self._busy:
+            return
+        lo, hi = h.range
+        freq = min(max(float(freq), lo), hi)
+        if abs(freq - r.harmonic_frequency) < 1e-9:
+            return
+        project = active_project(self.project)
+        self.result = h.state(freq)
+        self.summary = summarize(project, self.result, standards.effective_pack(project))
+        self._configure_result_panel()
+        self.show_result()
 
     def check_mesh(self) -> None:
         """Solve the shown load case once more on the next finer mesh and report how much
@@ -2225,6 +2287,8 @@ class MainWindow(QMainWindow):
         panel.mode.blockSignals(False)
         self.show_result()
         self.viewer.set_animated(animated)
+        if isinstance(r, StaticResult) and r.harmonic is not None:
+            images.insert(0, (tr("응답 곡선 (진동수별 최대 응력)"), panel.curve.to_png()))
         return images
 
     # --- dialogs ---------------------------------------------------------------------

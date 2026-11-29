@@ -260,5 +260,17 @@
  "이 재료로 확정": "Use this material",
  "다음": "Next",
  "그만 보기": "Close",
- "시작하기": "Get started"
+ "시작하기": "Get started",
+ "흔들릴 하중이 없습니다 (열 조건은 진동시키지 않습니다)": "No loads to vibrate (thermal conditions do not vibrate)",
+ "가장 불리: {f:,.1f} Hz": "Worst: {f:,.1f} Hz",
+ "{i}차 공진: {f:,.1f} Hz": "Resonance {i}: {f:,.1f} Hz",
+ "운전 진동수: {f:,.1f} Hz": "Operating frequency: {f:,.1f} Hz",
+ "고른 진동수: {f:,.1f} Hz": "Chosen frequency: {f:,.1f} Hz",
+ "응답 곡선 (진동수별 최대 응력)": "Response curve (largest stress per frequency)",
+ "진동수 (Hz) · 세로: 최대 응력 ({unit}, 로그)": "Frequency (Hz) · vertical: largest stress ({unit}, log)",
+ "진동 응답 — 흔들리는 하중에 얼마나 떨리고 버틸까?": "Vibration response — how much will it shake under vibrating loads, and hold?",
+ "진동 응답 설정": "Vibration response settings",
+ "감쇠비": "Damping ratio",
+ "자동": "Auto",
+ "흔들리는 진동수": "Vibrating frequencies"
 }
