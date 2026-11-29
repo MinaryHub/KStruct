@@ -807,6 +807,9 @@ class ModelViewer(QWidget):
         selector.SetArea(int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
         # the SSAA render pass garbles the selection colour buffer ("too many props")
         self.plotter.disable_anti_aliasing()
+        # render the current state first: an opacity changed since the last frame (parts
+        # made see-through and back) otherwise left stale depth, and faces behind showed up
+        self.plotter.render()
         try:
             result = selector.Select()
         finally:
