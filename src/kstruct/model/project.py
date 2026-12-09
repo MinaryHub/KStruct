@@ -156,13 +156,55 @@ class LoadCase:
     loads: list[Load] = field(default_factory=list)
 
 
+# rigid placement of a part: rows of a 3x4 matrix [R | t] (rotation, then translation in mm)
+IDENTITY_PLACEMENT: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+
 @dataclass
 class Part:
+    """`shape` is where the part is in the assembly. A part that was moved or turned
+    (geometry/placement.py) keeps its shape as read from the file in `base` and the
+    movement in `placement`, so that saving and undo store the movement, not a copy of the
+    geometry. Moving only changes the shape's location: the face order (FaceRef) stays."""
+
     id: int
     name: str
     shape: TopoDS_Shape
     material_id: str | None = None
     visible: bool = True
+    placement: tuple[float, ...] = IDENTITY_PLACEMENT
+    base: TopoDS_Shape | None = field(default=None, repr=False, compare=False)
+    # the part's mass entered by hand (kg; None: density x volume). A box standing in for
+    # a 20 kg load weighs 20 kg whatever its material: its density is scaled to match
+    mass: float | None = None
+
+    @property
+    def base_shape(self) -> TopoDS_Shape:
+        """The shape before any placement (as imported)."""
+        return self.base if self.base is not None else self.shape
+
+
+@dataclass
+class Floor:
+    """A rigid floor (the plane z = height, facing up) that parts can rest on: it pushes
+    back on what presses on it, lets go of what lifts off and holds by friction."""
+
+    height: float = 0.0  # mm
+    friction: float = 0.3  # Coulomb coefficient between the parts and the floor
+
+
+@dataclass
+class Wall:
+    """A rigid upright wall: the plane x = position (axis 0) or y = position (axis 1), the
+    parts on its `side` (+1: the wall faces +axis, -1: it faces -axis). A part that touches
+    it either leans on it (pushes, lifts off, holds by friction, like the floor) or is
+    attached to it (`attached`: bolted / glued, the touching surface is held fixed)."""
+
+    axis: int = 0  # 0 = X, 1 = Y
+    position: float = 0.0  # mm
+    side: int = 1
+    attached: bool = False
+    friction: float = 0.3
 
 
 class AnalysisKind(Enum):
@@ -206,6 +248,9 @@ class Project:
     target_overrides: dict[str, float] = field(default_factory=dict)
     # materials the user defined for this project, by material id (saved in the .kst file)
     custom_materials: dict[str, Material] = field(default_factory=dict)
+    # the floor the assembly stands on (None: no floor, the parts are held by fixtures only)
+    floor: Floor | None = None
+    walls: list[Wall] = field(default_factory=list)  # upright walls beside the assembly
 
     def part(self, part_id: int) -> Part:
         return next(p for p in self.parts if p.id == part_id)

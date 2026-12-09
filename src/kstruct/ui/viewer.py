@@ -38,6 +38,14 @@ FIXTURE_COLORS = {
 LOAD_COLOR = "#e8743b"
 BOLT_COLOR = "#4a4f57"
 CLICK_TOLERANCE_PX = 4  # press/release further apart than this is a rotate, not a click
+SNAP_PX = 12  # a dragged part snaps to faces / holes / planes within this many pixels
+GIZMO_PX = 90  # length of the move gizmo's arrows on screen
+GIZMO_COLORS = ("#e5484d", "#30a46c", "#3e63dd")  # X, Y, Z (the usual red, green, blue)
+RING_RADIUS = 0.72  # turn rings of the gizmo, as a share of the arrow length
+TURN_STEP = 15.0  # degrees a ring turns in with snapping on
+TURN_PER_PX = 0.5  # degrees per pixel when the ring is seen edge-on
+WALL_COLOR = "#c98a4b"  # a wall the parts are attached to (leaning walls: the floor colour)
+SUPPORT_COLOR = "#c2459a"  # faces resting on the floor or leaning on a wall
 
 # standard views: (name, label, shortcut); the shortcuts follow the numeric keypad habit of
 # CAD programs (1 front, 3 right, 7 top, Ctrl for the opposite side, 0 isometric)
@@ -91,6 +99,9 @@ class ResultField:
 
 class ModelViewer(QWidget):
     selection_changed = Signal(list)  # list[FaceRef]
+    parts_selected = Signal(list)  # list[int]: parts clicked in part mode (step 1)
+    part_dragged = Signal(int, object)  # part id, (3,) translation the user dragged it by
+    part_turned = Signal(int, object)  # part id, 4x4 world matrix the user turned it by
     probed = Signal(str)  # text describing the value under the cursor in result mode
     notice = Signal(str)  # one-line message for the status bar
 
@@ -116,12 +127,18 @@ class ModelViewer(QWidget):
         self._meshes: dict[int, pv.PolyData] = {}
         self._actors: dict[int, list] = {}
         self._actor_part: dict[str, int] = {}  # vtk actor address -> part id
+        self._shapes: dict[int, object] = {}  # the shape each part's actors were made from
+        self._floor_actors: list = []  # the floor and the walls
         self._hidden: set[int] = set()  # parts left out of the analysis (step 1)
         self._view_hidden: set[int] = set()  # parts only hidden on screen (isolate / hide)
         self._translucent: set[int] = set()  # see-through parts, clicks pass through them
         self._see_through = False  # every part see-through (clicks still hit them)
         self._selection: list[FaceRef] = []
         self._face_colors: dict[FaceRef, str] = {}
+        # faces on the floor / against a wall (painted, outlined), hidden while dragging
+        self._support: dict[FaceRef, str] = {}
+        self._support_actors: dict[int, object] = {}  # part id -> outline
+        self._support_hidden = False
         self._highlight: list[FaceRef] = []
         self._problem_parts: set[int] = set()
         self._problem_faces: list[FaceRef] = []
@@ -141,6 +158,14 @@ class ModelViewer(QWidget):
         self.colorblind = False  # use COLORBLIND_MAPS for results
         self.markers: list = []  # (label, position, value) shown on the current result
         self._selection_enabled = True
+        self._pick_mode = "face"  # "part": clicks pick whole parts and drag them (step 1)
+        self._part_selection: list[int] = []
+        self.snapping = True  # a dragged part snaps to faces, holes, the floor and walls
+        self.collisions = True  # a moved part stops where it touches another
+        self._bodies: dict[int, tuple] = {}  # part id -> (shape, collide.Body)
+        self._gizmo_centre: np.ndarray | None = None
+        self._drag: dict | None = None
+        self._features: dict[int, tuple] = {}  # part id -> (shape, snap.Features)
         self._press_pos: tuple[int, int] | None = None
         self._right_pos: tuple[int, int] | None = None
 
@@ -161,6 +186,17 @@ class ModelViewer(QWidget):
         self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._on_release)
         self.plotter.iren.add_observer("RightButtonPressEvent", self._on_right_press)
         self.plotter.iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
+        self._build_gizmo()
+        # dragging a part (part mode): ahead of the camera style, which then never sees
+        # the press (the abort flag stops the remaining observers)
+        interactor = self.plotter.iren.interactor
+        self._drag_tags = {}
+        for event, callback in (
+            ("LeftButtonPressEvent", self._drag_press),
+            ("MouseMoveEvent", self._drag_move),
+            ("LeftButtonReleaseEvent", self._drag_release),
+        ):
+            self._drag_tags[event] = interactor.AddObserver(event, callback, 10.0)
 
     # --- view strip ----------------------------------------------------------------
 
@@ -239,12 +275,51 @@ class ModelViewer(QWidget):
     def selection_enabled(self, on: bool) -> None:
         """Face picking is on in the steps that attach things to faces (3, 4, 5)."""
         self._selection_enabled = on
-        self._select_separator.setVisible(on)
-        for a in self._select_actions:
-            a.setVisible(on)
-            a.setEnabled(on)
+        self._update_select_actions()
+        self._update_gizmo()
         if not on and self._box_mode:
             self.set_box_mode(False)
+
+    def _update_select_actions(self) -> None:
+        on = self._selection_enabled
+        faces = on and self._pick_mode == "face"
+        self._select_separator.setVisible(on)
+        for a in self._select_actions:
+            shown = on if a is self.clear_action else faces
+            a.setVisible(shown)
+            a.setEnabled(shown)
+        if not faces and self._box_mode:
+            self.set_box_mode(False)
+
+    @property
+    def pick_mode(self) -> str:
+        return self._pick_mode
+
+    @pick_mode.setter
+    def pick_mode(self, mode: str) -> None:
+        """ "part": a click picks a whole part and a drag moves it (step 1, assembling);
+        "face": clicks pick faces (fixtures, loads, mesh refinement, bolt holes)."""
+        if mode == self._pick_mode:
+            return
+        self._pick_mode = mode
+        self._part_selection = []
+        self._selection = []
+        self._update_select_actions()
+        self._update_gizmo()
+        self._repaint()
+
+    @property
+    def selected_parts(self) -> list[int]:
+        return list(self._part_selection)
+
+    def select_parts(self, ids: list[int]) -> None:
+        ids = [i for i in dict.fromkeys(ids) if i in self._actors]
+        if ids == self._part_selection:
+            return
+        self._part_selection = ids
+        self._update_gizmo()
+        self._repaint()
+        self.parts_selected.emit(list(ids))
 
     def set_view(self, name: str) -> None:
         p = self.plotter
@@ -299,11 +374,16 @@ class ModelViewer(QWidget):
             visible = cad and part_id not in self._hidden and part_id not in self._view_hidden
             for actor in actors:
                 actor.SetVisibility(visible)
+            outline = self._support_actors.get(part_id)
+            if outline is not None:
+                outline.SetVisibility(visible and not self._support_hidden)
             body = actors[0]
             translucent = self._see_through or part_id in self._translucent
             body.prop.opacity = TRANSLUCENT_OPACITY if translucent else 1.0
             body.SetPickable(part_id not in self._translucent)
         self.show_all_action.setEnabled(bool(self._view_hidden or self._translucent))
+        if hasattr(self, "_gizmo"):
+            self._update_gizmo()
 
     # --- CAD model -----------------------------------------------------------------
 
@@ -332,44 +412,157 @@ class ModelViewer(QWidget):
         self._meshes.clear()
         self._actors.clear()
         self._actor_part.clear()
+        self._shapes.clear()
         self._hidden.clear()
         self._view_hidden.clear()
         self._translucent.clear()
         self._selection.clear()
+        self._part_selection = []
+        self._features.clear()
+        self._bodies.clear()
+        self._gizmo_centre = None
         self._face_colors.clear()
+        self._support.clear()
+        self._support_actors.clear()
         self._highlight.clear()
         self._problem_parts.clear()
         self._problem_faces.clear()
         self._overlay.clear()
         self._result_extras.clear()
         self._mesh_actor = self._result_actor = self._probe_actor = None
+        self._floor_actors = []
         for part in project.parts:
-            mesh = tessellate(part.shape)
-            # per-cell colors, so highlighting recolors cells instead of overlaying a
-            # coincident mesh (which z-fights)
-            mesh.cell_data["rgb"] = np.zeros((mesh.n_cells, 3), dtype=np.uint8)
-            body = self.plotter.add_mesh(
-                mesh, scalars="rgb", rgb=True, ambient=0.35, diffuse=0.7, specular=0.2
-            )
-            edges = self.plotter.add_mesh(
-                # faces are tessellated separately, so their boundaries are exactly the B-rep edges
-                mesh.extract_feature_edges(
-                    boundary_edges=True,
-                    feature_edges=False,
-                    manifold_edges=False,
-                    non_manifold_edges=False,
-                ),
-                color=self._theme.viewer_text,
-                line_width=1.5,
-                pickable=False,
-            )
-            self._meshes[part.id] = mesh
-            self._actors[part.id] = [body, edges]
-            self._actor_part[_address(body)] = part.id
+            self._add_part(part)
         self._apply_visibility()
         self._repaint()
         self.plotter.reset_camera()
         self.plotter.view_isometric()
+        # from here on the view is the user's: adding actors (a moved part, arrows, a
+        # result) must not reset it (pyvista does until a camera has been "set")
+        self.plotter.camera_set = True
+
+    def _add_part(self, part) -> None:
+        mesh = tessellate(part.shape)
+        # per-cell colors, so highlighting recolors cells instead of overlaying a
+        # coincident mesh (which z-fights)
+        mesh.cell_data["rgb"] = np.zeros((mesh.n_cells, 3), dtype=np.uint8)
+        # (reset_camera=False: a part moved while assembling must not move the view)
+        body = self.plotter.add_mesh(
+            mesh,
+            scalars="rgb",
+            rgb=True,
+            ambient=0.35,
+            diffuse=0.7,
+            specular=0.2,
+            reset_camera=False,
+        )
+        edges = self.plotter.add_mesh(
+            # faces are tessellated separately, so their boundaries are exactly the B-rep edges
+            mesh.extract_feature_edges(
+                boundary_edges=True,
+                feature_edges=False,
+                manifold_edges=False,
+                non_manifold_edges=False,
+            ),
+            color=self._theme.viewer_text,
+            line_width=1.5,
+            pickable=False,
+            reset_camera=False,
+        )
+        self._meshes[part.id] = mesh
+        self._actors[part.id] = [body, edges]
+        self._actor_part[_address(body)] = part.id
+        self._shapes[part.id] = part.shape
+
+    def _remove_part(self, part_id: int) -> None:
+        for actor in self._actors.pop(part_id, []):
+            self._actor_part.pop(_address(actor), None)
+            self.plotter.remove_actor(actor, render=False)
+        self._meshes.pop(part_id, None)
+        self._shapes.pop(part_id, None)
+
+    def sync_parts(self, project: Project) -> None:
+        """Bring the scene in line with the project's parts after parts were moved, added
+        or removed (assembly, undo), keeping the camera, colours and visibility."""
+        self._project = project
+        ids = {p.id for p in project.parts}
+        for pid in list(self._actors):
+            if pid not in ids:
+                self._remove_part(pid)
+        for part in project.parts:
+            shape = self._shapes.get(part.id)
+            if shape is not None and shape.IsEqual(part.shape):
+                continue
+            self._remove_part(part.id)
+            self._add_part(part)
+        self._hidden = {p.id for p in project.parts if not p.visible}
+        self._selection = [r for r in self._selection if r.part_id in ids]
+        self._part_selection = [i for i in self._part_selection if i in ids]
+        self._apply_visibility()
+        self._update_gizmo()
+        self._repaint()
+
+    def set_floor(self, height: float | None, lo=None, hi=None, walls=()) -> None:
+        """Draw the floor (a grid on z = height under the parts; None: no floor) and the
+        walls (model.Wall: upright grids beside the parts, attached walls in WALL_COLOR)."""
+        for actor in self._floor_actors:
+            self.plotter.remove_actor(actor, render=False)
+        self._floor_actors = []
+        colour = self._theme.viewer_text
+        if lo is not None:
+            lo, hi = np.asarray(lo, dtype=float), np.asarray(hi, dtype=float)
+            span = max(float(np.max(hi - lo)), 1e-3)
+            centre = 0.5 * (lo + hi)
+            if height is not None:
+                size = 2.0 * max(float(np.max(hi[:2] - lo[:2])), 1e-3)
+                plane = pv.Plane(
+                    center=(centre[0], centre[1], height),
+                    direction=(0, 0, 1),
+                    i_size=size,
+                    j_size=size,
+                    i_resolution=10,
+                    j_resolution=10,
+                )
+                self._add_plane(plane, colour)
+            bottom = height if height is not None else lo[2]
+            top = max(hi[2], bottom) + 0.5 * span
+            for wall in walls:
+                other = 1 - wall.axis
+                width = 2.0 * max(hi[other] - lo[other], 0.5 * span)
+                c = centre.copy()
+                c[wall.axis] = wall.position
+                c[2] = 0.5 * (bottom + top)
+                normal = np.zeros(3)
+                normal[wall.axis] = 1.0
+                plane = pv.Plane(
+                    center=c,
+                    direction=normal,
+                    i_size=top - bottom,
+                    j_size=width,
+                    i_resolution=6,
+                    j_resolution=10,
+                )
+                self._add_plane(plane, WALL_COLOR if wall.attached else colour, strong=True)
+        self.plotter.render()
+
+    def _add_plane(self, plane, colour, strong: bool = False) -> None:
+        self._floor_actors += [
+            self.plotter.add_mesh(
+                plane,
+                color=colour,
+                opacity=0.14 if strong else 0.08,
+                pickable=False,
+                lighting=False,
+            ),
+            self.plotter.add_mesh(
+                plane.extract_all_edges(),
+                color=colour,
+                opacity=0.35 if strong else 0.25,
+                pickable=False,
+                lighting=False,
+                reset_camera=False,
+            ),
+        ]
 
     def set_part_visible(self, part_id: int, visible: bool) -> None:
         (self._hidden.discard if visible else self._hidden.add)(part_id)
@@ -394,6 +587,62 @@ class ModelViewer(QWidget):
             self.set_box_mode(False)
         if self._selection:
             self.set_selection([])
+        if self._part_selection:
+            self.select_parts([])
+
+    def set_support_faces(self, faces) -> None:
+        """Show the faces the parts rest with on the floor or against a wall: painted
+        and outlined (faces: [(FaceRef, attached wall)])."""
+        for actor in self._support_actors.values():
+            self.plotter.remove_actor(actor, render=False)
+        self._support_actors.clear()
+        self._support = {ref: WALL_COLOR if attached else SUPPORT_COLOR for ref, attached in faces}
+        self._support_hidden = False
+        by_part: dict[int, list] = {}
+        for ref, attached in faces:
+            by_part.setdefault(ref.part_id, []).append((ref.face_index, attached))
+        for part_id, entries in by_part.items():
+            mesh = self._meshes.get(part_id)
+            if mesh is None:
+                continue
+            face_id = mesh.cell_data["face_id"]
+            edges = []
+            for attached in (False, True):
+                ids = [i for i, a in entries if a == attached]
+                if not ids:
+                    continue
+                patch = mesh.extract_cells(np.flatnonzero(np.isin(face_id, ids)))
+                lines = patch.extract_surface(algorithm="dataset_surface").extract_feature_edges(
+                    boundary_edges=True,
+                    feature_edges=False,
+                    manifold_edges=False,
+                    non_manifold_edges=False,
+                )
+                lines.cell_data["rgb"] = np.tile(
+                    pv.Color(WALL_COLOR if attached else SUPPORT_COLOR).int_rgb, (lines.n_cells, 1)
+                ).astype(np.uint8)
+                edges.append(lines)
+            if not edges:
+                continue
+            merged = edges[0] if len(edges) == 1 else edges[0].merge(edges[1:])
+            self._support_actors[part_id] = self.plotter.add_mesh(
+                merged,
+                scalars="rgb",
+                rgb=True,
+                line_width=4,
+                pickable=False,
+                reset_camera=False,
+                lighting=False,
+                render=False,
+            )
+        self._apply_visibility()
+        self._repaint()
+
+    def _hide_support(self, hidden: bool) -> None:
+        if hidden != self._support_hidden:
+            self._support_hidden = hidden
+            self._apply_visibility()
+            self._repaint()
 
     def set_highlight(self, refs: list[FaceRef]) -> None:
         """Show which faces a list entry is about (painted under the selection)."""
@@ -537,9 +786,13 @@ class ModelViewer(QWidget):
         for part_id, mesh in self._meshes.items():
             rgb = mesh.cell_data["rgb"]
             base = PROBLEM_COLOR if part_id in self._problem_parts else None
+            if base is None and part_id in self._part_selection:
+                base = SELECT_COLOR
             rgb[:] = pv.Color(base or PART_COLORS[part_id % len(PART_COLORS)]).int_rgb
             face_id = mesh.cell_data["face_id"]
+            support = {} if self._support_hidden else self._support
             layers = [
+                (support.items()),
                 (self._face_colors.items()),
                 ((ref, PROBLEM_COLOR) for ref in self._problem_faces),
                 ((ref, HIGHLIGHT_COLOR) for ref in self._highlight),
@@ -779,6 +1032,10 @@ class ModelViewer(QWidget):
             return
         if not self.selection_enabled:
             return
+        if self._pick_mode == "part":
+            hit = self._pick_part(*pos)
+            self._click_part(hit[0] if hit else None)
+            return
         ref = self._pick(*pos)
         additive = bool(self.plotter.iren.interactor.GetControlKey())
         if additive and ref is not None:
@@ -813,7 +1070,7 @@ class ModelViewer(QWidget):
             items.append((tr("이 부품만 보기"), lambda: self.isolate_part(pid)))
             items.append((tr("이 부품 숨기기 (화면에서만)"), lambda: self.hide_part_view(pid)))
             items.append((tr("반투명 (클릭이 통과)"), lambda: self.set_part_translucent(pid, True)))
-            if self._selection_enabled:
+            if self._selection_enabled and self._pick_mode == "face":
                 if ref not in self._selection:
                     items.append((tr("이 면 선택"), lambda: self.set_selection([ref])))
                 items.append((tr("같은 크기 면 모두 선택"), self._menu_select(ref, True)))
@@ -950,14 +1207,18 @@ class ModelViewer(QWidget):
         selector.SetRenderer(self.plotter.renderer)
         selector.SetFieldAssociation(vtkDataObject.FIELD_ASSOCIATION_CELLS)
         selector.SetArea(int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
-        # the SSAA render pass garbles the selection colour buffer ("too many props")
+        # the SSAA render pass garbles the selection colour buffer ("too many props"),
+        # and so may the overlay layer of the gizmo
         self.plotter.disable_anti_aliasing()
+        drew = bool(self._gizmo_ren.GetDraw())
+        self._gizmo_ren.DrawOff()
         # render the current state first: an opacity changed since the last frame (parts
         # made see-through and back) otherwise left stale depth, and faces behind showed up
         self.plotter.render()
         try:
             result = selector.Select()
         finally:
+            self._gizmo_ren.SetDraw(drew)
             self.plotter.enable_anti_aliasing("ssaa")
         found: list[FaceRef] = []
         if result is None:
@@ -979,6 +1240,517 @@ class ModelViewer(QWidget):
         found = self.faces_in_box(x0, y0, x1, y1)
         self.set_selection((self._selection if additive else []) + found)
         self.notice.emit(tr("면 {n}개를 선택했습니다.", n=len(self._selection)))
+
+    # --- move gizmo (step 1) ---------------------------------------------------------
+
+    def _build_gizmo(self) -> None:
+        """Three arrows on the chosen part, drawn over everything (their own renderer layer
+        sharing the camera) and kept the same size on screen."""
+        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper, vtkRenderer
+
+        self._gizmo_ren = vtkRenderer()
+        self._gizmo_ren.SetLayer(1)
+        self._gizmo_ren.InteractiveOff()
+        self._gizmo_ren.DrawOff()  # only while the gizmo shows (see _update_gizmo)
+        window = self.plotter.ren_win
+        window.SetNumberOfLayers(2)
+        window.AddRenderer(self._gizmo_ren)
+        # ("move", k): arrow along axis k; ("turn", k): ring about axis k
+        self._gizmo: dict[tuple[str, int], object] = {}
+        for k, colour in enumerate(GIZMO_COLORS):
+            arrow = pv.Arrow(
+                start=(0.0, 0.0, 0.0),
+                direction=np.eye(3)[k],
+                tip_length=0.28,
+                tip_radius=0.1,
+                shaft_radius=0.035,
+                scale=1.0,
+            )
+            ring = pv.ParametricTorus(
+                ringradius=RING_RADIUS, crosssectionradius=0.03, u_res=72, v_res=10, w_res=10
+            )  # about Z
+            if k == 0:
+                ring = ring.rotate_y(90.0, inplace=False)
+            elif k == 1:
+                ring = ring.rotate_x(90.0, inplace=False)
+            for kind, shape in (("move", arrow), ("turn", ring)):
+                mapper = vtkPolyDataMapper()
+                mapper.SetInputData(shape)
+                actor = vtkActor()
+                actor.SetMapper(mapper)
+                actor.GetProperty().SetColor(pv.Color(colour).float_rgb)
+                actor.GetProperty().SetAmbient(0.45)
+                actor.VisibilityOff()
+                self._gizmo_ren.AddActor(actor)
+                self._gizmo[kind, k] = actor
+        self.plotter.renderer.AddObserver("StartEvent", self._gizmo_follow)
+
+    def _gizmo_follow(self, *_args) -> None:
+        """Before every frame: same camera as the scene, same size on screen."""
+        self._gizmo_ren.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
+        if self._gizmo_centre is None:
+            return
+        drag = self._drag
+        dragging = drag is not None and self._part_selection[:1] == [drag["part"]]
+        offset = drag.get("delta", np.zeros(3)) if dragging else np.zeros(3)
+        centre = self._gizmo_centre + offset
+        size = GIZMO_PX * self.world_per_pixel(centre)
+        for actor in self._gizmo.values():
+            actor.SetPosition(*centre)
+            actor.SetScale(size)
+
+    @property
+    def gizmo_visible(self) -> bool:
+        return self._gizmo_centre is not None
+
+    def _update_gizmo(self) -> None:
+        part = None
+        if (
+            self._pick_mode == "part"
+            and self._selection_enabled
+            and self._result_actor is None
+            and self._project is not None
+            and len(self._part_selection) == 1
+            and self._part_selection[0] not in self._hidden | self._view_hidden
+        ):
+            part = next((p for p in self._project.parts if p.id == self._part_selection[0]), None)
+        if part is None:
+            self._gizmo_centre = None
+        else:
+            from kstruct.geometry.assembly import bounds
+
+            lo, hi = bounds([part.shape])
+            self._gizmo_centre = 0.5 * (lo + hi)
+        for actor in self._gizmo.values():
+            actor.SetVisibility(part is not None)
+        # an idle overlay layer still clears the depth buffer every frame, which garbled
+        # the box selection's buffers after parts went see-through and back (software GL)
+        self._gizmo_ren.SetDraw(part is not None)
+
+    def _pick_gizmo(self, x: int, y: int) -> tuple[str, int] | None:
+        """("move", axis) for an arrow, ("turn", axis) for a ring under the position."""
+        if self._gizmo_centre is None or not self._picker.Pick(x, y, 0, self._gizmo_ren):
+            return None
+        actor = self._picker.GetActor()
+        return next((k for k, a in self._gizmo.items() if a is actor), None)
+
+    @staticmethod
+    def _along(a: np.ndarray, d: np.ndarray, c: np.ndarray, e: np.ndarray) -> float | None:
+        """Parameter t of the point c + t e of a line nearest to the ray a + s d."""
+        w = c - a
+        b, dd = float(d @ e), float(d @ d)
+        denom = dd - b * b
+        if abs(denom) < 1e-12 * dd:
+            return None  # looking along the axis
+        return (b * float(d @ w) - dd * float(e @ w)) / denom
+
+    # --- dragging parts (step 1) -----------------------------------------------------
+
+    def _abort(self, event: str) -> None:
+        command = self.plotter.iren.interactor.GetCommand(self._drag_tags[event])
+        if command is not None:
+            command.SetAbortFlag(1)
+
+    def _pick_part(self, x: int, y: int):
+        """(part id, picked point) under the display position, or None."""
+        if not self._picker.Pick(x, y, 0, self.plotter.renderer):
+            return None
+        actor = self._picker.GetActor()
+        part_id = self._actor_part.get(_address(actor)) if actor else None
+        if part_id is None:
+            return None
+        return part_id, np.array(self._picker.GetPickPosition())
+
+    def _click_part(self, part_id: int | None) -> None:
+        additive = bool(self.plotter.iren.interactor.GetControlKey())
+        if part_id is None:
+            if not additive:
+                self.select_parts([])
+            return
+        if additive:
+            ids = [i for i in self._part_selection if i != part_id]
+            if part_id not in self._part_selection:
+                ids.append(part_id)
+            self.select_parts(ids)
+        else:
+            self.select_parts([part_id])
+
+    def _display_to_world(self, x: float, y: float, z: float) -> np.ndarray:
+        ren = self.plotter.renderer
+        ren.SetDisplayPoint(x, y, z)
+        ren.DisplayToWorld()
+        w = np.array(ren.GetWorldPoint())
+        return w[:3] / w[3]
+
+    def _ray(self, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:
+        a = self._display_to_world(x, y, 0.0)
+        b = self._display_to_world(x, y, 1.0)
+        return a, b - a
+
+    def world_per_pixel(self, point) -> float:
+        ren = self.plotter.renderer
+        ren.SetWorldPoint(*np.asarray(point, dtype=float), 1.0)
+        ren.WorldToDisplay()
+        dx, dy, dz = ren.GetDisplayPoint()
+        a = self._display_to_world(dx, dy, dz)
+        b = self._display_to_world(dx + 1.0, dy, dz)
+        return float(np.linalg.norm(b - a))
+
+    def ground_point(self, x: float, y: float, height: float) -> np.ndarray | None:
+        """Where the line of sight through widget position (x, y) (Qt, logical pixels)
+        meets the plane z = height; None when it does not (looking away from it)."""
+        ratio = self.plotter.devicePixelRatioF()
+        a, d = self._ray(x * ratio, (self.plotter.height() - y) * ratio)
+        if abs(d[2]) < 1e-9 * max(np.linalg.norm(d), 1e-300):
+            return None
+        t = (height - a[2]) / d[2]
+        return a + t * d if t > 0 else None
+
+    def _part_features(self, part):
+        from kstruct.geometry.snap import features
+
+        cached = self._features.get(part.id)
+        if cached is not None and cached[0].IsEqual(part.shape):
+            return cached[1]
+        f = features(part.shape)
+        self._features[part.id] = (part.shape, f)
+        return f
+
+    def _drag_press(self, *_args) -> None:
+        if (
+            self._pick_mode != "part"
+            or not self._selection_enabled
+            or self._project is None
+            or self._result_actor is not None
+            or self._measure_mode
+            or self._box_mode
+        ):
+            return
+        x, y = self.plotter.iren.get_event_position()
+        handle = self._pick_gizmo(x, y)
+        if handle is not None and handle[0] == "turn":
+            self._abort("LeftButtonPressEvent")
+            self._start_turn(handle[1], x, y)
+            return
+        if handle is not None:  # along one arrow of the gizmo
+            axis = handle[1]
+            a, d = self._ray(x, y)
+            e = np.eye(3)[axis]
+            t0 = self._along(a, d, self._gizmo_centre, e)
+            if t0 is not None:
+                self._abort("LeftButtonPressEvent")
+                self._drag = {
+                    "part": self._part_selection[0],
+                    "start": (x, y),
+                    "point": self._gizmo_centre.copy(),
+                    "axis": e,
+                    "t0": t0,
+                    "delta": np.zeros(3),
+                    "moved": False,
+                    "snaps": [],
+                    "blocked": False,
+                }
+                return
+        hit = self._pick_part(x, y)
+        if hit is None:
+            return  # the camera turns
+        self._abort("LeftButtonPressEvent")
+        part_id, point = hit
+        additive = bool(self.plotter.iren.interactor.GetControlKey())
+        if not additive and part_id not in self._part_selection:
+            self.select_parts([part_id])  # what is dragged is what is chosen (gizmo on it)
+        _, d = self._ray(x, y)
+        d /= max(np.linalg.norm(d), 1e-300)
+        shift = bool(self.plotter.iren.interactor.GetShiftKey())
+        # across the floor by default; up and down with Shift (or when looking along the
+        # floor, where a horizontal plane would race off to the horizon)
+        if shift or abs(d[2]) < 0.2:
+            normal = np.array([d[0], d[1], 0.0])
+            normal = normal / np.linalg.norm(normal) if np.linalg.norm(normal) > 1e-9 else -d
+        else:
+            normal = np.array([0.0, 0.0, 1.0])
+        self._drag = {
+            "part": part_id,
+            "start": (x, y),
+            "point": point,
+            "normal": normal,
+            "vertical_only": shift,
+            "axis": None,
+            "delta": np.zeros(3),
+            "moved": False,
+            "snaps": [],
+            "blocked": False,
+        }
+
+    def _drag_move(self, *_args) -> None:
+        drag = self._drag
+        if drag is None:
+            return
+        self._abort("MouseMoveEvent")
+        x, y = self.plotter.iren.get_event_position()
+        if not drag["moved"]:
+            sx, sy = drag["start"]
+            if np.hypot(x - sx, y - sy) <= CLICK_TOLERANCE_PX:
+                return
+            drag["moved"] = True
+            self._hide_support(True)  # what the part rests on changes as it moves
+            if "turn" in drag:
+                self._prepare_turn(drag)
+            else:
+                self._prepare_snap(drag)
+        if "turn" in drag:
+            self._turn_move(drag, x, y)
+            return
+        a, d = self._ray(x, y)
+        free = None
+        if drag["axis"] is not None:
+            t = self._along(a, d, drag["point"], drag["axis"])
+            if t is None:
+                return
+            delta = (t - drag["t0"]) * drag["axis"]
+            free = [drag["axis"]]
+        else:
+            n, p0 = drag["normal"], drag["point"]
+            denom = float(d @ n)
+            if abs(denom) < 1e-12:
+                return
+            hit = a + ((p0 - a) @ n) / denom * d
+            delta = hit - p0
+            if drag["vertical_only"]:
+                delta = np.array([0.0, 0.0, delta[2]])
+        snaps = []
+        if self.snapping and drag.get("features") is not None:
+            from kstruct.geometry.snap import snap
+
+            delta, snaps = snap(
+                drag["features"], drag["targets"], drag["planes"], delta, drag["tol"], free
+            )
+        if self.collisions and drag.get("body") is not None:
+            from kstruct.geometry.collide import limit
+
+            wanted = delta
+            delta = limit(
+                drag["body"], drag["obstacles"], drag["delta"], wanted, drag["gap"], drag["planes"]
+            )
+            drag["blocked"] = bool(np.linalg.norm(delta - wanted) > drag["gap"] * 10)
+        drag["delta"], drag["snaps"] = delta, snaps
+        for actor in self._actors.get(drag["part"], []):
+            actor.SetPosition(*delta)
+        self.plotter.render()
+
+    def _prepare_snap(self, drag: dict) -> None:
+        from kstruct.geometry.snap import support_planes
+
+        project = self._project
+        others = [
+            p
+            for p in project.parts
+            if p.id != drag["part"] and p.visible and p.id not in self._view_hidden
+        ]
+        drag["features"] = self._part_features(project.part(drag["part"]))
+        drag["targets"] = [self._part_features(p) for p in others]
+        drag["planes"] = support_planes(project)
+        drag["tol"] = SNAP_PX * self.world_per_pixel(drag["point"])
+        if self.collisions:
+            moving = self._part_body(project.part(drag["part"]))
+            drag["body"] = moving
+            drag["obstacles"] = [self._part_body(p) for p in others]
+            drag["gap"] = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
+
+    def _part_body(self, part):
+        from kstruct.geometry.collide import body
+
+        cached = self._bodies.get(part.id)
+        if cached is not None and cached[0].IsEqual(part.shape):
+            return cached[1]
+        b = body(part.shape)
+        self._bodies[part.id] = (part.shape, b)
+        return b
+
+    def _drag_release(self, *_args) -> None:
+        drag, self._drag = self._drag, None
+        if drag is None:
+            return
+        self._abort("LeftButtonReleaseEvent")
+        self._press_pos = None
+        self._hide_support(False)  # back as it was; redrawn when the move is applied
+        if "turn" in drag:
+            self._turn_release(drag)
+            return
+        for actor in self._actors.get(drag["part"], []):
+            actor.SetPosition(0.0, 0.0, 0.0)
+        if not drag["moved"]:
+            self._click_part(drag["part"])
+            return
+        if drag["part"] not in self._part_selection:
+            self.select_parts([drag["part"]])
+        delta = drag["delta"]
+        if np.linalg.norm(delta) > 0:
+            kinds = {s.kind for s in drag["snaps"]}
+            if drag["blocked"]:
+                self.notice.emit(
+                    tr("다른 부품이나 바닥·벽에 닿아 그 앞에서 멈췄습니다 (서로 겹칠 수 없음).")
+                )
+            elif kinds:
+                from kstruct.geometry.snap import AXIS, FACE, FLUSH, SUPPORT
+
+                names = {
+                    FACE: tr("면 맞붙음"),
+                    SUPPORT: tr("바닥·벽에 닿음"),
+                    AXIS: tr("구멍 축 맞춤"),
+                    FLUSH: tr("옆면 나란히"),
+                }
+                order = [FACE, SUPPORT, AXIS, FLUSH]
+                self.notice.emit(
+                    tr("스냅: {what}", what=", ".join(names[k] for k in order if k in kinds))
+                )
+            self.part_dragged.emit(drag["part"], delta)
+        else:
+            self.plotter.render()
+
+    # --- turning parts with the gizmo rings (step 1) -----------------------------------
+
+    def _ring_vector(self, drag: dict, x: float, y: float) -> np.ndarray | None:
+        """Unit vector from the ring's centre toward where the line of sight meets the
+        ring's plane; None when the ring is seen (nearly) edge-on."""
+        a, d = self._ray(x, y)
+        d = d / max(np.linalg.norm(d), 1e-300)
+        e, c = drag["turn"], drag["centre"]
+        denom = float(d @ e)
+        if abs(denom) < 0.15:
+            return None
+        v = a + ((c - a) @ e) / denom * d - c
+        v -= (v @ e) * e
+        n = np.linalg.norm(v)
+        return v / n if n > 1e-12 else None
+
+    def _start_turn(self, axis: int, x: int, y: int) -> None:
+        e = np.eye(3)[axis]
+        drag = {
+            "part": self._part_selection[0],
+            "start": (x, y),
+            "turn": e,
+            "axis_index": axis,
+            "centre": self._gizmo_centre.copy(),
+            "angle": 0.0,  # degrees, the free angle shown
+            "moved": False,
+            "blocked": False,
+        }
+        drag["v0"] = self._ring_vector(drag, x, y)
+        self._drag = drag
+
+    def _prepare_turn(self, drag: dict) -> None:
+        if not self.collisions:
+            return
+        project = self._project
+        others = [
+            p
+            for p in project.parts
+            if p.id != drag["part"] and p.visible and p.id not in self._view_hidden
+        ]
+        moving = self._part_body(project.part(drag["part"]))
+        drag["body"] = moving
+        drag["obstacles"] = [self._part_body(p) for p in others]
+        drag["gap"] = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
+
+    def _turn_matrix(self, drag: dict, degrees: float) -> np.ndarray:
+        from kstruct.geometry.assembly import rotation
+
+        return rotation(drag["turn"], np.radians(degrees), drag["centre"])
+
+    def _turn_free(self, drag: dict, degrees: float) -> bool:
+        if drag.get("body") is None:
+            return True
+        from kstruct.geometry.collide import intersects, turned
+
+        b = turned(drag["body"], self._turn_matrix(drag, degrees))
+        return not any(intersects(b, o, drag["gap"]) for o in drag["obstacles"])
+
+    def _turn_move(self, drag: dict, x: float, y: float) -> None:
+        v = self._ring_vector(drag, x, y) if drag["v0"] is not None else None
+        if v is not None:
+            e, v0 = drag["turn"], drag["v0"]
+            wanted = np.degrees(np.arctan2(float(e @ np.cross(v0, v)), float(v0 @ v)))
+            # keep counting past half a turn: the nearest equivalent of the last angle
+            wanted += 360.0 * np.round((drag.get("wanted", 0.0) - wanted) / 360.0)
+        else:  # seen edge-on: sideways mouse movement turns it
+            wanted = (x - drag["start"][0]) * TURN_PER_PX
+        drag["wanted"] = wanted
+        if self.snapping:
+            wanted = TURN_STEP * np.round(wanted / TURN_STEP)
+        # go toward the wanted angle in small steps, stopping before another part
+        angle = drag["angle"]
+        steps = max(1, int(np.ceil(abs(wanted - angle) / 5.0)))
+        drag["blocked"] = False
+        for k in range(1, steps + 1):
+            trial = angle + (wanted - angle) * k / steps
+            if not self._turn_free(drag, trial):
+                drag["blocked"] = True
+                break
+            drag["angle"] = trial
+        m = self._turn_matrix(drag, drag["angle"])
+        from vtkmodules.vtkCommonMath import vtkMatrix4x4
+
+        vm = vtkMatrix4x4()
+        vm.DeepCopy(m.ravel().tolist())
+        for actor in self._actors.get(drag["part"], []):
+            actor.SetUserMatrix(vm)
+        self.notice.emit(
+            tr(
+                "{axis}축으로 {deg}° 돌리는 중",
+                axis="XYZ"[drag["axis_index"]],
+                deg=f"{drag['angle']:.0f}",
+            )
+        )
+        self.plotter.render()
+
+    def _turn_release(self, drag: dict) -> None:
+        for actor in self._actors.get(drag["part"], []):
+            actor.SetUserMatrix(None)
+        if not drag["moved"] or abs(drag["angle"]) < 1e-9:
+            self.plotter.render()
+            return
+        m = self._turn_matrix(drag, drag["angle"])
+        project = self._project
+        from kstruct.geometry.snap import support_planes
+
+        planes = support_planes(project)
+        if planes:  # a corner turned into the floor or a wall: put it back onto it
+            from OCP.TopLoc import TopLoc_Location
+
+            from kstruct.geometry.assembly import _trsf, bounds
+
+            part = project.part(drag["part"])
+            before = bounds([part.shape])
+            placement = tuple(float(v) for v in m[:3, :].ravel())
+            after = bounds([part.shape.Moved(TopLoc_Location(_trsf(placement)))])
+            tol = 1e-6 * max(1.0, float(np.max(before[1] - before[0])))
+            m = m.copy()
+            for point, normal in planes:
+                k = int(np.argmax(np.abs(normal)))
+                side = np.sign(normal[k])
+
+                def gap(box, k=k, side=side, point=point):
+                    return ((box[0] if side > 0 else box[1])[k] - point[k]) * side
+
+                if gap(before) >= -tol and gap(after) < -tol:
+                    m[k, 3] -= gap(after) * side
+        if drag["blocked"]:
+            self.notice.emit(
+                tr(
+                    "다른 부품에 닿아 {deg}°에서 멈췄습니다 (부품끼리는 겹칠 수 없음).",
+                    deg=f"{drag['angle']:.0f}",
+                )
+            )
+        else:
+            self.notice.emit(
+                tr(
+                    "{axis}축으로 {deg}° 돌렸습니다.",
+                    axis="XYZ"[drag["axis_index"]],
+                    deg=f"{drag['angle']:.0f}",
+                )
+            )
+        self.part_turned.emit(drag["part"], m)
 
     def _pick(self, x: int, y: int) -> FaceRef | None:
         if not self._picker.Pick(x, y, 0, self.plotter.renderer):

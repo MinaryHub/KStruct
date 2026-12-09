@@ -17,7 +17,14 @@ from kstruct.fem.mesh import MESH_PRESETS
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import THERMAL_LOADS, LoadKind, Project, active_project
-from kstruct.report.describe import describe_connection, describe_fixture, describe_load
+from kstruct.report.describe import (
+    describe_connection,
+    describe_fixture,
+    describe_floor,
+    describe_load,
+    describe_wall,
+    supports,
+)
 from kstruct.report.summary import VERDICT_STYLE, Summary
 from kstruct.units import fmt, system_of
 
@@ -199,13 +206,22 @@ def _static_html(
                 f"<td>{VERDICT_STYLE[s.fatigue_verdict][0]}</td></tr>"
             )
 
-    fixtures = _list(describe_fixture(project, f) for f in project.fixtures)
+    fixtures = _list(supports(project))
     load_items = _list(describe_load(project, ld) for ld in project.loads)
+    reaction_rows = [
+        (describe_fixture(project, f), r)
+        for f, r in zip(project.fixtures, summary.reactions, strict=True)
+    ]
+    if summary.floor_reaction is not None:
+        reaction_rows.append((describe_floor(project), summary.floor_reaction))
+    for i, r in enumerate(summary.wall_reactions or []):
+        if r is not None and i < len(project.walls):
+            reaction_rows.append((describe_wall(project, i), r))
     reactions = _list(
-        f"{describe_fixture(project, f)}: "
+        f"{name}: "
         f"X {fmt(us, 'force', r[0], '+,.1f')}, Y {fmt(us, 'force', r[1], '+,.1f')}, "
         f"Z {fmt(us, 'force', r[2], '+,.1f')}"
-        for f, r in zip(project.fixtures, summary.reactions, strict=True)
+        for name, r in reaction_rows
     )
     bolt_rows = "".join(
         f"<tr><td>{esc(tr_data(b.name))}</td><td>{b.size} {b.grade}</td>"
@@ -364,9 +380,7 @@ def _modal_html(project, result, summary, images, materials) -> str:
         if project.operating_frequency > 0
         else tr("<p>운전 진동수: 입력하지 않음</p>")
     )
-    fixtures = _list(describe_fixture(project, f) for f in project.fixtures) or tr(
-        "<li>없음 (자유 진동)</li>"
-    )
+    fixtures = _list(supports(project)) or tr("<li>없음 (자유 진동)</li>")
     notes = _list(summary.notes)
     body = f"""
 {f"<ul>{notes}</ul>" if notes else ""}
@@ -480,7 +494,7 @@ def _buckling_html(project, result, summary, images, materials) -> str:
         f"<td>{fmt(us, 'force', f * applied, ',.0f')}</td></tr>"
         for i, f in enumerate(result.factors)
     )
-    fixtures = _list(describe_fixture(project, f) for f in project.fixtures)
+    fixtures = _list(supports(project))
     loads = _list(describe_load(project, ld) for ld in project.loads)
     notes = _list(summary.notes)
     body = f"""

@@ -333,3 +333,43 @@ def _tmp_step():
     from pathlib import Path
 
     return Path(tempfile.mkdtemp()) / "bolted.step"
+
+
+def _soft_cantilever(kind: ConnectionKind) -> Project:
+    """A soft 200x20x4 plastic strip fixed at x = 0 with a 30x20x20 steel block lying on
+    its free end (connection `kind`), both under their own weight."""
+    strip, block = _box(0, 0, 0, 200, 20, 4), _box(170, 0, 4, 30, 20, 20)
+    project = Project(parts=[Part(0, "strip", strip), Part(1, "block", block)])
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(strip, (0, 10, 2)))])]
+    project.connections = [
+        Connection(
+            kind,
+            [FaceRef(0, face_at(strip, (185, 10, 4)))],
+            [FaceRef(1, face_at(block, (185, 10, 4)))],
+        )
+    ]
+    project.loads = [Load(LoadKind.GRAVITY, [], vector=(0.0, 0.0, -9810.0))]
+    return project
+
+
+def test_a_block_lying_on_a_soft_strip_weighs_on_it_in_full():
+    """Contact solves keep parts held by contact alone from being singular with tiny
+    springs to the ground. On a soft structure that deflects far those springs took a real
+    share of the load (a plastic bracket handed them 40 % of its weight, deflecting a
+    fifth as far): they must end up carrying nothing. The block then presses on the strip
+    like a bonded one, and the fixture holds the whole weight."""
+    plastic = Material("p", "p", "plastic", 2_800.0, 0.35, 1.4e-9, 60.0, 70.0)
+    materials = {0: plastic, 1: STEEL}
+    bonded_project = _soft_cantilever(ConnectionKind.BONDED)
+    mesh = generate_mesh(bonded_project, "coarse")
+    bonded = solve_static(bonded_project, mesh, materials)
+    project = _soft_cantilever(ConnectionKind.CONTACT)
+    lying = solve_static(project, generate_mesh(project, "coarse"), materials)
+    weight = 9810.0 * (200 * 20 * 4 * 1.4e-9 + 30 * 20 * 20 * 7.85e-9)
+    assert lying.reactions[0][2] == pytest.approx(weight, rel=1e-4)
+    tip = lambda r: r.displacement.reshape(-1, 3)[:, 2].min()  # noqa: E731
+    # beam theory for the strip alone, the block as a load at x = 185: about 8 mm
+    assert tip(bonded) < -5.0
+    # a block that only lies on the strip does not stiffen it: a little more than bonded
+    assert tip(lying) == pytest.approx(tip(bonded), rel=0.1)
+    assert tip(lying) <= tip(bonded)

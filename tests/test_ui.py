@@ -11,7 +11,7 @@ from kstruct.geometry.tessellate import faces_of
 from kstruct.ui import help as kshelp
 
 UI_SRC = Path(__file__).parents[1] / "src" / "kstruct" / "ui"  # help keys live in UI code
-PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|harmonic|fatigue|bolt"
+PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|harmonic|fatigue|bolt|assembly|part"
 HELP_KEY = rf'"((?:{PREFIXES})\.[a-z_]+)"'
 
 
@@ -110,7 +110,7 @@ def _bracket_with_material(qtbot):
     from kstruct.ui import main_window as mw
 
     window = _window(qtbot)
-    window.open_sample("bracket")
+    window.open_sample("bracket")  # a sample: no floor under the wall-mounted bracket
     for part in window.project.parts:
         part.material_id = "al6061t6"
     window._go(mw.STEP_SOLVE)
@@ -234,7 +234,7 @@ def test_radiation_load_asks_for_emissivity_and_surroundings(qtbot):
 
 
 def test_connection_kind_can_be_switched(qtbot):
-    from kstruct.model import ConnectionKind
+    from kstruct.model import ConnectionKind, LoadKind
 
     window = _window(qtbot)
     window.open_sample("two_plates")
@@ -244,7 +244,9 @@ def test_connection_kind_can_be_switched(qtbot):
     panel.conn_kind.setCurrentIndex(panel.conn_kind.findData(ConnectionKind.CONTACT))
     panel._kind_chosen()
     assert window.project.connections[0].kind == ConnectionKind.CONTACT
-    assert panel.connections.item(0).text().startswith("접촉 (마찰 없음)")
+    # a resting contact: friction to hold it, and the weight that presses it together
+    assert panel.connections.item(0).text().startswith("접촉 (마찰 μ=0.3)")
+    assert [ld.kind for ld in window.project.loads] == [LoadKind.GRAVITY]
     assert panel.friction_row.isVisibleTo(panel)
     panel.friction.setValue(0.2)
     assert window.project.connections[0].friction == pytest.approx(0.2)
@@ -268,8 +270,9 @@ def test_bolt_workflow(qtbot, tmp_path):
     project.connections[0].kind = ConnectionKind.CONTACT  # plates only pressed together
     project.mesh_quality = "coarse"  # contact + preload iterations: keep the test quick
 
-    window._go(mw.STEP_FIXTURE)
-    panel = window.panels[mw.STEP_FIXTURE]
+    window._go(mw.STEP_OPEN)  # bolts are part of the assembly (step 1)
+    panel = window.panels[mw.STEP_OPEN].bolt_box
+    assert panel.isVisibleTo(window.panels[mw.STEP_OPEN])
     for x, y in ((10, 10), (70, 10), (40, 50)):
         window.viewer.set_selection(
             [
@@ -277,9 +280,9 @@ def test_bolt_workflow(qtbot, tmp_path):
                 FaceRef(1, face_at(upper, (x + 5.5, y, 7.5))),
             ]
         )
-        assert panel.bolt_add.isEnabled()
-        assert panel.bolt_size.currentData() == "M10"  # suggested from the 11 mm hole
-        panel._add_bolt()
+        assert panel.add_btn.isEnabled()
+        assert panel.size.currentData() == "M10"  # suggested from the 11 mm hole
+        panel.add_bolt()
     assert len(project.bolts) == 3
     project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(lower, (40, 30, 0)))])]
     project.loads = [
@@ -661,12 +664,21 @@ def test_welcome_page_stepper_and_theme(qtbot, monkeypatch, tmp_path):
     assert window.pane.currentIndex() == 0  # welcome
     assert not any(window.nav.item(i).data(theme.STEP_DONE) for i in range(7))
 
-    window.open_sample("bracket")
+    from kstruct.geometry.samples import write_step
+
+    window.load(write_step(mw.SAMPLES["bracket"](), tmp_path / "bracket.step"))  # own model
     assert window.pane.currentWidget() is window.viewer
 
     def done():
         return [bool(window.nav.item(i).data(theme.STEP_DONE)) for i in range(7)]
 
+    # the new model stands on the floor, which already holds it (step 3 ticked), and is
+    # loaded by its own weight (step 4 ticked)
+    assert done() == [True, False, True, True, False, False, False]
+    window.project.floor = None
+    for case in window.project.cases:
+        case.loads = []
+    window._update_nav()
     assert done() == [True, False, False, False, False, False, False]
     window._go(mw.STEP_MATERIAL)
     window.panels[mw.STEP_MATERIAL].parts.setCurrentRow(0)

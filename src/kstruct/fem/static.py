@@ -27,7 +27,8 @@ from kstruct.fem.bolts import (
     locked_pulls,
 )
 from kstruct.fem.constraints import Constraints, build_constraints
-from kstruct.fem.contact import ContactSolver, build_contact
+from kstruct.fem.contact import ContactSolver, build_contact, stabilizer_springs
+from kstruct.fem.floor import plane_contacts
 from kstruct.fem.loads import (
     bearing_forces,
     centrifugal_forces,
@@ -47,6 +48,13 @@ FOS_CAP = 100.0  # safety factors above this are shown as "100+"
 # factorization (measured: 33k DOF 0.9 s vs 1.4-2.2 s, 85k DOF 2.6 s vs 15 s). Contact
 # solves keep the factorization: they change the matrix every iteration.
 ITERATIVE_MIN_DOF = 30_000
+# share of the work of the loads that may end up in the contact solver's stabilising
+# springs before a part counts as not held. A held part stores next to nothing in them
+# (stiffness 1e-9 of the largest diagonal: measured ≤ 1.4 %); a part that tips over or
+# lifts off moves as a rigid body on them alone and stores about all of it (98-101 %). A
+# frictionless single-bolt lap that may spin about its bolt sits in between (13 %) and was
+# always accepted.
+STAB_SHARE = 0.5
 log = logging.getLogger(__name__)
 
 
@@ -68,6 +76,14 @@ class StaticResult:
     nonlinear: object | None = None  # fem.nonlinear.NonlinearInfo for yield / large runs
     harmonic: object | None = None  # fem.harmonic.HarmonicResult: a vibration response
     harmonic_frequency: float | None = None  # Hz this state belongs to
+    # the floor: (closed pairs, all pairs, slipping) like `contact`, and the force it
+    # pushes the parts with (N); None when there is no floor or nothing rests on it
+    floor: tuple[int, int, int] | None = None
+    floor_reaction: np.ndarray | None = None
+    # the walls, in project.walls order: the same state (None for a wall the parts are
+    # attached to, or that nothing touches) and the force each pushes with (None: none)
+    walls: list | None = None
+    wall_reactions: list | None = None
 
     @property
     def von_mises(self) -> np.ndarray:
@@ -299,6 +315,92 @@ def _iterative_solver(st: _Stiffness) -> Callable | None:
     return run
 
 
+# Contact solves put tiny springs to the ground on every free DOF (ContactSolver.
+# stabilizer) so that parts held by contact alone are not singular. On a soft structure
+# that deflects far they would carry a real share of the load (a POM bracket gave 40 % of
+# its weight to them), so they are let go of: solved again with their anchors moved onto
+# the solution until they carry nothing (_release_stabilizers).
+STAB_RELEASE = 1e-7  # ... when they hold more than this share of the work
+STAB_PASSES = 40  # re-solves at most
+STAB_TOL = 1e-5  # converged: the solution moves less than this share of its largest value
+# ... or, when the passes run out, the best pass moved less than this share: the springs
+# hold nothing to speak of and a pair on the edge of the contact keeps flipping
+STAB_ACCEPT = 1e-3
+STAB_STALL = 8  # passes after which a part the springs still push as far is not held
+STAB_DEPTH = 5  # Anderson history
+
+
+def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: float):
+    """The solution with the stabilising springs carrying nothing: the fixed point of
+    anchor x -> solution with the springs anchored at x, accelerated (Anderson; each
+    plain pass only removes a share s / (k + s) of the springs' load, slow on a soft
+    structure). None when it does not settle: a part that only the springs hold moves as
+    far again on every pass (and so does the turn of a gross-sliding part about its bolt,
+    which the friction model leaves to them)."""
+    from kstruct.fem.contact import Anderson
+
+    free = solver.free
+    keep = solver.has_friction  # the last increment again, from its committed state
+    accel = Anderson(STAB_DEPTH)
+    x = solver.stab_anchor.copy()
+    first = None
+    best = (np.inf, u)
+    try:
+        for k in range(STAB_PASSES):
+            g = u[free]
+            moved = float(np.abs(g - x).max())
+            biggest = float(np.abs(u).max())
+            log.debug("contact: release pass %d: moved %.3g, |u| %.3g", k, moved, biggest)
+            if moved <= STAB_TOL * max(biggest, 1e-30):
+                if k:
+                    log.info("contact: stabilising springs let go of in %d re-solves", k)
+                return u
+            if moved / max(biggest, 1e-30) < best[0]:
+                best = (moved / max(biggest, 1e-30), u)
+            if first is None:
+                first = moved
+            elif biggest > 10.0 * size or (k >= STAB_STALL and moved > 0.5 * first):
+                log.info("contact: the stabilising springs cannot be let go of")
+                return None
+            x = accel.step(x, g)
+            solver.stab_anchor = x
+            u = solver.solve(f, keep, offset)[0]
+        if best[0] <= STAB_ACCEPT:
+            log.info("contact: stabilising springs let go of to %.2g of the solution", best[0])
+            return best[1]
+        log.warning("contact: stabilising springs not let go of after %d passes", STAB_PASSES)
+        return None
+    finally:
+        solver.stab_anchor = np.zeros(len(free))
+
+
+GROSS_HOLD = 1e-3  # stabilising force on a sliding part above this share of its grip
+
+
+def _slides_away(mesh: FEMesh, solver, contacts, u: np.ndarray) -> bool:
+    """True when an interface slides as a whole and nothing but the stabilising springs
+    keeps its part from sliding on: friction gives at most mu N, the rest of the push sits
+    on the springs. (The share of the work they hold can stay small then: they carry only
+    the excess over the grip.)"""
+    gross = [cs for cs in contacts if cs.gross and cs.active.any()]
+    if not gross:
+        return False
+    node_part = np.full(mesh.n_nodes, -1)
+    for pid in np.unique(mesh.tri_part):
+        node_part[mesh.part_nodes(int(pid))] = pid
+    held = np.zeros(len(u))
+    held[solver.free] = solver.stabilizer * u[solver.free]  # what the springs carry
+    for cs in gross:
+        grip = cs.friction * float(np.maximum(cs.normal, 0.0)[cs.active].sum())
+        for pid in np.unique(node_part[cs.dofs[cs.active, 0] // 3]):
+            nodes = np.flatnonzero(node_part == pid)
+            pull = np.linalg.norm(held.reshape(-1, 3)[nodes].sum(axis=0))
+            if pull > GROSS_HOLD * max(grip, 1e-300):
+                log.info("contact: a part slides away (%.3g N on the stabilisers)", pull)
+                return True
+    return False
+
+
 def _coarse_dofs(mesh: FEMesh) -> np.ndarray:
     corners = np.unique(mesh.tets[:, :4])
     return (corners[:, None] * 3 + np.arange(3)).ravel()
@@ -325,6 +427,10 @@ def solve_static(
     st = shared or _stiffness(project, mesh, materials, constraints)
     c, connectors, K, Kp = st.constraints, st.connectors, st.K, st.Kp
     free, near_null, scale = st.free, st.near_null, st.scale
+    # the floor and the walls the parts lean on: contacts with planes that stay put
+    supports = plane_contacts(project, mesh, c.fixed)
+    contacts = [*contacts, *(cs for _, cs in supports)]
+    touching = [int(cs.active.sum()) for _, cs in supports]  # pairs touching at the start
     f_mech = _load_vector(project, mesh, materials)
     thermal = None
     if has_thermal_loads(project):
@@ -372,7 +478,14 @@ def solve_static(
         return st.solver
 
     contact_solver = (
-        ContactSolver(Kp, free, contacts, lambda A: make_solver(A.tocsr(), near_null), scale)
+        ContactSolver(
+            Kp,
+            free,
+            contacts,
+            lambda A: make_solver(A.tocsr(), near_null),
+            scale,
+            stabilizer_springs(project, mesh, K, c.wall_dofs)[free],
+        )
         if contacts
         else None
     )
@@ -402,9 +515,39 @@ def solve_static(
     if contact_solver is not None:
         report(0.5, tr("접촉 상태 계산 중 (반복)"))
         u = contact_solver.solve_path(f_preload, f, u_set if moved else None)[0]
-        # only the stabilising springs hold a part that slid or lifted off
-        if np.abs(u).max() > 0.2 * size:
-            raise SolverError("contact unstable")
+        # only the stabilising springs hold a part that slid or lifted off: they then
+        # carry a real share of the load (a light part may not move far on them, so the
+        # displacement alone does not show it)
+        stab_energy = float(u[free] @ (contact_solver.stabilizer * u[free]))
+        # the work of the loads, or the strain energy when the parts are moved by an
+        # imposed displacement instead (no load does any work then)
+        work = max(abs(float(f @ u)), float(u @ (K @ u)))
+        log.info(
+            "contact: stabilising springs hold %.3g of the work", stab_energy / max(work, 1e-300)
+        )
+        # signs that the springs hold a part up: they no longer decide on their own (a
+        # soft structure deflecting far shows them too) but the springs must then be let
+        # go of, which only settles where the part is held
+        loose = (
+            np.abs(u).max() > 0.2 * size
+            or stab_energy > STAB_SHARE * max(work, 1e-300)
+            or _slides_away(mesh, contact_solver, contacts, u)
+        )
+        released = None
+        if loose or stab_energy > STAB_RELEASE * max(work, 1e-300):
+            released = _release_stabilizers(contact_solver, f, u_set if moved else None, u, size)
+        if released is None:
+            if loose:
+                raise SolverError("contact unstable")
+            # the springs could not be let go of but hold only a small share: the
+            # answer with them, as before; solve the last state again for the
+            # reported contact state (the passes moved it)
+            if stab_energy > STAB_RELEASE * max(work, 1e-300):
+                u = contact_solver.solve(f, contact_solver.has_friction, u_set if moved else None)[
+                    0
+                ]
+        else:
+            u = released
     else:
         # the preload stage may already have factorized this matrix
         solve = unit_solver if unit_solver is not None else linear_solver()
@@ -438,6 +581,39 @@ def solve_static(
         else:
             reactions.append(r + c.penalty_forces(u, equations, scale))
     applied = f_mech.reshape(-1, 3).sum(axis=0)
+    floor_state = floor_reaction = None
+    walls = getattr(project, "walls", [])
+    wall_states: list = [None] * len(walls)
+    wall_reactions: list = [None] * len(walls)
+    # a node in the corner of the floor and a wall belongs to both planes
+    slaves = [cs.dofs[:, 0] // 3 for _, cs in supports]
+    shared = np.zeros(mesh.n_nodes, dtype=int)
+    for nodes in slaves:
+        shared[nodes] += 1
+    for (plane, cs), first, nodes in zip(supports, touching, slaves, strict=True):
+        # what the plane pushes with: K u - f on its nodes is the contact force (exact; free
+        # DOFs only: a fixed DOF's residual belongs to its fixture); at a node it shares
+        # with another plane, its own springs' share of it
+        own = nodes[shared[nodes] == 1]
+        rows = (own[:, None] * 3 + np.arange(3)).ravel()
+        rows = rows[~c.fixed[rows]]
+        force = np.zeros(3)
+        np.add.at(force, rows % 3, residual[rows])
+        both = nodes[shared[nodes] > 1]
+        if len(both):
+            springs = cs.force(u, contact_solver.alpha, contact_solver.alpha_t).reshape(-1, 3)
+            force += springs[both].sum(axis=0)
+        plane_state = (int(cs.active.sum()), first, int(round(cs.slip_share() * cs.active.sum())))
+        if plane.wall is None:
+            floor_state, floor_reaction = plane_state, force
+        else:
+            wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
+    for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
+        force = np.zeros(3)
+        np.add.at(force, dofs % 3, residual[dofs])
+        wall_reactions[i] = force
+    if supports:
+        contacts = contacts[: len(contacts) - len(supports)]
 
     report(1.0, tr("완료"))
     return StaticResult(
@@ -457,6 +633,10 @@ def solve_static(
             for cs in contacts
         ],
         contact_converged=contact_solver.converged if contact_solver is not None else True,
+        floor=floor_state,
+        floor_reaction=floor_reaction,
+        walls=wall_states if walls else None,
+        wall_reactions=wall_reactions if walls else None,
         bolts=evaluate(connectors, u, pulls),
         bolt_nodes=np.unique(
             np.concatenate([np.r_[b.weights_a[0], b.weights_b[0]] for b in connectors])

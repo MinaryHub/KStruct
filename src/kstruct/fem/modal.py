@@ -56,7 +56,9 @@ class ModalSystem:
 
 def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material]) -> ModalSystem:
     n_dof = mesh.n_nodes * 3
-    if project.fixtures:
+    from kstruct.fem.floor import touches_floor
+
+    if project.fixtures or touches_floor(project, mesh):  # the floor holds what rests on it
         c = build_constraints(project, mesh)
     else:  # free-free modal is legitimate: rigid modes come out at ~0 Hz and are skipped
         from kstruct.fem.constraints import Constraints, add_bonded

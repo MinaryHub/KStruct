@@ -16,7 +16,14 @@ from kstruct.fem.fatigue import (
 from kstruct.fem.singularity import CONCAVE_EDGE, KIND_NAMES, NONE, find_singularities
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
-from kstruct.model import THERMAL_LOADS, ConnectionKind, FixtureKind, LoadKind, Project
+from kstruct.model import (
+    THERMAL_LOADS,
+    AnalysisKind,
+    ConnectionKind,
+    FixtureKind,
+    LoadKind,
+    Project,
+)
 from kstruct.standards import StandardPack, Verdict, verdict
 from kstruct.units import fmt, system_of
 
@@ -103,6 +110,8 @@ class Summary:
     bolts: list = field(default_factory=list)  # fem.bolts.BoltResult
     governing_fos: float = 0.0  # the number in the headline
     advice: list[str] = field(default_factory=list)  # what to change (report/advice.py)
+    floor_reaction: np.ndarray | None = None  # (3,) N the floor pushes the parts with
+    wall_reactions: list | None = None  # per wall, (3,) N or None (fem.static.StaticResult)
 
 
 def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
@@ -399,6 +408,8 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                     share=slipping / closed * 100,
                 )
             )
+    notes += _floor_notes(project, result, us)
+    notes += _wall_notes(project, result, us)
     size = float(np.ptp(mesh.nodes, axis=0).max())
     max_node = int(np.argmax(disp))
     if skipped_fatigue:
@@ -455,6 +466,8 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
         fatigue=fatigue,
         bolts=list(result.bolts or []),
         governing_fos=float(worst_fos),
+        floor_reaction=getattr(result, "floor_reaction", None),
+        wall_reactions=getattr(result, "wall_reactions", None),
     )
     if nonlinear is not None:
         _judge_nonlinear(summary, project, result, singular, us)
@@ -683,17 +696,113 @@ def compare_cases(names: list[str], summaries: list[Summary]) -> CaseOverview:
 
 
 def _contact_note(project: Project) -> list[str]:
-    """Modal, thermal and buckling solves are linear: contact pairs are treated as bonded."""
+    """Modal, thermal and buckling solves are linear: contact pairs are treated as bonded
+    and the floor holds what touches it."""
     n = sum(1 for c in project.connections if c.kind == ConnectionKind.CONTACT)
-    if n == 0:
+    out = []
+    if n:
+        out.append(
+            tr(
+                "접촉으로 지정한 연결 {n}개는 이 해석에서 접합(붙어 있음)으로 보고 계산했습니다. "
+                "접촉면이 실제로 벌어지거나 미끄러지면 결과가 달라질 수 있습니다.",
+                n=n,
+            )
+        )
+    if project.floor is not None and project.analysis != AnalysisKind.THERMAL:
+        out.append(
+            tr(
+                "바닥은 이 해석에서 부품이 닿은 곳을 붙잡는(마찰이 있으면 옆으로도) 것으로 "
+                "계산했습니다. 실제로는 들리거나 미끄러질 수 있습니다."
+            )
+        )
+    leaning = [w for w in getattr(project, "walls", []) if not w.attached]
+    if leaning and project.analysis != AnalysisKind.THERMAL:
+        out.append(
+            tr(
+                "기댄 벽은 이 해석에서 부품이 닿은 곳을 붙잡는 것으로 계산했습니다. 실제로는 "
+                "벽에서 떨어지거나 미끄러질 수 있습니다."
+            )
+        )
+    return out
+
+
+def _wall_notes(project: Project, result, us: str) -> list[str]:
+    """What each wall did in a strength analysis: how hard it pushes, and whether the
+    parts came away from a wall they lean on."""
+    states = getattr(result, "walls", None) or []
+    forces = getattr(result, "wall_reactions", None) or []
+    notes = []
+    for i, (state, force) in enumerate(zip(states, forces, strict=False)):
+        if force is None or i >= len(project.walls):
+            continue
+        notes.append(
+            tr(
+                "벽 {n}이 부품을 받치는 힘: {force} (X {x}, Y {y}, Z {z}).",
+                n=i + 1,
+                force=fmt(us, "force", float(np.linalg.norm(force)), ",.1f"),
+                x=fmt(us, "force", force[0], "+,.1f"),
+                y=fmt(us, "force", force[1], "+,.1f"),
+                z=fmt(us, "force", force[2], "+,.1f"),
+            )
+        )
+        if state is not None and state[1] and state[0] == 0:
+            notes.append(
+                tr(
+                    "부품이 벽 {n}에서 떨어졌습니다. 하중이 부품을 벽에서 당겨 내므로 기댄 것으로는 "
+                    "받쳐지지 않습니다. 벽에 붙이기(볼트·앵커)로 바꾸는 것을 검토하세요.",
+                    n=i + 1,
+                )
+            )
+    return notes
+
+
+def _floor_notes(project: Project, result, us: str) -> list[str]:
+    """What the floor did in a strength analysis: how hard it pushes, and whether the parts
+    lift off or slide on it."""
+    state = getattr(result, "floor", None)
+    force = getattr(result, "floor_reaction", None)
+    if state is None or force is None:
         return []
-    return [
+    closed, touching, slipping = state
+    notes = [
         tr(
-            "접촉으로 지정한 연결 {n}개는 이 해석에서 접합(붙어 있음)으로 보고 계산했습니다. "
-            "접촉면이 실제로 벌어지거나 미끄러지면 결과가 달라질 수 있습니다.",
-            n=n,
+            "바닥이 부품을 받치는 힘: 위로 {up}, 옆으로 {side}.",
+            up=fmt(us, "force", force[2], ",.1f"),
+            side=fmt(us, "force", float(np.hypot(force[0], force[1])), ",.1f"),
         )
     ]
+    if closed == 0:
+        notes.append(
+            tr(
+                "부품이 바닥에서 완전히 떨어졌습니다. 하중이 무게보다 커서 들리는 상태이므로 "
+                "바닥에 앵커 볼트로 고정하거나(3단계 고정) 무게를 늘리는 것을 검토하세요."
+            )
+        )
+    elif touching and closed < 0.5 * touching:
+        notes.append(
+            tr(
+                "바닥에 닿아 있던 곳의 절반 넘게 들렸습니다(눌린 곳 약 {share:.0f}%). 한쪽으로 "
+                "기울거나 넘어지기 쉬운 상태입니다. 받침면을 넓히거나 바닥에 고정하는 것을 "
+                "검토하세요.",
+                share=closed / touching * 100,
+            )
+        )
+    side = float(np.hypot(force[0], force[1]))
+    mu = project.floor.friction if project.floor is not None else 0.0
+    # sliding as a whole: the sideways push uses up (nearly) all of the grip. Local slip
+    # at lightly pressed nodes (e.g. the Poisson spread of a squeezed base) is not news.
+    if slipping and force[2] > 0 and side >= 0.9 * mu * force[2]:
+        notes.append(
+            tr(
+                "부품이 바닥 위에서 미끄러지기 직전이거나 미끄러집니다: 옆으로 미는 힘 {side}이 "
+                "마찰로 버틸 수 있는 힘(μ={mu:g} × 누르는 힘 = {grip})에 거의 다 찼습니다. 고무 "
+                "패드처럼 마찰이 큰 받침이나 바닥 고정을 검토하세요.",
+                side=fmt(us, "force", side, ",.1f"),
+                mu=mu,
+                grip=fmt(us, "force", mu * force[2], ",.1f"),
+            )
+        )
+    return notes
 
 
 # --- modal ----------------------------------------------------------------------------

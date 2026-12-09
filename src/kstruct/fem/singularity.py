@@ -127,10 +127,18 @@ def _mark_fixture_edges(project: Project, mesh: FEMesh, kind: np.ndarray) -> Non
     from kstruct.model import FixtureKind
 
     refs = [r for fx in project.fixtures if fx.kind == FixtureKind.FIXED for r in fx.faces]
-    if not refs:
-        return
     on_fixture = np.zeros(len(mesh.tris), dtype=bool)
-    on_fixture[mesh.face_tris(refs)] = True
+    if refs:
+        on_fixture[mesh.face_tris(refs)] = True
+    # a wall the part is fastened to clamps the touching surface like a fixed face
+    from kstruct.fem.floor import attached_dofs
+
+    for dofs in attached_dofs(project, mesh).values():
+        held = np.zeros(mesh.n_nodes, dtype=bool)
+        held[dofs // 3] = True
+        on_fixture |= held[mesh.tris[:, :3]].all(axis=1)
+    if not on_fixture.any():
+        return
     fixed_nodes = np.unique(mesh.tris[on_fixture])
     free_nodes = np.unique(mesh.tris[~on_fixture])
     ring = np.intersect1d(fixed_nodes, free_nodes)

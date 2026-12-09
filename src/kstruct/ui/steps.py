@@ -39,6 +39,20 @@ from kstruct.fem.bolts import sizes as bolt_sizes
 from kstruct.fem.constraints import ConstraintError
 from kstruct.fem.fatigue import RELIABILITY_FACTORS, SURFACE_FACTORS
 from kstruct.geometry import faces_of
+from kstruct.geometry.assembly import (
+    aligned_holes,
+    bounds,
+    default_floor,
+    default_wall,
+    drop_distance,
+    lowest_point,
+    matrix,
+    move_part,
+    rotation,
+    set_placement,
+    translation,
+    volume,
+)
 from kstruct.geometry.face_info import common_axis, face_info, faces_centroid, outward_normal
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import (
@@ -50,12 +64,20 @@ from kstruct.model import (
     FaceRef,
     Fixture,
     FixtureKind,
+    Floor,
     Load,
     LoadCase,
     LoadKind,
     MeshRefinement,
+    Wall,
+    active_project,
 )
-from kstruct.report.describe import describe_connection, describe_fixture, describe_load
+from kstruct.report.describe import (
+    describe_connection,
+    describe_fixture,
+    describe_load,
+    describe_wall,
+)
 from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
@@ -66,10 +88,18 @@ from kstruct.units import quantity, system_of
 if TYPE_CHECKING:
     from kstruct.ui.main_window import MainWindow
 
+# where a new wall stands: (label, axis, side the parts are on)
+WALL_SIDES = (
+    (N_("왼쪽 (−X 쪽)"), 0, 1),
+    (N_("오른쪽 (+X 쪽)"), 0, -1),
+    (N_("앞 (−Y 쪽)"), 1, 1),
+    (N_("뒤 (+Y 쪽)"), 1, -1),
+)
 CONNECTION_LABELS = {
     ConnectionKind.BONDED: N_("접합 (붙어 있음 — 용접·접착)"),
-    ConnectionKind.CONTACT: N_("접촉 (눌리면 버티고, 당기면 떨어짐·미끄러짐)"),
+    ConnectionKind.CONTACT: N_("얹힘·접촉 (무게로 눌려 붙음, 당기면 떨어짐·미끄러짐)"),
 }
+DEFAULT_FRICTION = 0.3  # a resting (gravity) contact holds by friction: dry steel on steel
 UNIT_LABELS = [
     (None, N_("기준에 따름")),
     ("SI", N_("SI (mm · N · MPa · °C)")),
@@ -240,12 +270,187 @@ class StepPanel(QWidget):
 # --- 1. open ----------------------------------------------------------------------
 
 
+class BoltBox(QGroupBox):
+    """Bolts from the standard size table between two parts' holes: chosen by hand (two
+    hole faces) or for every pair of holes that line up (geometry.assembly.aligned_holes)."""
+
+    def __init__(self, panel: StepPanel) -> None:
+        super().__init__(tr("볼트 체결"))
+        self.panel = panel
+        self.app = panel.app
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            _hint(
+                tr(
+                    "구멍이 줄 맞은 곳은 아래 버튼 하나로 모두 체결됩니다. 구멍을 직접 고르려면 "
+                    "'구멍 고르기'를 켜고 두 부품의 구멍을 Ctrl+클릭으로 하나씩 고르세요."
+                )
+            )
+        )
+        form = QFormLayout()
+        self.size = QComboBox()
+        for name in bolt_sizes():
+            self.size.addItem(name, name)
+        self.grade = QComboBox()
+        for name in bolt_grades():
+            self.grade.addItem(name, name)
+        self.grade.setCurrentIndex(self.grade.findData("8.8"))
+        self.preload = UnitSpinBox()
+        self.preload.setRange(0, 1e7)
+        self.preload.setDecimals(0)
+        self.preload.setSuffix(" N")
+        self.auto = QCheckBox(tr("권장 체결력 자동"))
+        self.auto.setChecked(True)
+        for w in (self.size, self.grade):
+            w.currentIndexChanged.connect(self._update_preload)
+        self.auto.toggled.connect(self._update_preload)
+        form.addRow(tr("크기"), with_help(self.size, "bolt.size"))
+        form.addRow(tr("강도 등급"), with_help(self.grade, "bolt.grade"))
+        form.addRow(tr("체결력"), with_help(_row(self.preload, self.auto), "bolt.preload"))
+        layout.addLayout(form)
+        self.pick_btn = QPushButton(tr("구멍 고르기"))
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip(topic("bolt.pick").short)
+        self.pick_btn.toggled.connect(self._picking)
+        self.add_btn = QPushButton(tr("선택한 두 구멍을 볼트로 연결"))
+        self.add_btn.clicked.connect(self.add_bolt)
+        layout.addWidget(_row(with_help(self.pick_btn, "bolt.pick"), self.add_btn))
+        self.aligned_btn = QPushButton(tr("줄 맞은 구멍 모두 볼트로 연결"))
+        self.aligned_btn.clicked.connect(self.add_aligned)
+        layout.addWidget(with_help(self.aligned_btn, "assembly.aligned_bolts"))
+        self.list = QListWidget()
+        FaceHighlighter(
+            self.app,
+            self.list,
+            lambda row: [self.app.project.bolts[row].hole_a, self.app.project.bolts[row].hole_b],
+        )
+        self.list.setMaximumHeight(100)
+        layout.addWidget(self.list)
+        remove = QPushButton(tr("선택한 볼트 삭제"))
+        remove.clicked.connect(self.remove_bolt)
+        layout.addWidget(remove)
+        self._update_preload()
+
+    def _picking(self, on: bool) -> None:
+        """Bolt holes are faces: while this is on, clicks in the 3D view pick faces instead
+        of whole parts (step 1 otherwise works with parts)."""
+        self.app.viewer.pick_mode = "face" if on else "part"
+        self.update_selection([])
+        if on:
+            self.app.statusBar().showMessage(
+                tr("볼트를 넣을 두 구멍을 Ctrl+클릭으로 고르세요."), 8000
+            )
+
+    def stop_picking(self) -> None:
+        if self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+
+    def _update_preload(self) -> None:
+        self.preload.setEnabled(not self.auto.isChecked())
+        if self.auto.isChecked():
+            self.preload.setValue(
+                recommended_preload(self.size.currentData(), self.grade.currentData())
+            )
+
+    def hole_pair(self, refs: list[FaceRef]):
+        if len(refs) != 2 or refs[0].part_id == refs[1].part_id:
+            return None
+        try:
+            return [hole_axis(self.app.project, r) for r in refs]
+        except ConstraintError:
+            return None
+
+    def _bolt(self, a: FaceRef, b: FaceRef, size: str, preload: float) -> Bolt:
+        bolts = self.app.project.bolts
+        return Bolt(a, b, size, self.grade.currentData(), preload, tr("볼트 {n}", n=len(bolts) + 1))
+
+    def add_bolt(self) -> None:
+        refs = self.app.viewer.selection
+        if self.hole_pair(refs) is None:
+            self.app.warn(
+                tr(
+                    "서로 다른 두 부품의 구멍(원통면)을 하나씩, 모두 두 개 골라 주세요. "
+                    "Ctrl을 누른 채 클릭하면 여러 면을 고를 수 있습니다."
+                )
+            )
+            return
+        self.app.project.bolts.append(
+            self._bolt(refs[0], refs[1], self.size.currentData(), self.preload.value())
+        )
+        self.app.viewer.set_selection([])
+        self.stop_picking()
+        self.panel.changed.emit()
+        self.refresh()
+
+    def add_aligned(self) -> None:
+        """A bolt (sized to the hole) through every pair of holes that line up."""
+        pairs = aligned_holes(active_project(self.app.project))
+        if not pairs:
+            self.app.warn(
+                tr(
+                    "서로 다른 부품에서 같은 축으로 이어지는 구멍을 찾지 못했습니다. 3D 화면에서 "
+                    "부품을 끌어 구멍끼리 가까이 대면 축이 맞춰집니다."
+                )
+            )
+            return
+        for pair in pairs:
+            size = suggest_size(pair.diameter)
+            preload = (
+                recommended_preload(size, self.grade.currentData())
+                if self.auto.isChecked()
+                else self.preload.value()
+            )
+            self.app.project.bolts.append(self._bolt(pair.hole_a, pair.hole_b, size, preload))
+        self.panel.changed.emit()
+        self.refresh()
+        self.app.statusBar().showMessage(tr("볼트 {n}개를 넣었습니다.", n=len(pairs)))
+
+    def remove_bolt(self) -> None:
+        row = self.list.currentRow()
+        if row >= 0:
+            del self.app.project.bolts[row]
+            self.panel.changed.emit()
+            self.refresh()
+
+    def refresh(self) -> None:
+        self.list.clear()
+        for b in self.app.project.bolts if self.app.project else []:
+            self.list.addItem(
+                tr(
+                    "{name}: {size} {grade}, 체결력 {preload:,.0f} N — {faces}",
+                    name=b.name,
+                    size=b.size,
+                    grade=b.grade,
+                    preload=b.preload,
+                    faces=self.panel.describe_faces([b.hole_a, b.hole_b]),
+                )
+            )
+
+    def update_selection(self, refs: list[FaceRef]) -> None:
+        holes = self.hole_pair(refs)
+        self.add_btn.setEnabled(holes is not None)
+        if holes is not None:
+            # suggest the bolt that fits the smaller hole
+            name = suggest_size(min(d for _, _, d in holes))
+            self.size.setCurrentIndex(self.size.findData(name))
+
+
 class OpenStep(StepPanel):
     def __init__(self, app: MainWindow) -> None:
-        super().__init__(app, tr("1. 모델 열기"), "step.open")
+        super().__init__(app, tr("1. 모델·조립"), "step.open")
         open_btn = _primary(QPushButton(tr("파일 열기…")))
         open_btn.clicked.connect(app.open_file)
-        self.add(with_help(open_btn, "step.open"))
+        self.add_part_btn = QPushButton(tr("부품 추가…"))
+        self.add_part_btn.clicked.connect(app.add_part_file)
+        self.shape_btn = QPushButton(tr("기본 도형…"))
+        self.shape_btn.clicked.connect(self._add_shape)
+        self.add(
+            _row(
+                with_help(open_btn, "step.open"),
+                with_help(self.add_part_btn, "assembly.add"),
+                with_help(self.shape_btn, "assembly.shape"),
+            )
+        )
         cad_help = QPushButton(tr("SolidWorks·Inventor·CATIA 파일은?"))
         cad_help.setFlat(True)
         cad_help.clicked.connect(lambda: HelpDialog("file.export_step", self.window()).exec())
@@ -271,9 +476,14 @@ class OpenStep(StepPanel):
         self.add(with_help(_section(tr("부품")), "view.parts"))
         self.parts = QListWidget()
         self.parts.itemChanged.connect(self._toggled)
+        self.parts.currentRowChanged.connect(self._part_row)
         self.parts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.parts.customContextMenuRequested.connect(self._parts_menu)
         self.add(self.parts, 1)
+
+        self._build_assembly_box()
+        self._build_floor_box()
+        self._build_wall_box()
 
         self.conn_box = QGroupBox(tr("부품 사이 연결"))
         conn = QVBoxLayout(self.conn_box)
@@ -314,10 +524,344 @@ class OpenStep(StepPanel):
         remove.clicked.connect(self._remove_connection)
         conn.addWidget(remove)
         self.add(self.conn_box)
+        self.bolt_box = BoltBox(self)
+        self.add(with_help(self.bolt_box, "bolt.joint"))
+
+    # --- assembly ----------------------------------------------------------------------
+
+    def _build_assembly_box(self) -> None:
+        self.assembly_box = QGroupBox(tr("조립 — 부품 위치 맞추기"))
+        layout = QVBoxLayout(self.assembly_box)
+        layout.addWidget(
+            _hint(
+                tr(
+                    "3D 화면에서 부품을 클릭하면 빨강·초록·파랑 화살표와 고리(X·Y·Z)가 "
+                    "나옵니다. 화살표를 끌면 그 방향으로, 고리를 끌면 그 축으로 돌고, 부품을 "
+                    "끌면 바닥과 나란히(Shift: 위아래로) 움직입니다. 다른 부품·바닥·벽 가까이 "
+                    "가면 맞춰 붙고, 부품끼리는 겹치지 않고 닿은 곳에서 멈춥니다. 파일을 3D "
+                    "화면에 끌어다 놓으면 그 자리에 부품이 추가됩니다."
+                )
+            )
+        )
+        self.snap = QCheckBox(tr("스냅 (면·구멍·바닥·벽에 맞춰 붙기)"))
+        self.snap.setChecked(True)
+        self.snap.toggled.connect(lambda on: setattr(self.app.viewer, "snapping", on))
+        self.no_overlap = QCheckBox(tr("부품끼리 겹치지 않게"))
+        self.no_overlap.setChecked(True)
+        self.no_overlap.toggled.connect(lambda on: setattr(self.app.viewer, "collisions", on))
+        layout.addWidget(
+            _row(
+                with_help(self.snap, "assembly.snap"),
+                with_help(self.no_overlap, "assembly.no_overlap"),
+            )
+        )
+        self.drop_btn = QPushButton(tr("아래로 내려놓기"))
+        self.drop_btn.clicked.connect(self._drop)
+        layout.addWidget(with_help(self.drop_btn, "assembly.drop"))
+        self.move_spins = []
+        move_row = []
+        for axis in "XYZ":
+            spin = UnitSpinBox()
+            spin.setRange(-99_999, 99_999)
+            spin.setDecimals(1)
+            spin.setToolTip(tr("{axis} 방향으로 옮길 거리", axis=axis))
+            self.move_spins.append(spin)
+            move_row += [QLabel(axis), spin]
+        layout.addWidget(with_help(_row(*move_row), "assembly.move"))
+        move = QPushButton(tr("옮기기"))
+        move.clicked.connect(self._move)
+        reset = QPushButton(tr("처음 위치"))
+        reset.clicked.connect(self._reset_placement)
+        layout.addWidget(_row(move, reset))
+        turns = []
+        for i, axis in enumerate("XYZ"):
+            b = QPushButton(tr("{axis}축 90°", axis=axis))
+            b.clicked.connect(lambda _=False, a=i: self._turn(a))
+            turns.append(b)
+        layout.addWidget(with_help(_row(*turns), "assembly.turn"))
+        self.target_label = _hint("")
+        layout.addWidget(self.target_label)
+        self.add(self.assembly_box)
+
+    def _build_floor_box(self) -> None:
+        self.floor_box = QGroupBox(tr("바닥"))
+        form = QFormLayout(self.floor_box)
+        self.floor_on = QCheckBox(tr("바닥 위에 놓기 (닿은 곳을 바닥이 받침)"))
+        self.floor_on.toggled.connect(self._floor_toggled)
+        form.addRow(with_help(self.floor_on, "assembly.floor"))
+        self.floor_height = UnitSpinBox()
+        self.floor_height.setRange(-99_999, 99_999)
+        self.floor_height.setDecimals(2)
+        self.floor_height.editingFinished.connect(self._floor_changed)
+        form.addRow(tr("높이 (Z)"), self.floor_height)
+        lowest = QPushButton(tr("가장 낮은 점에 맞추기"))
+        lowest.clicked.connect(self._floor_to_lowest)
+        form.addRow(lowest)
+        self.floor_friction = UnitSpinBox()
+        self.floor_friction.setRange(0.0, 2.0)
+        self.floor_friction.setSingleStep(0.05)
+        self.floor_friction.setDecimals(2)
+        self.floor_friction.editingFinished.connect(self._floor_changed)
+        form.addRow(tr("마찰계수 μ"), with_help(self.floor_friction, "assembly.floor_friction"))
+        self.add(self.floor_box)
+
+    def _build_wall_box(self) -> None:
+        self.wall_box = QGroupBox(tr("벽"))
+        layout = QVBoxLayout(self.wall_box)
+        layout.addWidget(
+            _hint(
+                tr(
+                    "부품 바로 옆에 벽을 세웁니다. '기댐'은 누르면 받치고 떨어지면 놓아 주며, "
+                    "'붙임'은 볼트·앵커로 벽에 고정한 것처럼 닿은 면을 붙잡습니다."
+                )
+            )
+        )
+        self.wall_side = QComboBox()
+        for label, axis, side in WALL_SIDES:
+            self.wall_side.addItem(tr(label), (axis, side))
+        add = QPushButton(tr("벽 세우기"))
+        add.clicked.connect(self._add_wall)
+        layout.addWidget(with_help(_row(self.wall_side, add), "assembly.wall"))
+        self.walls = QListWidget()
+        self.walls.setMaximumHeight(80)
+        self.walls.currentRowChanged.connect(self._wall_selected)
+        layout.addWidget(self.walls)
+        form = QFormLayout()
+        self.wall_mode = QComboBox()
+        self.wall_mode.addItem(tr("기댐 (누르면 받침, 떨어지면 놓음)"), False)
+        self.wall_mode.addItem(tr("붙임 (볼트·앵커로 고정)"), True)
+        self.wall_mode.activated.connect(self._wall_edited)
+        form.addRow(tr("부착"), with_help(self.wall_mode, "assembly.wall_mode"))
+        self.wall_position = UnitSpinBox()
+        self.wall_position.setRange(-99_999, 99_999)
+        self.wall_position.setDecimals(2)
+        self.wall_position.editingFinished.connect(self._wall_edited)
+        form.addRow(tr("위치"), self.wall_position)
+        self.wall_friction = UnitSpinBox()
+        self.wall_friction.setRange(0.0, 2.0)
+        self.wall_friction.setSingleStep(0.05)
+        self.wall_friction.setDecimals(2)
+        self.wall_friction.editingFinished.connect(self._wall_edited)
+        form.addRow(tr("마찰계수 μ"), self.wall_friction)
+        layout.addLayout(form)
+        remove = QPushButton(tr("선택한 벽 삭제"))
+        remove.clicked.connect(self._remove_wall)
+        layout.addWidget(remove)
+        self.add(self.wall_box)
+
+    def _add_wall(self) -> None:
+        project = self.app.project
+        if project is None:
+            return
+        axis, side = self.wall_side.currentData()
+        project.walls.append(default_wall(project, axis, side))
+        self.app.floor_changed()
+        self.walls.setCurrentRow(len(project.walls) - 1)
+
+    def _wall_selected(self) -> None:
+        row = self.walls.currentRow()
+        project = self.app.project
+        wall = project.walls[row] if project is not None and 0 <= row < len(project.walls) else None
+        for w in (self.wall_mode, self.wall_position, self.wall_friction):
+            w.setEnabled(wall is not None)
+            w.blockSignals(True)
+        if wall is not None:
+            length = quantity(system_of(project), "length")
+            self.wall_mode.setCurrentIndex(self.wall_mode.findData(wall.attached))
+            self.wall_position.setSuffix(f" {length.unit}")
+            self.wall_position.setValue(length.show(wall.position))
+            self.wall_friction.setValue(wall.friction)
+            self.wall_friction.setEnabled(not wall.attached)
+        for w in (self.wall_mode, self.wall_position, self.wall_friction):
+            w.blockSignals(False)
+
+    def _wall_edited(self) -> None:
+        project = self.app.project
+        row = self.walls.currentRow()
+        if project is None or not 0 <= row < len(project.walls):
+            return
+        wall = project.walls[row]
+        length = quantity(system_of(project), "length")
+        new = Wall(
+            wall.axis,
+            length.parse(self.wall_position.value()),
+            wall.side,
+            bool(self.wall_mode.currentData()),
+            float(self.wall_friction.value()),
+        )
+        if new == wall:
+            return
+        project.walls[row] = new
+        self.app.floor_changed()
+        self.walls.setCurrentRow(row)
+
+    def _remove_wall(self) -> None:
+        project = self.app.project
+        row = self.walls.currentRow()
+        if project is None or not 0 <= row < len(project.walls):
+            return
+        del project.walls[row]
+        self.app.floor_changed()
+
+    def _add_shape(self) -> None:
+        from kstruct.ui.primitive_dialog import PrimitiveDialog
+
+        dialog = PrimitiveDialog(self.app, self.window())
+        if dialog.exec():
+            self.app.add_primitive(*dialog.values())
+
+    def _part_row(self, row: int) -> None:
+        """A part chosen in the list is the part the assembly tools move (shown in 3D)."""
+        project = self.app.project
+        if project is None or not 0 <= row < len(project.parts):
+            return
+        if self.app.viewer.pick_mode == "part":
+            self.app.viewer.select_parts([project.parts[row].id])
+        self.update_parts(self.app.viewer.selected_parts)
+
+    def update_parts(self, ids: list[int]) -> None:
+        """Parts picked in the 3D view: the first is the one the tools move."""
+        project = self.app.project
+        if project is not None and ids:
+            row = next((i for i, p in enumerate(project.parts) if p.id == ids[0]), -1)
+            if row >= 0 and row != self.parts.currentRow():
+                self.parts.blockSignals(True)
+                self.parts.setCurrentRow(row)
+                self.parts.blockSignals(False)
+        part = self._target_part()
+        self.target_label.setText(
+            tr("움직일 부품: {name}", name=tr_data(part.name)) if part is not None else ""
+        )
+
+    def _target_part(self):
+        """The part to move: the part picked in 3D, else the part chosen in the list."""
+        project = self.app.project
+        if project is None:
+            return None
+        picked = self.app.viewer.selected_parts
+        if picked:
+            return project.part(picked[0])
+        refs = self.app.viewer.selection
+        if refs:
+            return project.part(refs[0].part_id)
+        item = self.parts.currentItem()
+        return project.part(item.data(Qt.ItemDataRole.UserRole)) if item is not None else None
+
+    def _need_part(self):
+        part = self._target_part()
+        if part is None:
+            self.app.warn(tr("움직일 부품을 목록에서 고르거나 3D 화면에서 그 부품을 클릭하세요."))
+        return part
+
+    def _move(self) -> None:
+        part = self._need_part()
+        if part is None:
+            return
+        length = quantity(system_of(self.app.project), "length")
+        d = [length.parse(s.value()) for s in self.move_spins]
+        if not any(d):
+            self.app.warn(tr("옮길 거리를 X·Y·Z 중 하나 이상 입력하세요."))
+            return
+        if self.no_overlap.isChecked():
+            from kstruct.geometry.collide import body, limit
+            from kstruct.geometry.snap import support_planes
+
+            project = self.app.project
+            moving = body(part.shape)
+            others = [body(p.shape) for p in project.parts if p.id != part.id and p.visible]
+            gap = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
+            wanted = np.array(d, dtype=float)
+            d = limit(moving, others, np.zeros(3), wanted, gap, support_planes(project))
+            if np.linalg.norm(d - wanted) > 10 * gap:
+                self.app.statusBar().showMessage(
+                    tr("다른 부품이나 바닥·벽에 닿아 그 앞까지만 옮겼습니다 (서로 겹칠 수 없음)."),
+                    8000,
+                )
+            if not np.any(np.abs(d) > gap):
+                return
+        self.app.move_part(part.id, translation(d))
+
+    def _turn(self, axis: int) -> None:
+        part = self._need_part()
+        if part is None:
+            return
+        lo, hi = bounds([part.shape])
+        direction = np.eye(3)[axis]
+        turn = rotation(direction, np.pi / 2, 0.5 * (lo + hi))
+        if self.no_overlap.isChecked():
+            from kstruct.geometry.collide import overlapping
+
+            before = part.placement
+            move_part(part, turn)
+            hit = overlapping(self.app.project, part.id)
+            set_placement(part, before)
+            if hit:
+                names = ", ".join(tr_data(self.app.project.part(i).name) for i in hit)
+                self.app.warn(
+                    tr(
+                        "돌리면 다른 부품과 겹칩니다: {names}. 부품을 먼저 떨어뜨려 놓고 돌리세요.",
+                        names=names,
+                    )
+                )
+                return
+        self.app.move_part(part.id, turn)
+
+    def _reset_placement(self) -> None:
+        part = self._need_part()
+        if part is None:
+            return
+        self.app.move_part(part.id, np.linalg.inv(matrix(part.placement)))
+
+    def _drop(self) -> None:
+        part = self._need_part()
+        if part is None:
+            return
+        distance = drop_distance(self.app.project, part.id)
+        if distance is None:
+            self.app.warn(
+                tr(
+                    "이 부품 아래에는 받쳐 줄 부품이나 바닥이 없습니다. 바닥을 켜거나 부품을 옮기세요."
+                )
+            )
+            return
+        if distance <= 0:
+            self.app.statusBar().showMessage(tr("이미 아래 부품이나 바닥에 닿아 있습니다."))
+            return
+        self.app.move_part(part.id, translation([0.0, 0.0, -distance]))
+
+    def _floor_toggled(self, on: bool) -> None:
+        project = self.app.project
+        if project is None or on == (project.floor is not None):
+            return
+        project.floor = default_floor(project) if on else None
+        self.app.floor_changed()
+
+    def _floor_changed(self) -> None:
+        project = self.app.project
+        if project is None or project.floor is None:
+            return
+        length = quantity(system_of(project), "length")
+        height = length.parse(self.floor_height.value())
+        friction = float(self.floor_friction.value())
+        if (height, friction) == (project.floor.height, project.floor.friction):
+            return
+        project.floor = Floor(height, friction)
+        self.app.floor_changed()
+
+    def _floor_to_lowest(self) -> None:
+        project = self.app.project
+        if project is None:
+            return
+        friction = project.floor.friction if project.floor is not None else Floor().friction
+        project.floor = Floor(lowest_point(project), friction)
+        self.app.floor_changed()
+
+    # --- refresh -----------------------------------------------------------------------
 
     def refresh(self) -> None:
         project = self.app.project
         self.parts.blockSignals(True)
+        current = self.parts.currentRow()
         self.parts.clear()
         for part in project.parts if project else []:
             item = QListWidgetItem(
@@ -327,8 +871,40 @@ class OpenStep(StepPanel):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if part.visible else Qt.CheckState.Unchecked)
             self.parts.addItem(item)
+        if project and project.parts:
+            self.parts.setCurrentRow(min(max(current, 0), len(project.parts) - 1))
         self.parts.blockSignals(False)
-        self.conn_box.setVisible(bool(project and len(project.parts) > 1))
+        self.add_part_btn.setEnabled(project is not None)
+        self.assembly_box.setVisible(project is not None)
+        self.floor_box.setVisible(project is not None)
+        self.wall_box.setVisible(project is not None)
+        wall_row = self.walls.currentRow()
+        self.walls.blockSignals(True)
+        self.walls.clear()
+        for i in range(len(project.walls) if project else 0):
+            self.walls.addItem(describe_wall(project, i))
+        self.walls.blockSignals(False)
+        if project and project.walls:
+            self.walls.setCurrentRow(min(max(wall_row, 0), len(project.walls) - 1))
+        self._wall_selected()
+        if project is not None:
+            length = quantity(system_of(project), "length")
+            for spin in (*self.move_spins, self.floor_height):
+                spin.setSuffix(f" {length.unit}")
+            floor = project.floor
+            for w in (self.floor_on, self.floor_height, self.floor_friction):
+                w.blockSignals(True)
+            self.floor_on.setChecked(floor is not None)
+            self.floor_height.setEnabled(floor is not None)
+            self.floor_friction.setEnabled(floor is not None)
+            if floor is not None:
+                self.floor_height.setValue(length.show(floor.height))
+                self.floor_friction.setValue(floor.friction)
+            for w in (self.floor_on, self.floor_height, self.floor_friction):
+                w.blockSignals(False)
+        multi = bool(project and len(project.parts) > 1)
+        self.conn_box.setVisible(multi)
+        self.bolt_box.setVisible(multi)
         row = self.connections.currentRow()
         self.connections.blockSignals(True)
         self.connections.clear()
@@ -338,6 +914,12 @@ class OpenStep(StepPanel):
         if project and project.connections:
             self.connections.setCurrentRow(min(max(row, 0), len(project.connections) - 1))
         self._connection_selected()
+        self.bolt_box.refresh()
+        self.update_selection(self.app.viewer.selection if project else [])
+
+    def update_selection(self, refs: list[FaceRef]) -> None:
+        self.update_parts(self.app.viewer.selected_parts)
+        self.bolt_box.update_selection(refs)
 
     def _connection_selected(self) -> None:
         row = self.connections.currentRow()
@@ -354,7 +936,19 @@ class OpenStep(StepPanel):
         row = self.connections.currentRow()
         if row < 0:
             return
-        self.app.project.connections[row].kind = self.conn_kind.currentData()
+        connection = self.app.project.connections[row]
+        connection.kind = self.conn_kind.currentData()
+        if connection.kind == ConnectionKind.CONTACT:
+            if connection.friction == 0:
+                connection.friction = DEFAULT_FRICTION  # resting parts hold by friction
+            if self.app.ensure_gravity():
+                self.app.statusBar().showMessage(
+                    tr(
+                        "얹힌 부품은 무게로 눌려 붙어 있으므로 모든 하중 케이스에 자중(중력 −Z)을 "
+                        "넣었습니다."
+                    ),
+                    10000,
+                )
         self.changed.emit()
         self.refresh()
 
@@ -384,11 +978,15 @@ class OpenStep(StepPanel):
             self.refresh()
 
     def delete_selected(self) -> None:
-        self._remove_connection()
+        # the bolt list when it has the keyboard focus, else the connection list
+        if self.bolt_box.list.hasFocus():
+            self.bolt_box.remove_bolt()
+        else:
+            self._remove_connection()
 
     def _parts_menu(self, pos) -> None:
         """Right-click on the part list: the 3D view's show / hide commands (screen only;
-        the check box is what takes a part out of the analysis)."""
+        the check box is what takes a part out of the analysis), and removing a part."""
         item = self.parts.itemAt(pos)
         if item is None:
             return
@@ -399,7 +997,21 @@ class OpenStep(StepPanel):
         menu.addAction(tr("이 부품 숨기기 (화면에서만)"), lambda: viewer.hide_part_view(pid))
         menu.addAction(tr("반투명 (클릭이 통과)"), lambda: viewer.set_part_translucent(pid, True))
         menu.addAction(tr("모든 부품 다시 보이기"), viewer.show_all_parts)
+        menu.addSeparator()
+        menu.addAction(tr("아래로 내려놓기"), lambda: self._drop_part(pid))
+        if len(self.app.project.parts) > 1:
+            menu.addAction(tr("이 부품 삭제"), lambda: self.app.remove_part(pid))
         menu.exec(self.parts.viewport().mapToGlobal(pos))
+
+    def _drop_part(self, pid: int) -> None:
+        self.app.viewer.set_selection([])
+        row = next(
+            i
+            for i in range(self.parts.count())
+            if self.parts.item(i).data(Qt.ItemDataRole.UserRole) == pid
+        )
+        self.parts.setCurrentRow(row)
+        self._drop()
 
 
 # --- 2. material --------------------------------------------------------------------
@@ -436,6 +1048,13 @@ class MaterialStep(StepPanel):
         self.apply_all = QPushButton(tr("모든 부품에 같은 재료 적용"))
         self.apply_all.clicked.connect(self._apply_all)
         self.add(self.apply_all)
+        self.use_mass = QCheckBox(tr("무게 직접 입력"))
+        self.use_mass.toggled.connect(self._mass_toggled)
+        self.mass = UnitSpinBox()
+        self.mass.setRange(0.0, 1e7)
+        self.mass.setDecimals(2)
+        self.mass.editingFinished.connect(self._mass_edited)
+        self.add(with_help(_row(self.use_mass, self.mass), "part.mass"))
         custom = QHBoxLayout()
         self.custom_add = QPushButton(tr("사용자 재료 추가…"))
         self.custom_add.clicked.connect(lambda: self._edit_custom(new=True))
@@ -552,11 +1171,52 @@ class MaterialStep(StepPanel):
         row = self.parts.currentRow()
         return self.app.project.parts[row] if row >= 0 else None
 
+    def _show_mass(self, part) -> None:
+        """The part's mass: entered by hand, or density x volume shown greyed out."""
+        mass_unit = quantity(system_of(self.app.project), "mass")
+        m = self._materials().get(part.material_id)
+        for w in (self.use_mass, self.mass):
+            w.blockSignals(True)
+        self.mass.setSuffix(f" {mass_unit.unit}")
+        self.use_mass.setChecked(part.mass is not None)
+        self.mass.setEnabled(part.mass is not None)
+        if part.mass is not None:
+            self.mass.setValue(mass_unit.show(part.mass))
+        elif m is not None:
+            self.mass.setValue(mass_unit.show(m.density * volume(part.shape) * 1e3))  # t -> kg
+        else:
+            self.mass.setValue(0.0)
+        for w in (self.use_mass, self.mass):
+            w.blockSignals(False)
+
+    def _mass_toggled(self, on: bool) -> None:
+        part = self._current_part()
+        if part is None:
+            return
+        part.mass = (
+            quantity(system_of(self.app.project), "mass").parse(self.mass.value()) if on else None
+        )
+        if part.mass is not None and part.mass <= 0:
+            part.mass = None
+        self.changed.emit()
+        self._show_mass(part)
+
+    def _mass_edited(self) -> None:
+        part = self._current_part()
+        if part is None or not self.use_mass.isChecked():
+            return
+        mass = quantity(system_of(self.app.project), "mass").parse(self.mass.value())
+        new = mass if mass > 0 else None
+        if new != part.mass:
+            part.mass = new
+            self.changed.emit()
+
     def _show_part(self) -> None:
         part = self._current_part()
         if part is None:
             return
         self.material.setCurrentIndex(max(0, self.material.findData(part.material_id)))
+        self._show_mass(part)
         m = self._materials().get(part.material_id)
         if m is None:
             self.props.setText("")
@@ -700,7 +1360,7 @@ class FixtureStep(_FaceListStep):
         self.add(with_help(self.symmetry_btn, "fixture.symmetry"))
         self.add(_template_row(app))
         self.finish_layout()
-        self._build_bolt_box()
+        self.add(_hint(tr("볼트 체결은 1단계(모델·조립)에서 합니다.")))
         self._kind_changed()
 
     def _add_symmetry(self) -> None:
@@ -782,122 +1442,9 @@ class FixtureStep(_FaceListStep):
             spin.setSuffix(f" {length.unit}")
         self.stiffness.setSuffix(f" {stiffness.unit}")
 
-    # --- bolts ---------------------------------------------------------------------
-
-    def _build_bolt_box(self) -> None:
-        box = QGroupBox(tr("볼트 체결"))
-        layout = QVBoxLayout(box)
-        layout.addWidget(
-            _hint(tr("두 부품의 구멍 면을 Ctrl+클릭으로 하나씩 고른 뒤 볼트를 추가하세요."))
-        )
-        form = QFormLayout()
-        self.bolt_size = QComboBox()
-        for name in bolt_sizes():
-            self.bolt_size.addItem(name, name)
-        self.bolt_grade = QComboBox()
-        for name in bolt_grades():
-            self.bolt_grade.addItem(name, name)
-        self.bolt_grade.setCurrentIndex(self.bolt_grade.findData("8.8"))
-        self.bolt_preload = UnitSpinBox()
-        self.bolt_preload.setRange(0, 1e7)
-        self.bolt_preload.setDecimals(0)
-        self.bolt_preload.setSuffix(" N")
-        self.bolt_auto = QCheckBox(tr("권장 체결력 자동"))
-        self.bolt_auto.setChecked(True)
-        for w in (self.bolt_size, self.bolt_grade):
-            w.currentIndexChanged.connect(self._update_preload)
-        self.bolt_auto.toggled.connect(self._update_preload)
-        form.addRow(tr("크기"), with_help(self.bolt_size, "bolt.size"))
-        form.addRow(tr("강도 등급"), with_help(self.bolt_grade, "bolt.grade"))
-        form.addRow(
-            tr("체결력"), with_help(_row(self.bolt_preload, self.bolt_auto), "bolt.preload")
-        )
-        layout.addLayout(form)
-        self.bolt_add = QPushButton(tr("선택한 두 구멍을 볼트로 연결"))
-        self.bolt_add.clicked.connect(self._add_bolt)
-        layout.addWidget(self.bolt_add)
-        self.bolt_list = QListWidget()
-        FaceHighlighter(
-            self.app,
-            self.bolt_list,
-            lambda row: [self.app.project.bolts[row].hole_a, self.app.project.bolts[row].hole_b],
-        )
-        self.bolt_list.setMaximumHeight(100)
-        layout.addWidget(self.bolt_list)
-        remove = QPushButton(tr("선택한 볼트 삭제"))
-        remove.clicked.connect(self._remove_bolt)
-        layout.addWidget(remove)
-        self.add(with_help(box, "bolt.joint"))
-        self._update_preload()
-
-    def _update_preload(self) -> None:
-        self.bolt_preload.setEnabled(not self.bolt_auto.isChecked())
-        if self.bolt_auto.isChecked():
-            self.bolt_preload.setValue(
-                recommended_preload(self.bolt_size.currentData(), self.bolt_grade.currentData())
-            )
-
-    def _hole_pair(self, refs: list[FaceRef]):
-        if len(refs) != 2 or refs[0].part_id == refs[1].part_id:
-            return None
-        project = self.app.project
-        try:
-            holes = [hole_axis(project, r) for r in refs]
-        except ConstraintError:
-            return None
-        return holes
-
-    def _add_bolt(self) -> None:
-        refs = self.app.viewer.selection
-        if self._hole_pair(refs) is None:
-            self.app.warn(
-                tr(
-                    "서로 다른 두 부품의 구멍(원통면)을 하나씩, 모두 두 개 골라 주세요. "
-                    "Ctrl을 누른 채 클릭하면 여러 면을 고를 수 있습니다."
-                )
-            )
-            return
-        bolts = self.app.project.bolts
-        bolts.append(
-            Bolt(
-                refs[0],
-                refs[1],
-                self.bolt_size.currentData(),
-                self.bolt_grade.currentData(),
-                self.bolt_preload.value(),
-                tr("볼트 {n}", n=len(bolts) + 1),
-            )
-        )
-        self.app.viewer.set_selection([])
-        self.changed.emit()
-        self.refresh()
-
-    def _remove_bolt(self) -> None:
-        row = self.bolt_list.currentRow()
-        if row >= 0:
-            del self.app.project.bolts[row]
-            self.changed.emit()
-            self.refresh()
-
-    def delete_selected(self) -> None:
-        # the bolt list when it has the keyboard focus, else the fixture list
-        (self._remove_bolt if self.bolt_list.hasFocus() else self._remove)()
-
     def refresh(self) -> None:
         super().refresh()
         self._update_units()
-        self.bolt_list.clear()
-        for b in self.app.project.bolts:
-            self.bolt_list.addItem(
-                tr(
-                    "{name}: {size} {grade}, 체결력 {preload:,.0f} N — {faces}",
-                    name=b.name,
-                    size=b.size,
-                    grade=b.grade,
-                    preload=b.preload,
-                    faces=self.describe_faces([b.hole_a, b.hole_b]),
-                )
-            )
 
     def entries(self) -> list:
         return self.app.project.fixtures
@@ -908,13 +1455,6 @@ class FixtureStep(_FaceListStep):
     def update_selection(self, refs: list[FaceRef]) -> None:
         super().update_selection(refs)
         self.add_btn.setEnabled(bool(refs))
-        holes = self._hole_pair(refs) if hasattr(self, "bolt_add") else None
-        if hasattr(self, "bolt_add"):
-            self.bolt_add.setEnabled(holes is not None)
-        if holes is not None:
-            # suggest the bolt that fits the smaller hole
-            name = suggest_size(min(d for _, _, d in holes))
-            self.bolt_size.setCurrentIndex(self.bolt_size.findData(name))
 
     def _add(self) -> None:
         refs = self.app.viewer.selection

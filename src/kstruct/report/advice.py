@@ -39,6 +39,10 @@ def linear_in_loads(project: Project, result) -> bool:
         return False
     if any(c.kind == ConnectionKind.CONTACT for c in project.connections):
         return False
+    if getattr(result, "floor", None) is not None:  # resting on the floor is a contact
+        return False
+    if any(w is not None for w in getattr(result, "walls", None) or []):  # leaning on a wall
+        return False
     if any(b.preload for b in project.bolts):
         return False
     if any(ld.kind in THERMAL_LOADS or ld.kind == LoadKind.TEMPERATURE for ld in project.loads):

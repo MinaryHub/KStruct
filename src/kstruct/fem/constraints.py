@@ -43,6 +43,9 @@ class Constraints:
     values: np.ndarray | None = None
     # elastic supports: (fixture index, stiffness matrix 3N x 3N) per support
     springs: list[tuple[int, sp.csr_matrix]] = field(default_factory=list)
+    # DOFs the floor holds in a linear analysis (contacts_as_bonded)
+    floor_dofs: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    wall_dofs: dict = field(default_factory=dict)  # {wall index: DOFs an attached wall holds}
 
     def prescribed(self) -> np.ndarray:
         """(3N,) displacement imposed on the fixed DOFs (all zero without DISPLACEMENT)."""
@@ -228,12 +231,23 @@ def _surface_kind(project: Project, ref: FaceRef) -> BRepAdaptor_Surface:
 def build_constraints(
     project: Project, mesh: FEMesh, contacts_as_bonded: bool = True
 ) -> Constraints:
-    """Fixtures and connections. Contact connections are linear (bonded) unless the caller
-    handles them itself (`contacts_as_bonded=False`, static analysis)."""
+    """Fixtures, connections and the floor. Contact connections and the floor are linear
+    (bonded; the floor holds the nodes touching it) unless the caller handles them itself
+    (`contacts_as_bonded=False`, static analysis)."""
+    from kstruct.fem.floor import attached_dofs, floor_held_dofs, planes, touches_floor
+
     if not project.fixtures:
-        raise ConstraintError(
-            tr("고정이 하나도 없습니다. 부품이 공중에 떠 있어 해석할 수 없습니다.")
-        )
+        if not planes(project):
+            raise ConstraintError(
+                tr("고정이 하나도 없습니다. 부품이 공중에 떠 있어 해석할 수 없습니다.")
+            )
+        if not touches_floor(project, mesh):  # raises when a part goes through a plane
+            raise ConstraintError(
+                tr(
+                    "고정이 없고 바닥이나 벽에 닿은 부품도 없습니다. 1단계에서 부품을 바닥에 "
+                    "내려놓거나 벽에 붙이거나 고정을 추가하세요."
+                )
+            )
     c = Constraints(fixed=np.zeros(mesh.n_nodes * 3, dtype=bool))
 
     for fixture in project.fixtures:
@@ -308,6 +322,13 @@ def build_constraints(
         if connection.kind == ConnectionKind.CONTACT and not contacts_as_bonded:
             continue
         add_bonded(c, mesh, connection)
+    c.wall_dofs = attached_dofs(project, mesh)  # walls the parts are fastened to
+    for dofs in c.wall_dofs.values():
+        c.fixed[dofs] = True  # not a fixture: the wall's reaction is reported on its own
+    if contacts_as_bonded:
+        held = floor_held_dofs(project, mesh)
+        c.fixed[held] = True  # not a fixture: no reaction entry of its own
+        c.floor_dofs = held
     return c
 
 

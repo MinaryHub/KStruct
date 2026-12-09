@@ -71,6 +71,51 @@ def describe_fixture(project: Project, fx: Fixture, faces: FaceNamer | None = No
     return f"{tr(FIXTURE_NAMES[fx.kind])}{detail}: {faces(fx.faces)}"
 
 
+def describe_floor(project: Project) -> str | None:
+    """The floor as a support (None without a floor)."""
+    if project.floor is None:
+        return None
+    return tr(
+        "바닥 (닿은 곳을 받침, 들리면 떨어짐): 높이 Z {height}, 마찰계수 μ={mu:g}",
+        height=fmt(system_of(project), "length", project.floor.height, ".4g"),
+        mu=project.floor.friction,
+    )
+
+
+def describe_wall(project: Project, index: int) -> str:
+    """A wall as a support: where it stands, and whether the parts lean on it or are
+    fastened to it."""
+    w = project.walls[index]
+    axis = "XY"[w.axis]
+    where = fmt(system_of(project), "length", w.position, ".4g")
+    face = f"{'+' if w.side >= 0 else '-'}{axis}"
+    if w.attached:
+        return tr(
+            "벽 {n} (붙임: 닿은 면을 고정): {axis} = {where}, {face} 쪽을 향함",
+            n=index + 1,
+            axis=axis,
+            where=where,
+            face=face,
+        )
+    return tr(
+        "벽 {n} (기댐: 누르면 받침, 떨어지면 놓음): {axis} = {where}, {face} 쪽을 향함, "
+        "마찰계수 μ={mu:g}",
+        n=index + 1,
+        axis=axis,
+        where=where,
+        face=face,
+        mu=w.friction,
+    )
+
+
+def supports(project: Project) -> list[str]:
+    """Every support in words: the fixtures, then the floor and the walls."""
+    out = [describe_fixture(project, f) for f in project.fixtures]
+    floor = describe_floor(project)
+    walls = [describe_wall(project, i) for i in range(len(getattr(project, "walls", [])))]
+    return out + ([floor] if floor else []) + walls
+
+
 def describe_connection(project: Project, c: Connection, faces: FaceNamer | None = None) -> str:
     faces = faces or plain_faces(project)
     a, b = faces(c.faces_a), faces(c.faces_b)

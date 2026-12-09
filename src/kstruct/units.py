@@ -34,6 +34,7 @@ SI = {
     "torque": Quantity("N·m", 1e-3),  # internal N·mm
     "speed": Quantity("rpm", 60.0 / (2 * 3.141592653589793)),  # internal rad/s
     "stiffness": Quantity("N/mm", 1.0),
+    "mass": Quantity("kg", 1.0),  # internal kg (Part.mass)
 }
 US = {
     "length": Quantity("in", 1 / MM_PER_IN),
@@ -45,6 +46,7 @@ US = {
     "torque": Quantity("lbf·in", 1 / (N_PER_LBF * MM_PER_IN)),
     "speed": Quantity("rpm", 60.0 / (2 * 3.141592653589793)),
     "stiffness": Quantity("lbf/in", MM_PER_IN / N_PER_LBF),
+    "mass": Quantity("lb", 1 / 0.45359237),
 }
 SYSTEMS = {"SI": SI, "US": US}
 

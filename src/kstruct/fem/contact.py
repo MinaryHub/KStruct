@@ -156,6 +156,27 @@ class ContactSet:
         """(P, 2) relative tangential displacement of the slave against the master."""
         return np.einsum("pki,pi->pk", self.tcoefs, u[self.dofs])
 
+    def force(self, u: np.ndarray, alpha: float, alpha_t: float) -> np.ndarray:
+        """(n_dof,) the forces the closed pairs put on the parts: the normal springs and
+        the friction (the tangential springs, or mu N along the slide when gross). The
+        residual K u - f carries the same forces, but where two sets share a node (a
+        part in the corner between the floor and a wall) only this tells them apart."""
+        out = np.zeros(len(u))
+        act = self.active
+        if not act.any():
+            return out
+        dofs = self.dofs[act]
+        normal = -alpha * np.minimum(self.gap(u)[act], 0.0)  # compressive, N
+        np.add.at(out, dofs.ravel(), (normal[:, None] * self.coefs[act]).ravel())
+        if self.has_friction:
+            if self.gross:
+                tangential = self.slip_force[act]
+            else:
+                tangential = -alpha_t * (self.sliding(u) - self.anchor)[act]
+            for k in range(2):
+                np.add.at(out, dofs.ravel(), (tangential[:, k, None] * self.tcoefs[act, k]).ravel())
+        return out
+
     def penalty(self, n_dof: int, alpha: float) -> tuple[sp.csr_matrix, np.ndarray]:
         dofs, c = self.dofs[self.active], self.coefs[self.active]
         rows = np.repeat(dofs, 21, axis=1).ravel()
@@ -229,6 +250,87 @@ def _tangents(n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 MAX_UPDATE_RANK = 400  # more changed pairs than this: factorize again
 
 
+STABILIZER = 1e-9  # stabilising spring per DOF, as a share of its own stiffness
+
+
+def held_parts(project, wall_dofs: dict, mesh) -> set[int]:
+    """Parts that cannot move without contact: a fully fixed face or an attached wall,
+    or bonded (through any chain) to such a part. Rollers, pins, springs and bolts alone
+    may leave a part free to slide or turn, so they do not count."""
+    from kstruct.model import ConnectionKind, FixtureKind
+
+    held = {
+        ref.part_id for fx in project.fixtures if fx.kind == FixtureKind.FIXED for ref in fx.faces
+    }
+    if wall_dofs:
+        node_part = np.full(mesh.n_nodes, -1)
+        for pid in np.unique(mesh.tri_part):
+            node_part[mesh.part_nodes(int(pid))] = pid
+        for dofs in wall_dofs.values():
+            held |= {int(p) for p in np.unique(node_part[np.asarray(dofs) // 3]) if p >= 0}
+    links = [
+        (c.faces_a[0].part_id, c.faces_b[0].part_id)
+        for c in project.connections
+        if c.kind == ConnectionKind.BONDED and c.faces_a and c.faces_b
+    ]
+    grew = True
+    while grew:
+        grew = False
+        for a, b in links:
+            if (a in held) != (b in held):
+                held |= {a, b}
+                grew = True
+    return held
+
+
+def stabilizer_springs(project, mesh, K: sp.spmatrix, wall_dofs: dict) -> np.ndarray:
+    """Stabilising spring of every DOF (n_dof): STABILIZER times the DOF's own stiffness
+    on the parts that only contact may hold, none on the held ones (they are not
+    singular). Sized from the whole model's stiffest DOF and put everywhere, they used to
+    take a real share of the load of a soft structure (a plastic bracket under a steel
+    block: 40 %)."""
+    out = STABILIZER * np.abs(K.diagonal())
+    for pid in held_parts(project, wall_dofs, mesh):
+        nodes = mesh.part_nodes(int(pid))
+        out[(3 * nodes[:, None] + np.arange(3)).ravel()] = 0.0
+    return out
+
+
+class Anderson:
+    """Anderson acceleration of a fixed point x = G(x): from the last few (x, G(x)) the
+    next x is extrapolated where the residual G(x) - x would vanish if G were linear."""
+
+    REACH = 10.0  # an extrapolation further than this many plain steps is not trusted
+
+    def __init__(self, depth: int):
+        self.depth = depth
+        self.xs: list[np.ndarray] = []
+        self.gs: list[np.ndarray] = []
+        self.key = None
+
+    def step(self, x: np.ndarray, g: np.ndarray, key=None) -> np.ndarray:
+        """The next x after G(x) = g. A change of `key` (the map changed, e.g. other
+        contact pairs closed) restarts the history."""
+        if key != self.key:
+            self.xs, self.gs, self.key = [], [], key
+        self.xs.append(x.copy())
+        self.gs.append(g.copy())
+        del self.xs[: -(self.depth + 1)], self.gs[: -(self.depth + 1)]
+        if len(self.xs) < 2:
+            return g.copy()
+        F = np.array(self.gs) - np.array(self.xs)
+        try:
+            gamma, *_ = np.linalg.lstsq(np.diff(F, axis=0).T, F[-1], rcond=1e-10)
+        except np.linalg.LinAlgError:
+            return g.copy()
+        out = g - gamma @ np.diff(np.array(self.gs), axis=0)
+        plain = float(np.abs(g - x).max())
+        if not np.all(np.isfinite(out)) or np.abs(out - g).max() > self.REACH * plain:
+            self.xs, self.gs = [x.copy()], [g.copy()]
+            return g.copy()
+        return out
+
+
 class ContactSolver:
     """Active-set loop that factorizes once and updates the factorization.
 
@@ -253,6 +355,7 @@ class ContactSolver:
         contacts: list[ContactSet],
         factorize,
         scale: float,
+        stabilizer: np.ndarray | None = None,
     ):
         self.n_dof = K.shape[0]
         self.K = K  # without contact terms: K u - f on a slave node is its contact force
@@ -263,11 +366,19 @@ class ContactSolver:
         self.alpha_t = TANGENT_PENALTY_FACTOR * self.alpha
         self.position = np.full(self.n_dof, -1)
         self.position[free] = np.arange(len(free))
-        # tiny springs everywhere keep parts that are only held by contact from being
-        # singular while the active set settles; they carry a negligible share of the load
-        self.K_ff = (
-            K[free][:, free] + sp.identity(len(free), format="csr") * (1e-9 * scale)
-        ).tocsr()
+        # tiny springs keep parts that are only held by contact from being singular
+        # while the active set settles (N/mm per free DOF; see stabilizer_springs)
+        self.stabilizer = (
+            np.full(len(free), STABILIZER * scale)
+            if stabilizer is None
+            else np.asarray(stabilizer, dtype=float)
+        )
+        # where the stabilising springs pull toward (free DOFs; zero: the ground). Moved
+        # onto the solution by static._release_stabilizers so that they end up carrying
+        # nothing on a part that is held (a soft, far-deflecting structure would otherwise
+        # hand them a real share of its load)
+        self.stab_anchor = np.zeros(len(free))
+        self.K_ff = (K[free][:, free] + sp.diags(self.stabilizer, format="csr")).tocsr()
         self._fact_solve = None
         self._fact_state: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._update = None  # (signature, C, Y, S) of the last Woodbury update
@@ -536,7 +647,7 @@ class ContactSolver:
         last solve's anchors, for a load close to the last one."""
         self._offset = np.zeros(self.n_dof) if offset is None else offset
         self._friction_tol = friction_tol
-        f_f = (f - self.K @ self._offset)[self.free]
+        f_f = (f - self.K @ self._offset)[self.free] + self.stabilizer * self.stab_anchor
         load_scale = max(np.abs(f).max(), np.abs(f_f).max(), 1e-30)
         u = self._offset.copy()
         K_c = self.K_ff

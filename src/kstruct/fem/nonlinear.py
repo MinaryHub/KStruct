@@ -43,6 +43,7 @@ from kstruct.fem.assembly import (
     rigid_body_modes,
 )
 from kstruct.fem.constraints import Constraints, build_constraints
+from kstruct.fem.contact import Anderson, stabilizer_springs
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.plasticity import elasticity, point_material, return_map
 from kstruct.i18n import tr
@@ -61,7 +62,10 @@ CONTACT_EXTRA_ITERATIONS = 20  # contact pairs opening and closing need more ite
 MAX_FLIPS = 3  # open/closed changes of one contact pair within an increment
 LOCK_ITERATIONS = 4  # corrections of the bolt pulls towards the exact preload
 LOCK_TOLERANCE = 1e-4  # relative to the largest preload
-STAB_SHARE = 0.1  # load share on the contact stabilising springs: a part is not held
+STAB_PASSES = 40  # re-anchorings of the stabilising springs in one increment, at most
+STAB_STALL = 5  # ... after which a part they still push as far is not held
+STAB_DEPTH = 5  # Anderson history
+STAB_SHARE = 0.1  # load share left on the springs when they cannot be let go of: loose
 _THERMAL = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
 _SHEAR_PAIRS = ((0, 1), (1, 2), (2, 0))  # Voigt 3, 4, 5
 
@@ -275,13 +279,18 @@ class _Space:
         scale: float,
         bolts: sp.csr_matrix | None = None,
         contacts: _Contacts | None = None,
+        stab: np.ndarray | None = None,
     ):
         self.c, self.mesh, self.scale = c, mesh, scale
         self.bolts, self.contacts = bolts, contacts
         # parts held only by contact (or by bolts through contact) are free to slide
-        # along it: a tiny spring everywhere keeps the tangent regular (like the linear
-        # contact solver); it carries a negligible share of the load
-        self.stab = 1e-9 * scale if contacts is not None else 0.0
+        # along it: tiny springs on their DOFs keep the tangent regular (like the linear
+        # contact solver; contact.stabilizer_springs). They pull toward `anchor`, which
+        # each increment moves onto its solution until they carry nothing (a soft
+        # structure deflecting far would otherwise hand them a real share of the load)
+        n = mesh.n_nodes * 3
+        self.stab = np.zeros(n) if contacts is None or stab is None else stab
+        self.anchor = np.zeros(mesh.n_nodes * 3)
         self.n_dof = mesh.n_nodes * 3
         self.u_set = c.prescribed()
         eliminated = c.elimination()
@@ -312,7 +321,7 @@ class _Space:
         if self.bolts is not None:
             f_int = f_int + self.bolts @ u
         if self.contacts is not None:
-            f_int = f_int + self.contacts.force(u) + self.stab * u
+            f_int = f_int + self.contacts.force(u) + self.stab * (u - self.anchor)
         if self.P is not None and penalty:
             f_int = f_int + self.P @ u
         return f_int
@@ -323,7 +332,7 @@ class _Space:
             if extra is not None:
                 K = K + extra
         if self.contacts is not None:
-            K = K + self.contacts.matrix() + sp.identity(K.shape[0], format="csr") * self.stab
+            K = K + self.contacts.matrix() + sp.diags(self.stab, format="csr")
         return K
 
     def tangent(self, K: sp.csr_matrix) -> sp.csr_matrix:
@@ -509,6 +518,20 @@ def solve_nonlinear(
 
     report(0.02, tr("경계조건 준비 중"))
     c = build_constraints(project, mesh, contacts_as_bonded=False)
+    # the floor and the walls the parts lean on: frictionless contacts for pressing and
+    # lifting, and (with friction) the touching nodes held sideways, i.e. they stick
+    # (Coulomb friction is not part of the Newton iteration here)
+    from kstruct.fem.floor import plane_contacts, plane_nodes
+
+    held_by_fixtures = c.fixed.copy()
+    supports = plane_contacts(project, mesh, c.fixed)
+    touching = []
+    for plane, cs in supports:
+        touching.append(int(cs.active.sum()))
+        cs.friction, cs.tcoefs = 0.0, None
+        if plane.friction > 0:
+            nodes = plane_nodes(project, mesh, plane).touching
+            c.fixed[(nodes[:, None] * 3 + np.array(plane.tangents)).ravel()] = True
     f_mech = _load_vector(project, mesh, materials)
     thermal = None
     if has_thermal_loads(project):
@@ -530,14 +553,13 @@ def solve_nonlinear(
     connectors = build_bolts(project, mesh)
     K_bolts = bolt_stiffness_and_preload(connectors, n_dof)[0] if connectors else None
     contact_links = [x for x in project.connections if x.kind == ConnectionKind.CONTACT]
+    contact_sets = [build_contact(mesh, x) for x in contact_links]
+    contact_sets += [cs for _, cs in supports]
     contacts = (
-        _Contacts(
-            [build_contact(mesh, x) for x in contact_links], CONTACT_PENALTY_FACTOR * scale, n_dof
-        )
-        if contact_links
-        else None
+        _Contacts(contact_sets, CONTACT_PENALTY_FACTOR * scale, n_dof) if contact_sets else None
     )
-    space = _Space(c, mesh, scale, K_bolts, contacts)
+    stab = stabilizer_springs(project, mesh, K0, c.wall_dofs) if contacts is not None else None
+    space = _Space(c, mesh, scale, K_bolts, contacts, stab)
     preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
     if preload.any():
         joined = {
@@ -570,6 +592,7 @@ def solve_nonlinear(
         that Newton's method then chases for many iterations."""
         moved = space.u_set != 0
         f_ext = path.force(target)
+        space.anchor = u_start.copy()
         thermal_scale(path.heat(lam_start))
         f_int, K, _, _ = _evaluate(el, mesh, u_start, committed, large)
         du_set = np.zeros(n_dof)
@@ -583,13 +606,34 @@ def solve_nonlinear(
         u = u_start + du_set + space.T @ space.solver(A)(-r_pred)
         reference = max(np.linalg.norm(space.TT @ f_ext), np.linalg.norm(r_pred), 1e-30)
         previous = np.inf
-        for _ in range(max_newton):
+        accel, passes, first = Anderson(STAB_DEPTH), 0, None
+        for _ in range(max_newton + STAB_PASSES):
             f_int, K, trial, S = _evaluate(el, mesh, u, committed, large)
             changed = contacts.update(u) if contacts is not None else False
             r = space.TT @ (space.internal(f_int, u) - f_ext)
             norm = np.linalg.norm(r)
             if norm <= TOLERANCE * reference and not changed:
-                return u, trial, S
+                held = space.TT @ (space.stab * (u - space.anchor))
+                if np.linalg.norm(held) <= TOLERANCE * reference:
+                    return u, trial, S
+                # the stabilising springs still carry some load: anchor them nearer the
+                # solution and go on. Where that does not settle (a part only they hold,
+                # or a mode the contact leaves to them) the answer with them stands if
+                # they carry little of the load, else the part has come loose
+                moved = float(np.abs(u - space.anchor).max())
+                if first is None:
+                    first = moved
+                elif passes >= STAB_STALL and moved > 0.5 * first:
+                    pull = np.abs(space.stab * (u - space.anchor)).reshape(-1, 3).sum(axis=0)
+                    total = np.abs(f_ext).reshape(-1, 3).sum(axis=0)
+                    if np.linalg.norm(pull) > STAB_SHARE * max(np.linalg.norm(total), 1e-30):
+                        log.info("nonlinear: only the stabilising springs hold a part")
+                        raise SolverError("contact unstable")
+                    return u, trial, S
+                passes += 1
+                space.anchor = accel.step(space.anchor, u)
+                previous = np.inf
+                continue
             if norm > 10 * previous and not changed:
                 raise NotCarried("diverging")
             previous = norm
@@ -633,18 +677,6 @@ def solve_nonlinear(
                     log.info("nonlinear: load not carried beyond %.3f (%s)", lam, e)
                     break
                 continue
-            if space.stab:
-                # the stabilising springs balance a real share of the load: a part is
-                # held by contact alone and came loose (as the linear contact solver
-                # says). Their resultant, not their sum: a collapsing part moves a lot
-                # too, but the springs then carry only ~1 % of the load.
-                free = ~space.c.fixed
-                held = np.zeros(n_dof)
-                held[free] = space.stab * u_new[free]
-                resultant = np.linalg.norm(held.reshape(-1, 3).sum(axis=0))
-                total = np.abs(path.force(target)).reshape(-1, 3).sum()
-                if resultant > STAB_SHARE * max(total, 1e-30):
-                    raise SolverError("contact unstable")
             u, state, stress_points, lam = u_new, trial, S, target
             counts["increments"] += 1
             report(
@@ -739,6 +771,33 @@ def solve_nonlinear(
     # force; on the free DOFs it is what the constraint equations carry
     residual = space.internal(f_int, u, penalty=False) - loading.force(lam)
     reactions = _reactions(c, space, residual, u)
+    floor_state = floor_reaction = None
+    walls = getattr(project, "walls", [])
+    wall_states: list = [None] * len(walls)
+    wall_reactions: list = [None] * len(walls)
+    plane_states = contact_state[len(contact_state) - len(supports) :] if supports else []
+    if supports:
+        contact_state = contact_state[: len(contact_state) - len(supports)]
+    for (plane, cs), first, st in zip(supports, touching, plane_states, strict=True):
+        # pressing: minus the closed pairs' spring forces along the normal (they are part
+        # of the internal forces, so the residual there is ~0); sideways: the residual at
+        # the held DOFs
+        spring = contacts.alpha * cs.gap(u)[cs.active]
+        force = np.zeros(3)
+        force[plane.axis] = -plane.sign * float(spring.sum())
+        rows = cs.dofs[:, list(plane.tangents)].ravel()
+        rows = rows[c.fixed[rows] & ~held_by_fixtures[rows]]
+        held_by_fixtures[rows] = True  # a DOF two planes hold counts toward the first
+        np.add.at(force, rows % 3, residual[rows])
+        plane_state = (st[0], first, 0)
+        if plane.wall is None:
+            floor_state, floor_reaction = plane_state, force
+        else:
+            wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
+    for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
+        force = np.zeros(3)
+        np.add.at(force, dofs % 3, residual[dofs])
+        wall_reactions[i] = force
 
     permanent = None
     if plastic and state[1].max() > 0 and lam >= 1.0 - 1e-9:
@@ -772,6 +831,10 @@ def solve_nonlinear(
         applied_load=lam * f_mech.reshape(-1, 3).sum(axis=0),
         thermal=thermal,
         contact=contact_state,
+        floor=floor_state,
+        floor_reaction=floor_reaction,
+        walls=wall_states if walls else None,
+        wall_reactions=wall_reactions if walls else None,
         bolts=bolt_results,
         bolt_nodes=np.unique(
             np.concatenate([np.r_[b.weights_a[0], b.weights_b[0]] for b in connectors])
