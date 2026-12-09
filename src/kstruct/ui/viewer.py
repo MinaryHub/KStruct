@@ -1207,14 +1207,18 @@ class ModelViewer(QWidget):
         selector.SetRenderer(self.plotter.renderer)
         selector.SetFieldAssociation(vtkDataObject.FIELD_ASSOCIATION_CELLS)
         selector.SetArea(int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
-        # the SSAA render pass garbles the selection colour buffer ("too many props")
+        # the SSAA render pass garbles the selection colour buffer ("too many props"),
+        # and so may the overlay layer of the gizmo
         self.plotter.disable_anti_aliasing()
+        drew = bool(self._gizmo_ren.GetDraw())
+        self._gizmo_ren.DrawOff()
         # render the current state first: an opacity changed since the last frame (parts
         # made see-through and back) otherwise left stale depth, and faces behind showed up
         self.plotter.render()
         try:
             result = selector.Select()
         finally:
+            self._gizmo_ren.SetDraw(drew)
             self.plotter.enable_anti_aliasing("ssaa")
         found: list[FaceRef] = []
         if result is None:
@@ -1247,6 +1251,7 @@ class ModelViewer(QWidget):
         self._gizmo_ren = vtkRenderer()
         self._gizmo_ren.SetLayer(1)
         self._gizmo_ren.InteractiveOff()
+        self._gizmo_ren.DrawOff()  # only while the gizmo shows (see _update_gizmo)
         window = self.plotter.ren_win
         window.SetNumberOfLayers(2)
         window.AddRenderer(self._gizmo_ren)
@@ -1318,6 +1323,9 @@ class ModelViewer(QWidget):
             self._gizmo_centre = 0.5 * (lo + hi)
         for actor in self._gizmo.values():
             actor.SetVisibility(part is not None)
+        # an idle overlay layer still clears the depth buffer every frame, which garbled
+        # the box selection's buffers after parts went see-through and back (software GL)
+        self._gizmo_ren.SetDraw(part is not None)
 
     def _pick_gizmo(self, x: int, y: int) -> tuple[str, int] | None:
         """("move", axis) for an arrow, ("turn", axis) for a ring under the position."""
