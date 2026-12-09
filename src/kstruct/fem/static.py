@@ -322,7 +322,10 @@ def _iterative_solver(st: _Stiffness) -> Callable | None:
 # the solution until they carry nothing (_release_stabilizers).
 STAB_RELEASE = 1e-7  # ... when they hold more than this share of the work
 STAB_PASSES = 40  # re-solves at most
-STAB_TOL = 1e-6  # converged: the solution moves less than this share of its largest value
+STAB_TOL = 1e-5  # converged: the solution moves less than this share of its largest value
+# ... or, when the passes run out, the best pass moved less than this share: the springs
+# hold nothing to speak of and a pair on the edge of the contact keeps flipping
+STAB_ACCEPT = 1e-3
 STAB_STALL = 8  # passes after which a part the springs still push as far is not held
 STAB_DEPTH = 5  # Anderson history
 
@@ -341,6 +344,7 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
     accel = Anderson(STAB_DEPTH)
     x = solver.stab_anchor.copy()
     first = None
+    best = (np.inf, u)
     try:
         for k in range(STAB_PASSES):
             g = u[free]
@@ -351,6 +355,8 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
                 if k:
                     log.info("contact: stabilising springs let go of in %d re-solves", k)
                 return u
+            if moved / max(biggest, 1e-30) < best[0]:
+                best = (moved / max(biggest, 1e-30), u)
             if first is None:
                 first = moved
             elif biggest > 10.0 * size or (k >= STAB_STALL and moved > 0.5 * first):
@@ -359,6 +365,9 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
             x = accel.step(x, g)
             solver.stab_anchor = x
             u = solver.solve(f, keep, offset)[0]
+        if best[0] <= STAB_ACCEPT:
+            log.info("contact: stabilising springs let go of to %.2g of the solution", best[0])
+            return best[1]
         log.warning("contact: stabilising springs not let go of after %d passes", STAB_PASSES)
         return None
     finally:
