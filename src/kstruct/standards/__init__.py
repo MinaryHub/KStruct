@@ -118,6 +118,26 @@ def project_materials(project: Project | None) -> dict[str, Material]:
     return out
 
 
+def part_materials(project: Project) -> dict[int, Material]:
+    """The material of every part, by part id, as the solvers take it. A part with a mass
+    entered by hand (Part.mass, kg) gets its material with the density that gives exactly
+    that mass for its volume (so its weight and inertia are what the user said)."""
+    from dataclasses import replace
+
+    mats = project_materials(project)
+    out = {}
+    for p in project.parts:
+        m = mats[p.material_id]
+        if p.mass is not None and p.mass > 0:
+            from kstruct.geometry.assembly import volume
+
+            vol = volume(p.shape)  # mm³
+            if vol > 0:
+                m = replace(m, density=p.mass * 1e-3 / vol)  # kg -> t per mm³
+        out[p.id] = m
+    return out
+
+
 @cache
 def packs() -> dict[str, StandardPack]:
     return {

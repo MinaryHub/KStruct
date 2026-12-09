@@ -181,7 +181,9 @@ def solve_harmonic(
 ) -> StaticResult:
     """The worst state over the sweep; the whole response is in `result.harmonic`."""
     report = progress or (lambda frac, msg: None)
-    if not project.fixtures:
+    from kstruct.fem.floor import touches_floor
+
+    if not project.fixtures and not touches_floor(project, mesh):
         raise SolverError("unstable")
     zeta = float(project.damping_ratio)
     f_lo, f_hi = (float(v) for v in project.harmonic_range)

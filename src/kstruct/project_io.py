@@ -17,6 +17,7 @@ from OCP.TopoDS import TopoDS_Shape
 
 from kstruct.i18n import tr
 from kstruct.model import (
+    IDENTITY_PLACEMENT,
     AnalysisKind,
     Bolt,
     Connection,
@@ -24,16 +25,18 @@ from kstruct.model import (
     FaceRef,
     Fixture,
     FixtureKind,
+    Floor,
     Load,
     LoadCase,
     LoadKind,
     MeshRefinement,
     Part,
     Project,
+    Wall,
 )
 from kstruct.standards import material_from_record, material_record
 
-FORMAT_VERSION = 2  # 2: load cases (older files are read)
+FORMAT_VERSION = 3  # 2: load cases, 3: part placement and floor (older files are read)
 SUFFIX = ".kst"
 
 
@@ -60,6 +63,8 @@ def mesh_key(project: Project, brep_bytes: dict[int, bytes]) -> str:
         if p.visible:
             h.update(f"{p.id}:".encode())
             h.update(hashlib.sha256(brep_bytes[p.id]).digest())
+            if tuple(p.placement) != IDENTITY_PLACEMENT:  # moved: the mesh moves with it
+                h.update(json.dumps([round(x, 9) for x in p.placement]).encode())
     return h.hexdigest()
 
 
@@ -108,8 +113,30 @@ def to_document(project: Project) -> dict:
         "target_overrides": dict(project.target_overrides),
         "custom_materials": [material_record(m) for m in project.custom_materials.values()],
         "parts": [
-            {"id": p.id, "name": p.name, "material_id": p.material_id, "visible": p.visible}
+            {
+                "id": p.id,
+                "name": p.name,
+                "material_id": p.material_id,
+                "visible": p.visible,
+                "placement": list(p.placement),
+                "mass": p.mass,
+            }
             for p in project.parts
+        ],
+        "floor": (
+            {"height": project.floor.height, "friction": project.floor.friction}
+            if project.floor is not None
+            else None
+        ),
+        "walls": [
+            {
+                "axis": w.axis,
+                "position": w.position,
+                "side": w.side,
+                "attached": w.attached,
+                "friction": w.friction,
+            }
+            for w in project.walls
         ],
         "fixtures": [
             {
@@ -171,7 +198,8 @@ def _write_archive(project: Project, path: Path, doc: dict, mesh) -> None:
         brep_bytes = {}
         for p in project.parts:
             brep = Path(tmp) / f"part{p.id}.brep"
-            if not BRepTools.Write_s(p.shape, str(brep)):
+            # the shape as imported: the placement in project.json moves it
+            if not BRepTools.Write_s(p.base_shape, str(brep)):
                 raise ProjectFileError(tr("부품 형상을 저장할 수 없습니다: {name}", name=p.name))
             brep_bytes[p.id] = brep.read_bytes()
             z.writestr(f"parts/{p.id}.brep", brep_bytes[p.id])
@@ -258,7 +286,10 @@ def _load_project(path: Path) -> Project:
 
 
 def from_document(doc: dict, shapes: dict) -> Project:
-    """Inverse of to_document, with the part shapes by part id."""
+    """Inverse of to_document, with the part shapes by part id (as imported, before the
+    placement: Part.base_shape)."""
+    from kstruct.geometry.assembly import set_placement
+
     project = Project(
         source_path=Path(doc["source_path"]) if doc.get("source_path") else None,
         mesh_quality=doc.get("mesh_quality", "normal"),
@@ -283,15 +314,34 @@ def from_document(doc: dict, shapes: dict) -> Project:
         },
     )
     for pd in doc["parts"]:
-        project.parts.append(
-            Part(
-                pd["id"],
-                pd["name"],
-                shapes[pd["id"]],
-                pd.get("material_id"),
-                pd.get("visible", True),
-            )
+        part = Part(
+            pd["id"],
+            pd["name"],
+            shapes[pd["id"]],
+            pd.get("material_id"),
+            pd.get("visible", True),
         )
+        if pd.get("mass") is not None:
+            part.mass = float(pd["mass"])
+        placement = tuple(float(x) for x in pd.get("placement", IDENTITY_PLACEMENT))
+        if len(placement) != 12:
+            raise ValueError("placement")
+        if placement != IDENTITY_PLACEMENT:
+            set_placement(part, placement)
+        project.parts.append(part)
+    floor = doc.get("floor")
+    if floor is not None:
+        project.floor = Floor(float(floor["height"]), float(floor.get("friction", 0.3)))
+    project.walls = [
+        Wall(
+            int(w["axis"]),
+            float(w["position"]),
+            1 if int(w.get("side", 1)) >= 0 else -1,
+            bool(w.get("attached", False)),
+            float(w.get("friction", 0.3)),
+        )
+        for w in doc.get("walls", [])
+    ]
     project.fixtures = [
         Fixture(
             FixtureKind(f["kind"]),

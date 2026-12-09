@@ -24,13 +24,16 @@
     "detail": "The geometry and all inputs are saved in a single file, so it can be reopened even without the original CAD file. You can also send this file to a colleague so they can run the analysis under the same conditions."
   },
   "step.open": {
-    "title": "Step 1: Open model",
-    "short": "Loads the 3D file of the part to analyze.",
-    "detail": "Open a part file created in a CAD program.<br><br><b>CAD formats (recommended)</b>: STEP (.step, .stp), IGES (.iges, .igs)<br><b>Mesh formats</b>: STL, OBJ, FBX, glTF (.gltf, .glb), 3MF<br><br>For native SolidWorks, Inventor or CATIA files, save them as STEP in that program first, then open them.<br><br>If you save an assembly as STEP and open it, each part is loaded separately and touching faces are automatically 'Bonded'.",
+    "title": "Step 1: Open and assemble",
+    "short": "Loads the 3D files of the parts and, with several parts, assembles them as in reality.",
+    "detail": "Opens the part files made in a CAD program.<br><br><b>CAD formats (recommended)</b>: STEP (.step, .stp), IGES (.iges, .igs)<br><b>Mesh formats</b>: STL, OBJ, FBX, glTF (.gltf, .glb), 3MF<br><br>Save SolidWorks, Inventor or CATIA files as STEP in that program first.<br><br><b>An assembled model</b>: save the assembly as STEP and open it: every part comes in at its place, and touching faces are 'bonded' automatically.<br><b>Assembling part by part</b>: open a part file, then drop more files onto the 3D view or use 'Add part…', and drag the parts into place in the 3D view. Near another part, the floor or a wall the faces meet flush and holes line up (snap). Without a CAD file, 'Basic shape…' puts in a box, round bar or pipe. Choose each part's material in step 2.<br><br>A new model stands on a <b>floor</b> at its lowest point and is loaded by its <b>own weight (mass × gravity)</b>. Parts on the floor need no fixture: the floor carries them. You can also put up <b>walls</b> to lean parts on or fasten them to.",
     "related": [
       "file.export_step",
       "file.mesh_formats",
-      "connection.bonded"
+      "connection.bonded",
+      "assembly.snap",
+      "assembly.floor",
+      "assembly.wall"
     ]
   },
   "file.export_step": {
@@ -287,9 +290,9 @@
     "detail": "If you push a ruler from both ends, at some point it suddenly bows out. This is buckling; even with a strong material, a slender or thin part buckles at a force far below its strength. Check it for columns, long shafts, thin plates and frames.<br><br>Specify supports and loads (compressive forces) exactly as for the strength analysis. A <b>load factor</b> of 2.0 in the results means it buckles at twice the current load.<br><br>Real parts are slightly bent or loaded off-center, so they buckle earlier than calculated; a margin of <b>3 or more</b> is usually recommended."
   },
   "connection.contact": {
-    "title": "Connection types: Bonded and Contact",
+    "title": "Connection types: Bonded and Resting / contact",
     "short": "Choose whether the parts are joined (Bonded) or just placed against each other (Contact).",
-    "detail": "<b>Bonded</b>: touching faces never separate or slide, as with welding, adhesive or press fits. Fast to calculate and always solves.<br><br><b>Contact</b>: the parts are simply placed against each other. Pushing forces are transmitted, but the parts separate when pulled, and sideways they hold only up to the friction limit before sliding (a friction coefficient of 0 means no friction). It is a little slower because the calculation is repeated several times.<br><br><b>Caution</b>: A part connected only by contact can be pushed past the friction limit or come loose, so it must also be supported on its own or clamped with bolts. In vibration, buckling and thermal analyses, contact is calculated as bonded.",
+    "detail": "<b>Bonded</b>: touching faces never separate or slide, as with welding, adhesive or press fits. Fast to calculate and always solves.<br><br><b>Resting / contact</b>: the parts are simply placed on or against each other (a part resting on another under gravity, the faces between bolted plates). Choosing it also sets a friction coefficient of 0.3 and, where a load case has no gravity yet, adds the parts' own weight (gravity −Z). Pushing forces are transmitted, but the parts separate when pulled, and sideways they hold only up to the friction limit before sliding (a friction coefficient of 0 means no friction). It is a little slower because the calculation is repeated several times.<br><br><b>Caution</b>: A part connected only by contact can be pushed past the friction limit or come loose, so it must also be supported on its own or clamped with bolts. In vibration, buckling and thermal analyses, contact is calculated as bonded.",
     "related": [
       "connection.friction"
     ]
@@ -297,11 +300,12 @@
   "bolt.joint": {
     "title": "Bolted joint",
     "short": "Represents two parts clamped with a bolt. Also calculates the bolt forces and safety factor.",
-    "detail": "Ctrl+click the hole faces of the two parts, one in each, and press 'Connect the two selected holes with a bolt'. A bolt size that fits the hole is chosen automatically.<br><br>The bolt is calculated as a spring connecting the holes (axial + sideways). The effect of the bolt head and nut pressing on the plates is simplified, so it is best to also define the faces where the plates touch as 'Contact' or 'Bonded' in step 1.<br><br>The results show, for each bolt, the axial force (pulling force), the shear force (sideways cutting force) and the safety factor against the proof stress.",
+    "detail": "Ctrl+click the hole faces of the two parts, one in each, and press 'Connect the two selected holes with a bolt'. If 'Mate faces' has lined the holes up, 'Bolt all lined-up holes' puts them all in at once. A bolt size that fits the hole is chosen automatically.<br><br>The bolt is calculated as a spring connecting the holes (axial + sideways). The effect of the bolt head and nut pressing on the plates is simplified, so it is best to also define the faces where the plates touch as 'Resting / contact' or 'Bonded'.<br><br>The results show, for each bolt, the axial force (pulling force), the shear force (sideways cutting force) and the safety factor against the proof stress.",
     "related": [
       "bolt.size",
       "bolt.grade",
-      "bolt.preload"
+      "bolt.preload",
+      "assembly.aligned_bolts"
     ]
   },
   "bolt.size": {
@@ -692,5 +696,80 @@
     "title": "Condition templates",
     "short": "Save the present fixtures and loads as a template and put them on faces of the same kind in another model.",
     "detail": "Faces are remembered by kind, not by number: holes and shafts by radius, planes by direction and area. Applying a template puts each condition on <b>every</b> such face (a 'bolt hole fixed' template saved from one hole lands on all holes of that size). Conditions that find no matching face are left out and reported.<br><br>Conditions without faces, such as self-weight, are added as they are. Saved templates stay in this computer's user data folder."
+  },
+  "assembly.add": {
+    "title": "Add part",
+    "short": "Adds the parts of another file to the current model.",
+    "detail": "Opens one more STEP, IGES or mesh file and places its parts next to the current ones (on the +X side, on the floor). Parts from one file keep their positions relative to each other.<br><br>Then put them in place with 'Mate faces' and choose their material in step 2. Right-click a part in the list to delete it."
+  },
+  "assembly.mate": {
+    "title": "Mate faces",
+    "short": "Moves the first face's part so that the two chosen faces meet.",
+    "detail": "First click a face of the <b>part to move</b>, then Ctrl+click a face of the <b>part to attach it to</b>, and press the button.<br><br><b>Flat + flat</b>: the part turns so that the faces face each other and is pushed flush against it. If the moving face is not over the other face yet, the face centres are brought together too.<br><b>Cylinder + cylinder</b> (holes, shafts): the part moves sideways until both axes are on one line. Its position along the axis stays, so faces mated before stay in contact.<br><br>So <b>mate the faces first and then the holes</b>, and the bolt holes line up exactly. Afterwards the touching faces are found again and the connection list is updated (connection types you changed are kept)."
+  },
+  "assembly.drop": {
+    "title": "Drop down",
+    "short": "Lowers the part straight down (−Z, the direction of gravity) onto the part or floor below.",
+    "detail": "Moves the chosen part straight down until it rests on the first part top or the floor under it. Use it to stack parts (equipment on a stand, a box on a shelf).<br><br>Set the connection between the two parts to 'Resting / contact' and they are pressed together by their weight, separate when lifted and hold sideways only by friction, as in reality."
+  },
+  "assembly.move": {
+    "title": "Move",
+    "short": "Moves the part by the distances entered for X, Y and Z.",
+    "detail": "Choose the part to move (in the list, or by clicking one of its faces in the 3D view), enter the distance for each direction and press 'Move'. Negative values move the other way. Every move can be undone."
+  },
+  "assembly.turn": {
+    "title": "Turn 90°",
+    "short": "Turns the part by 90° about the X, Y or Z axis.",
+    "detail": "Turns the part by 90° about an axis through its middle (right-hand rule). Use it to stand a part up or to turn a CAD file with Y up so that Z is up. 'Original position' puts the part back where the file had it."
+  },
+  "assembly.floor": {
+    "title": "Floor",
+    "short": "A rigid floor the parts stand on. It pushes back on what presses on it and lets go of what lifts off.",
+    "detail": "The floor is a flat rigid plane at height Z. A new model gets a floor at its lowest point.<br><br><b>Strength analysis</b>: where parts touch the floor, it pushes back as hard as they press, lets go where they lift, and holds sideways only up to the friction coefficient. So a part standing on the floor under its own weight can be analysed without any fixture, and the result notes say when loads make it lift, tip over or slide (if it tips over, the analysis stops).<br><b>Vibration and buckling</b>: where parts touch the floor they are held.<br><br>Untick it when there is no floor (e.g. a bracket bolted to a wall). Fixtures can be used together with the floor."
+  },
+  "assembly.floor_friction": {
+    "title": "Floor friction coefficient",
+    "short": "How much the parts hold sideways on the floor (sideways force ≤ μ × pressing force).",
+    "detail": "Typical values: steel on concrete 0.4–0.6, steel on steel 0.15–0.3, rubber pads 0.5–0.8, plastic feet 0.2–0.35. With 0 nothing holds sideways, so the analysis stops when a load pushes sideways."
+  },
+  "assembly.aligned_bolts": {
+    "title": "Bolt all lined-up holes",
+    "short": "Puts a standard bolt that fits the hole through every pair of holes that line up across two parts.",
+    "detail": "Finds every place where holes of two parts continue on one axis after mating and puts in a bolt of the standard size that fits the hole diameter (the M sizes of bolts.json) and the chosen property class. The preload is the recommended one for the size with 'Recommended preload' ticked, else the value entered. Holes that already have a bolt are skipped.<br><br>Set the faces between the bolted plates to 'Resting / contact' to include how the preload presses the plates together."
+  },
+  "assembly.snap": {
+    "title": "Dragging and snapping",
+    "short": "Drag a part in the 3D view: it snaps to nearby faces, holes, the floor and walls.",
+    "detail": "In step 1 a <b>click</b> picks the whole part (no need to pick faces one by one) and shows <b>red (X), green (Y) and blue (Z) arrows and rings</b> on it.<br>• <b>Drag an arrow</b> to move along that axis only.<br>• <b>Drag a ring</b> to turn the part about that axis through its centre. With snap on it turns in 15° steps, and a corner turned below the floor is lifted back onto it.<br>• <b>Drag the part</b> to move it parallel to the floor; with <b>Shift</b>, only up and down.<br>• Dragging empty space turns the view.<br><br>With <b>snap</b> on, the part settles exactly against (within about 12 pixels on screen):<br>• an opposed face of another part — flush<br>• the floor or a wall<br>• holes and pins — on one axis (bolt holes)<br>• a like-facing face of a neighbour — in line<br>Moving by an arrow snaps along that axis only.<br><br>Exact distances: the X, Y, Z boxes and 'Move'."
+  },
+  "assembly.shape": {
+    "title": "Basic shapes",
+    "short": "Puts a box, round bar or pipe on the floor without a CAD file.",
+    "detail": "Puts in a basic solid of the size and material you give. With no model open, it starts a new assembly with it (with a floor and its own weight).<br><br>For things whose <b>shape does not matter, only their weight</b> (a load on a shelf, equipment on a stand), put in a box and give its real weight with 'Enter the mass'."
+  },
+  "assembly.wall": {
+    "title": "Walls",
+    "short": "Puts up a rigid wall right beside the parts.",
+    "detail": "Puts up a wall touching the parts on the chosen side (left, right, front, back). A wall is a plane that does not move, drawn as an upright grid.<br><br><b>Leaning</b>: like the floor it pushes back, lets go when the part moves away and holds sideways only by friction (a panel leaning on a wall).<br><b>Attached</b>: holds the touching face as if bolted or anchored to the wall (a wall bracket, a shelf support). No fixture is needed in step 3.<br><br>Drag a part close to a wall and it snaps onto it (its outermost point, flat face or not). Faces resting on the floor or against a wall are painted <b>pink</b> (attached walls: <b>brown</b>) and outlined."
+  },
+  "assembly.wall_mode": {
+    "title": "Leaning on or attached to a wall",
+    "short": "'Leaning' only pushes back; 'Attached' holds the touching face fixed.",
+    "detail": "<b>Leaning</b>: pushes back only while pressed. A load that pulls the part away from the wall lets it go, and the results say so. Friction μ holds it up and sideways.<br><b>Attached</b>: the whole face touching the wall is held fixed (bolted, anchored or welded to the wall). The results show the force the wall takes."
+  },
+  "bolt.pick": {
+    "title": "Pick holes",
+    "short": "While on, clicks in the 3D view pick faces (holes) instead of parts.",
+    "detail": "In step 1 a click picks a whole part. To choose the holes for a bolt one by one, switch this on, Ctrl+click one hole face on each part and press 'Bolt the two chosen holes'. Adding the bolt switches back to picking parts.<br><br>When the holes line up, 'Bolt all lined-up holes' is simpler."
+  },
+  "part.mass": {
+    "title": "Enter the mass",
+    "short": "Sets the part's mass by hand: its weight and vibration use it instead of the material's density.",
+    "detail": "Normally a part weighs density × volume. For a stand-in (a box for a load or a piece of equipment) or a hollow part, enter its real mass. Only the density is scaled to match it, so the stiffness stays the material's.<br><br>Used by self-weight (gravity), centrifugal loads and vibration."
+  },
+  "assembly.no_overlap": {
+    "title": "Keep parts from overlapping",
+    "short": "A moved part stops where it touches another instead of passing through it.",
+    "detail": "While on, a part moved by dragging, by the arrows or by 'Move' stops the moment it touches another part, the floor or a wall (settling right against it), and keeps sliding along the face it touches. Like real objects they cannot sink into each other, which makes placing them in contact easy. Turning by a ring stops at the last angle before another part (a corner turned into the floor or a wall is pushed back out), and a quarter turn that would end overlapping is not made.<br><br>Parts that overlap from the start (an assembly file with interference) can still be moved apart. Switch it off to place parts overlapping on purpose."
   }
 }

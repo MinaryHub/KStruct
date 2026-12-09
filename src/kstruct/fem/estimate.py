@@ -20,8 +20,9 @@ def solve_estimate(project: Project, mesh: FEMesh) -> tuple[str, bool]:
     """(sentence for the solve panel, whether it is a warning)."""
     dof = mesh.n_nodes * 3
     size = tr("요소 {elements:,}개 · 미지수 {dof:,}개", elements=len(mesh.tets), dof=dof)
-    contact = project.analysis == AnalysisKind.STATIC and any(
-        c.kind == ConnectionKind.CONTACT for c in project.connections
+    contact = project.analysis == AnalysisKind.STATIC and (
+        any(c.kind == ConnectionKind.CONTACT for c in project.connections)
+        or project.floor is not None
     )
     nonlinear = project.analysis == AnalysisKind.STATIC and (
         project.plasticity or project.large_deformation

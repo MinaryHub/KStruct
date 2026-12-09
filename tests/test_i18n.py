@@ -246,9 +246,11 @@ def _english_run(qtbot, tmp_path, analysis):
 
 
 @pytest.mark.parametrize("kind", ["STATIC", "MODAL", "THERMAL"])
-def test_english_window_and_report_have_no_korean(qtbot, tmp_path, english, kind):
+def test_english_window_and_report_have_no_korean(qtbot, tmp_path, monkeypatch, english, kind):
     from kstruct.model import AnalysisKind
 
+    # an empty data folder: the user's own recent files may carry Korean names
+    monkeypatch.setenv("KSTRUCT_DATA_DIR", str(tmp_path / "data"))
     found = _english_run(qtbot, tmp_path, AnalysisKind[kind])
     assert not found, "Korean left in the English UI:\n" + "\n".join(found)
     assert not i18n.missing(), f"shown without translation: {sorted(i18n.missing())}"

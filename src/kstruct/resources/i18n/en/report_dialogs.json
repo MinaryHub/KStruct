@@ -165,5 +165,11 @@
  "확인이 필요합니다": "Please check",
  "환경 변수 {name} 사용 중": "Using environment variable {name}",
  "회전수 환산": "Equivalent speed",
- "후원하기": "Sponsor"
+ "후원하기": "Sponsor",
+ "바닥 (닿은 곳을 받침, 들리면 떨어짐): 높이 Z {height}, 마찰계수 μ={mu:g}": "Floor (supports where touched, lets go when lifted): height Z {height}, friction μ={mu:g}",
+  "기본 도형 추가": "Add a basic shape",
+  "상자·원기둥·파이프를 바닥 위에 놓습니다. 무게를 직접 넣으면 그 무게의 물건(짐, 장비)으로 계산합니다.": "Puts a box, round bar or pipe on the floor. With a mass entered, it counts as an object of that weight (a load, equipment).",
+  "모양": "Shape",
+  "나중에 지정 (2단계)": "Choose later (step 2)",
+  "무게 직접 입력": "Enter the mass"
 }

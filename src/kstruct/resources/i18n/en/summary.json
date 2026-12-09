@@ -123,5 +123,15 @@
  "재료만 바꾼다면 {strength} {need} 이상이 필요합니다(지금 {now}). 목록에 그런 재료가 없어 형상 변경을 권합니다.": "Changing only the material would need {strength} ≥ {need} (now {now}). No material in the list has that, so a change of shape is recommended.",
  "재료만 바꾼다면 {strength} {need} 이상이 필요합니다(지금 {now}). 같은 응력 분포로 바로 쓸 수 있는 후보: {names}. 결과 화면의 '재료 바꿔 보기'로 바로 확인할 수 있습니다.": "Changing only the material would need {strength} ≥ {need} (now {now}). Candidates that keep the same stress distribution: {names}. Check them at once with 'Try another material' in the results.",
  "개선 방법": "How to improve",
- "<b>개선 방법</b>": "<b>How to improve</b>"
+ "<b>개선 방법</b>": "<b>How to improve</b>",
+ "바닥이 부품을 받치는 힘: 위로 {up}, 옆으로 {side}.": "Force the floor supports the parts with: {up} upward, {side} sideways.",
+ "바닥은 이 해석에서 부품이 닿은 곳을 붙잡는(마찰이 있으면 옆으로도) 것으로 계산했습니다. 실제로는 들리거나 미끄러질 수 있습니다.": "In this analysis the floor holds the parts where they touch it (sideways too when there is friction). In reality they may lift or slide.",
+ "부품이 바닥에서 완전히 떨어졌습니다. 하중이 무게보다 커서 들리는 상태이므로 바닥에 앵커 볼트로 고정하거나(3단계 고정) 무게를 늘리는 것을 검토하세요.": "The parts lifted off the floor completely: the load is larger than their weight. Consider anchoring them to the floor (fixtures, step 3) or adding weight.",
+ "부품이 바닥 위에서 미끄러지기 직전이거나 미끄러집니다: 옆으로 미는 힘 {side}이 마찰로 버틸 수 있는 힘(μ={mu:g} × 누르는 힘 = {grip})에 거의 다 찼습니다. 고무 패드처럼 마찰이 큰 받침이나 바닥 고정을 검토하세요.": "The parts slide or are about to slide on the floor: the sideways push of {side} nearly uses up the grip of friction (μ={mu:g} × pressing force = {grip}). Consider high-friction feet such as rubber pads or anchoring to the floor.",
+ "바닥에 닿아 있던 곳의 절반 넘게 들렸습니다(눌린 곳 약 {share:.0f}%). 한쪽으로 기울거나 넘어지기 쉬운 상태입니다. 받침면을 넓히거나 바닥에 고정하는 것을 검토하세요.": "More than half of what rested on the floor has lifted (about {share:.0f}% still pressed). The assembly tilts and may tip over easily. Consider a wider base or anchoring it to the floor.",
+  "벽 {n} (기댐: 누르면 받침, 떨어지면 놓음): {axis} = {where}, {face} 쪽을 향함, 마찰계수 μ={mu:g}": "Wall {n} (leaning: pushes back, lets go): {axis} = {where}, facing {face}, friction μ={mu:g}",
+  "벽 {n} (붙임: 닿은 면을 고정): {axis} = {where}, {face} 쪽을 향함": "Wall {n} (attached: the touching face is held): {axis} = {where}, facing {face}",
+  "기댄 벽은 이 해석에서 부품이 닿은 곳을 붙잡는 것으로 계산했습니다. 실제로는 벽에서 떨어지거나 미끄러질 수 있습니다.": "Walls the parts lean on hold the touching points in this analysis. In reality the parts may come away from the wall or slide.",
+  "벽 {n}이 부품을 받치는 힘: {force} (X {x}, Y {y}, Z {z}).": "Force wall {n} takes from the parts: {force} (X {x}, Y {y}, Z {z}).",
+  "부품이 벽 {n}에서 떨어졌습니다. 하중이 부품을 벽에서 당겨 내므로 기댄 것으로는 받쳐지지 않습니다. 벽에 붙이기(볼트·앵커)로 바꾸는 것을 검토하세요.": "The parts came away from wall {n}: the load pulls them off the wall, so leaning on it does not hold them. Consider attaching them to the wall (bolts, anchors)."
 }

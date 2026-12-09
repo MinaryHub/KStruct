@@ -1,0 +1,163 @@
+"""The floor: parts rest on it, it pushes back and lets go, and it holds by friction.
+
+Theory: a column standing on a rigid frictionless floor under its own weight carries
+σ_z(z) = −ρ g (H − z) (zero at the top, ρ g H at the floor) with no other stress, and the
+floor pushes up with the weight. A block on the floor pulled up at one end pivots about
+the opposite bottom edge (statics of a rigid body on a support that only pushes).
+"""
+
+import numpy as np
+import pytest
+
+from kstruct.fem import SolverError, generate_mesh, solve_static
+from kstruct.fem.constraints import ConstraintError
+from kstruct.fem.modal import solve_modal
+from kstruct.fem.nonlinear import solve_nonlinear
+from kstruct.geometry.face_info import face_at
+from kstruct.geometry.samples import _box
+from kstruct.model import (
+    GRAVITY,
+    Connection,
+    ConnectionKind,
+    FaceRef,
+    Floor,
+    Load,
+    LoadKind,
+    Material,
+    Part,
+    Project,
+)
+
+STEEL = Material("s", "s", "steel", 210_000.0, 0.3, 7.85e-9, 250.0, 400.0)
+# frictionless floor: the column may spread sideways under its weight (no extra stress);
+# with friction the bottom is held back, as on a real floor
+HEIGHT = 100.0
+
+
+def _column(friction: float = 0.3) -> Project:
+    project = Project(parts=[Part(0, "column", _box(0, 0, 0, 20, 20, HEIGHT))])
+    project.floor = Floor(0.0, friction)
+    project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY))]
+    return project
+
+
+def _solve(project, quality="coarse"):
+    mesh = generate_mesh(project, quality)
+    return mesh, solve_static(project, mesh, {p.id: STEEL for p in project.parts})
+
+
+def test_column_under_its_own_weight_rests_on_the_floor():
+    project = _column(friction=0.3)
+    mesh, result = _solve(project)
+    weight = STEEL.density * GRAVITY * 20 * 20 * HEIGHT  # N
+    assert result.floor_reaction[2] == pytest.approx(weight, rel=1e-3)
+    assert abs(result.floor_reaction[0]) < 1e-6 * weight
+    assert abs(result.floor_reaction[1]) < 1e-6 * weight
+    assert result.applied_load[2] == pytest.approx(-weight, rel=1e-9)
+    closed, _, _ = result.floor
+    bottom = np.unique(mesh.tris)[np.isclose(mesh.nodes[np.unique(mesh.tris), 2], 0.0)]
+    assert closed >= 0.8 * len(bottom)  # (side-wall nodes just above the floor stay open)
+    # stress varies linearly with height: rho g (H - z) in compression; check the middle
+    # (away from the bottom edge where the floor's friction holds the Poisson spread back)
+    mid = np.isclose(mesh.nodes[:, 2], HEIGHT / 2) & (
+        np.abs(mesh.nodes[:, :2] - 10).max(axis=1) < 6
+    )
+    expected = -STEEL.density * GRAVITY * HEIGHT / 2
+    assert result.stress[mid, 2] == pytest.approx(expected, rel=0.05)
+    # it does not move sideways and settles down by about the column's own shortening
+    shortening = STEEL.density * GRAVITY * HEIGHT**2 / (2 * STEEL.youngs_modulus)
+    top = np.isclose(mesh.nodes[:, 2], HEIGHT)
+    assert result.displacement[top, 2].mean() == pytest.approx(-shortening, rel=0.05)
+
+
+def test_block_lifted_at_one_end_tips_over_at_half_its_weight():
+    """A 100 x 20 x 10 block on the floor, pulled up at its right end by P. It pivots about
+    its left bottom edge once P · 100 > W · 50, i.e. P > W / 2; below that the floor
+    carries W − P."""
+    block = _box(0, 0, 0, 100, 20, 10)
+    weight = STEEL.density * GRAVITY * 100 * 20 * 10
+    right = FaceRef(0, face_at(block, (100, 10, 5)))
+
+    def pulled(share):
+        project = Project(parts=[Part(0, "block", block)])
+        project.floor = Floor(0.0, 0.3)
+        project.loads = [
+            Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY)),
+            Load(LoadKind.FORCE, [right], vector=(0.0, 0.0, share * weight)),
+        ]
+        return _solve(project)[1]
+
+    for share in (0.3, 0.45):
+        result = pulled(share)
+        assert result.floor_reaction[2] == pytest.approx((1 - share) * weight, rel=1e-3)
+    for share in (0.55, 2.0):  # tips over / lifts off: only the floor could hold it
+        with pytest.raises(SolverError, match="contact unstable"):
+            pulled(share)
+
+
+def test_stacked_blocks_rest_on_each_other_and_on_the_floor():
+    """Gravity attachment: an upper block lying on a lower one (contact with friction),
+    the lower one on the floor. The floor carries both, nothing else holds them."""
+    lower, upper = _box(0, 0, 0, 40, 40, 20), _box(5, 5, 20, 30, 30, 20)
+    project = Project(parts=[Part(0, "lower", lower), Part(1, "upper", upper)])
+    project.floor = Floor(0.0, 0.3)
+    project.connections = [
+        Connection(
+            ConnectionKind.CONTACT,
+            [FaceRef(0, face_at(lower, (20, 20, 20)))],
+            [FaceRef(1, face_at(upper, (20, 20, 20)))],
+            friction=0.3,
+        )
+    ]
+    project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY))]
+    _, result = _solve(project)
+    weight = STEEL.density * GRAVITY * (40 * 40 * 20 + 30 * 30 * 20)
+    assert result.floor_reaction[2] == pytest.approx(weight, rel=1e-3)
+
+
+def test_floor_is_needed_when_there_is_no_fixture():
+    project = _column()
+    project.floor.height = -5.0  # floating 5 mm above the floor
+    with pytest.raises(ConstraintError):
+        _solve(project)
+    project.floor = None
+    with pytest.raises(ConstraintError):
+        _solve(project)
+
+
+def test_part_through_the_floor_is_an_error():
+    project = _column()
+    project.floor.height = 10.0
+    with pytest.raises(ConstraintError, match="바닥 아래"):
+        _solve(project)
+
+
+def test_floor_holds_a_resting_part_in_vibration():
+    """The floor holds the touching nodes in a modal analysis (like a clamped base): the
+    first bending frequency of the column is close to that of a cantilever,
+    f = (1.875²/2π) √(EI/(ρA L⁴))."""
+    project = _column(friction=0.3)
+    project.n_modes = 2
+    mesh = generate_mesh(project, "normal")
+    result = solve_modal(project, mesh, {0: STEEL})
+    a = 20.0
+    inertia = a**4 / 12
+    area = a * a
+    f = (
+        1.875**2
+        / (2 * np.pi)
+        * np.sqrt(STEEL.youngs_modulus * inertia / (STEEL.density * area * HEIGHT**4))
+    )
+    assert result.frequencies[0] == pytest.approx(f, rel=0.08)
+
+
+def test_floor_in_the_nonlinear_analysis():
+    """With yielding switched on (nothing yields here) the column on the floor carries the
+    same weight and stress as in the linear analysis."""
+    project = _column(friction=0.3)
+    project.plasticity = True
+    mesh = generate_mesh(project, "coarse")
+    result = solve_nonlinear(project, mesh, {0: STEEL})
+    weight = STEEL.density * GRAVITY * 20 * 20 * HEIGHT
+    assert result.nonlinear.load_factor == pytest.approx(1.0)
+    assert result.floor_reaction[2] == pytest.approx(weight, rel=1e-3)
