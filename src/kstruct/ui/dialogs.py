@@ -107,11 +107,11 @@ class MaterialDialog(QDialog):
         form.addRow(tr("최고 사용온도 (0 = 판정 안 함)"), self.tmax)
         form.addRow("", self.ductile)
         layout.addLayout(form)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr("저장"))
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("취소"))
+        # buttons made here, not looked up with button(): PySide can hand back a stale
+        # wrapper of another (deleted) object for that lookup (CI: QOffscreenSurface)
+        buttons = QDialogButtonBox()
+        buttons.addButton(tr("저장"), QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(tr("취소"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -205,8 +205,8 @@ class AboutDialog(QDialog):
         notices.setReadOnly(True)
         tabs.addTab(notices, tr("오픈소스 고지"))
         layout.addWidget(tabs)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.button(QDialogButtonBox.StandardButton.Close).setText(tr("닫기"))
+        buttons = QDialogButtonBox()
+        buttons.addButton(tr("닫기"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
