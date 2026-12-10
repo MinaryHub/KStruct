@@ -36,10 +36,12 @@ from kstruct.fem import multigrid, tet10
 from kstruct.fem.assembly import (
     CHUNK,
     SolverError,
+    direct_limit,
     element_dofs,
     element_materials,
     make_solver,
     part_property,
+    require_direct,
     rigid_body_modes,
 )
 from kstruct.fem.constraints import Constraints, build_constraints
@@ -532,6 +534,17 @@ def solve_nonlinear(
         if plane.friction > 0:
             nodes = plane_nodes(project, mesh, plane).touching
             c.fixed[(nodes[:, None] * 3 + np.array(plane.tangents)).ravel()] = True
+    # contacts and bolt springs make the tangent a factorization job (see _Space): too
+    # large for that, refuse -- unless only planes are there and none touches a node that
+    # can move: then go without them and refuse only if a node reaches one after all
+    unknowns = int(np.count_nonzero(~c.fixed))
+    idle_planes = []
+    linked = project.bolts or any(x.kind == ConnectionKind.CONTACT for x in project.connections)
+    if (supports or linked) and unknowns > direct_limit():
+        if linked or any(cs.active.any() for _, cs in supports):
+            require_direct(unknowns)
+        idle_planes = [cs for _, cs in supports]
+        supports, touching = [], []
     f_mech = _load_vector(project, mesh, materials)
     thermal = None
     if has_thermal_loads(project):
@@ -753,6 +766,9 @@ def solve_nonlinear(
             if limit_reason
             else "unstable"
         )
+
+    if any((cs.gap(u) < -cs.tol).any() for cs in idle_planes):
+        require_direct(unknowns)  # it does need the contact after all
 
     report(0.88, tr("응력 계산 중"))
     loaded_u = u.copy()

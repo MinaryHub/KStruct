@@ -51,6 +51,30 @@ class SolverError(Exception):
         self.parts = tuple(parts)
 
 
+class TooLarge(SolverError):
+    """The analysis needs a factorization (penalty contact, bolt springs) and the system
+    is bigger than the direct solvers take on."""
+
+    def __init__(self, dof: int, limit: int) -> None:
+        super().__init__("too large")
+        self.dof, self.limit = dof, limit
+
+
+def direct_limit() -> int:
+    """Largest system make_solver factorizes: PARDISO where MKL is present, SuperLU
+    otherwise. Above it comes AMG-preconditioned CG, which does not converge once penalty
+    contact rows are in the matrix: a 1.75M-DOF wheel on the floor ran 56 min and then
+    failed (or ran out of memory setting AMG up)."""
+    return PARDISO_MAX_DOF if pardiso.available() else DIRECT_SOLVER_MAX_DOF
+
+
+def require_direct(n: int) -> None:
+    """Refuse at once an analysis that must factorize n unknowns but cannot."""
+    limit = direct_limit()
+    if n > limit:
+        raise TooLarge(n, limit)
+
+
 def element_dofs(tets: np.ndarray) -> np.ndarray:
     """(E, 30) global DOF numbers in [u0x u0y u0z u1x ...] order."""
     return (tets[:, :, None] * 3 + np.arange(3)).reshape(len(tets), 30)

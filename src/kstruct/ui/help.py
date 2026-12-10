@@ -85,8 +85,8 @@ class HelpDialog(QDialog):
             link.clicked.connect(lambda _=False, k=related: HelpDialog(k, self).exec())
             layout.addWidget(link)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.button(QDialogButtonBox.StandardButton.Close).setText(tr("닫기"))
+        buttons = QDialogButtonBox()
+        buttons.addButton(tr("닫기"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from kstruct.fem import SolverError, generate_mesh, solve_static
+from kstruct.fem.assembly import TooLarge
 from kstruct.fem.constraints import ConstraintError
 from kstruct.fem.modal import solve_modal
 from kstruct.fem.nonlinear import solve_nonlinear
@@ -20,6 +21,8 @@ from kstruct.model import (
     Connection,
     ConnectionKind,
     FaceRef,
+    Fixture,
+    FixtureKind,
     Floor,
     Load,
     LoadKind,
@@ -161,3 +164,54 @@ def test_floor_in_the_nonlinear_analysis():
     weight = STEEL.density * GRAVITY * 20 * 20 * HEIGHT
     assert result.nonlinear.load_factor == pytest.approx(1.0)
     assert result.floor_reaction[2] == pytest.approx(weight, rel=1e-3)
+
+
+def _small_direct_limit(monkeypatch, limit=100):
+    for module in ("assembly", "static", "nonlinear"):
+        monkeypatch.setattr(f"kstruct.fem.{module}.direct_limit", lambda: limit)
+
+
+def test_a_floor_contact_too_large_to_factorize_is_refused_at_once(monkeypatch):
+    """Contact needs a factorization; past the direct solvers' size the fallback CG does
+    not converge (an hour, then "not converged" or out of memory), so the run stops before
+    it starts and says how large it is. With the faces on the floor fixed nothing touches
+    the floor that can move: it drops out and the same model solves."""
+    _small_direct_limit(monkeypatch)
+    project = _column(friction=0.3)
+    mesh = generate_mesh(project, "coarse")
+    with pytest.raises(TooLarge) as e:
+        solve_static(project, mesh, {0: STEEL})
+    assert e.value.limit == 100 and e.value.dof > 100
+    project.plasticity = True
+    with pytest.raises(TooLarge):
+        solve_nonlinear(project, mesh, {0: STEEL})
+    bottom = FaceRef(0, face_at(project.parts[0].shape, (10, 10, 0)))
+    project.fixtures = [Fixture(FixtureKind.FIXED, [bottom])]
+    weight = STEEL.density * GRAVITY * 20 * 20 * HEIGHT
+    for solve in (solve_nonlinear, solve_static):
+        project.plasticity = solve is solve_nonlinear
+        result = solve(project, mesh, {0: STEEL})
+        assert result.floor_reaction is None
+        assert result.reactions[0][2] == pytest.approx(weight, rel=1e-3)
+
+
+@pytest.mark.parametrize("push", [1.0, -1.0])
+def test_a_large_model_just_above_the_floor_solves_unless_it_reaches_it(monkeypatch, push):
+    """A cantilever 0.01 mm above the floor: bent up it never meets the floor and is solved
+    without contact; bent down onto it the contact is needed after all, and refused."""
+    _small_direct_limit(monkeypatch)
+    bar = _box(0, 0, 0.01, 100, 10, 10.01)
+    project = Project(parts=[Part(0, "bar", bar)])
+    project.floor = Floor(0.0, 0.3)
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(bar, (0, 5, 5)))])]
+    tip = FaceRef(0, face_at(bar, (100, 5, 5)))
+    project.loads = [Load(LoadKind.FORCE, [tip], vector=(0.0, 0.0, 200.0 * push))]  # elastic
+    mesh = generate_mesh(project, "coarse")
+    for solve in (solve_static, solve_nonlinear):
+        project.plasticity = solve is solve_nonlinear
+        if push > 0:
+            result = solve(project, mesh, {0: STEEL})
+            assert result.displacement[:, 2].max() > 0.2  # it bends well clear (0.38 mm)
+        else:
+            with pytest.raises(TooLarge):
+                solve(project, mesh, {0: STEEL})

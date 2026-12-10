@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from kstruct import diagnose, i18n, meshcheck, standards, whatif
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
+from kstruct.fem.assembly import TooLarge
 from kstruct.fem.buckling import BucklingResult, solve_buckling
 from kstruct.fem.harmonic import solve_harmonic
 from kstruct.fem.mesh import FEMesh
@@ -175,6 +176,26 @@ STEP_KEYS = [
 
 
 def friendly_error(e: Exception) -> str:
+    if isinstance(e, TooLarge):
+        return tr(
+            "모델이 너무 커서 이 해석을 할 수 없습니다: 미지수 {dof:,}개 (접촉·바닥·벽이나 "
+            "볼트 계산이 들어가면 {limit:,}개까지).\n\n"
+            "• 부품이 바닥·벽에서 들리거나 미끄러지지 않는다면, 바닥·벽에 닿은 면을 3단계에서 "
+            "'완전 고정'하세요. 접촉 계산이 빠져 큰 모델도 풀 수 있습니다.\n"
+            "• 얹힘·접촉 연결은 1단계에서 '접합'으로 바꿀 수 있습니다.\n"
+            "• 5단계에서 메시 품질을 낮추세요. 얇은 벽(두께 몇 mm)이 많은 부품은 요소가 "
+            "작아져 미지수가 크게 늘어납니다.",
+            dof=e.dof,
+            limit=e.limit,
+        )
+    if isinstance(e, MemoryError):
+        return tr(
+            "컴퓨터 메모리(RAM)가 부족해 계산을 마치지 못했습니다.\n\n"
+            "• 5단계에서 메시 품질을 낮추세요. 얇은 벽(두께 몇 mm)이 많은 부품은 요소가 "
+            "작아져 미지수가 크게 늘어납니다.\n"
+            "• 접촉·항복·큰 변형 계산은 같은 메시의 선형 해석보다 메모리를 훨씬 많이 씁니다.\n"
+            "• 다른 프로그램을 닫고 다시 해 보세요."
+        )
     if isinstance(e, SolverError):
         if str(e) == "unstable":
             return tr(
@@ -201,7 +222,10 @@ def friendly_error(e: Exception) -> str:
             )
         if str(e) == "not converged":
             return tr(
-                "계산이 수렴하지 않았습니다. 메시를 '보통'으로 바꾸거나 고정 조건을 확인하세요."
+                "계산이 수렴하지 않았습니다.\n\n"
+                "• 고정·연결 조건을 확인하세요. 제대로 붙잡히지 않은 부품이 있으면 수렴하지 "
+                "않습니다.\n"
+                "• 모델이 아주 크면(미지수 수십만 개 이상) 5단계에서 메시 품질을 낮추세요."
             )
         return str(e)
     if isinstance(e, (MeshingError, ConstraintError, GeometryImportError, ProjectFileError)):
