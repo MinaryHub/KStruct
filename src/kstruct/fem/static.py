@@ -13,9 +13,11 @@ from kstruct.fem import multigrid, tet10
 from kstruct.fem.assembly import (
     SolverError,
     d_matrices,
+    direct_limit,
     element_dofs,
     make_solver,
     part_property,
+    require_direct,
     rigid_body_modes,
     stiffness_matrix,
 )
@@ -406,6 +408,24 @@ def _coarse_dofs(mesh: FEMesh) -> np.ndarray:
     return (corners[:, None] * 3 + np.arange(3)).ravel()
 
 
+def _planes_within_reach(project: Project, mesh: FEMesh, c: Constraints) -> tuple[list, list]:
+    """(supports, idle planes): the floor and leaning walls as [(plane, ContactSet)], after
+    making sure the contact can be solved at this size -- the contact loop factorizes, and
+    past the direct solvers' size it is refused here, before the assembly (90 s at 1.75M
+    DOF), instead of an hour of hopeless CG. Unless only planes are there and none touches
+    a node that can move (the faces on the floor fixed, side nodes just above it): they are
+    then left out ("idle", solved as the plain analysis can at any size) and the caller
+    refuses only if a node reaches one after all."""
+    supports = plane_contacts(project, mesh, c.fixed)
+    linked = any(x.kind == ConnectionKind.CONTACT for x in project.connections)
+    unknowns = int(np.count_nonzero(~c.fixed))
+    if (linked or supports) and unknowns > direct_limit():
+        if linked or any(cs.active.any() for _, cs in supports):
+            require_direct(unknowns)
+        return [], [cs for _, cs in supports]
+    return supports, []
+
+
 def solve_static(
     project: Project,
     mesh: FEMesh,
@@ -420,6 +440,12 @@ def solve_static(
     n_dof = mesh.n_nodes * 3
 
     report(0.05, tr("경계조건 준비 중"))
+    if shared is not None:
+        constraints = shared.constraints
+    elif constraints is None:
+        constraints = build_constraints(project, mesh, contacts_as_bonded=False)
+    # the floor and the walls the parts lean on: contacts with planes that stay put
+    supports, idle_planes = _planes_within_reach(project, mesh, constraints)
     contact_connections = [x for x in project.connections if x.kind == ConnectionKind.CONTACT]
     contacts = [build_contact(mesh, x) for x in contact_connections]
 
@@ -427,8 +453,6 @@ def solve_static(
     st = shared or _stiffness(project, mesh, materials, constraints)
     c, connectors, K, Kp = st.constraints, st.connectors, st.K, st.Kp
     free, near_null, scale = st.free, st.near_null, st.scale
-    # the floor and the walls the parts lean on: contacts with planes that stay put
-    supports = plane_contacts(project, mesh, c.fixed)
     contacts = [*contacts, *(cs for _, cs in supports)]
     touching = [int(cs.active.sum()) for _, cs in supports]  # pairs touching at the start
     f_mech = _load_vector(project, mesh, materials)
@@ -553,6 +577,8 @@ def solve_static(
         solve = unit_solver if unit_solver is not None else linear_solver()
         # imposed displacements: solve for the rest with their forces moved to the right
         u = u_set + solve(f - Kp @ u_set) if moved else solve(f)
+    if any((cs.gap(u) < -cs.tol).any() for cs in idle_planes):
+        require_direct(len(free))  # it does need the contact after all
     if np.abs(u).max() > 1e3 * size:
         raise SolverError("unstable")
 
@@ -667,7 +693,11 @@ def solve_cases(
 
             results.append(solve_nonlinear(with_case(project, i), mesh, materials, sub))
         return results
-    shared = _stiffness(project, mesh, materials) if project.cases else None
+    shared = None
+    if project.cases:
+        c = build_constraints(project, mesh, contacts_as_bonded=False)
+        _planes_within_reach(project, mesh, c)  # a hopeless size: refused before assembling
+        shared = _stiffness(project, mesh, materials, c)
     for i, case in enumerate(project.cases):
         prefix = f"[{case.name}] " if n > 1 else ""
 

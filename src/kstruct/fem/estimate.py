@@ -6,6 +6,7 @@ fem/multigrid.py); they are worded as ranges on purpose.
 
 from __future__ import annotations
 
+from kstruct.fem.assembly import direct_limit
 from kstruct.fem.mesh import FEMesh
 from kstruct.i18n import N_, tr
 from kstruct.model import AnalysisKind, ConnectionKind, Project
@@ -32,6 +33,36 @@ def solve_estimate(project: Project, mesh: FEMesh) -> tuple[str, bool]:
         or nonlinear
         or project.analysis in (AnalysisKind.MODAL, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC)
     )
+    # contact and bolt springs need a factorization: past the direct solvers' size the
+    # run cannot finish at all (fem.assembly.require_direct refuses it)
+    if project.analysis == AnalysisKind.STATIC and dof > direct_limit():
+        linked = any(c.kind == ConnectionKind.CONTACT for c in project.connections) or (
+            nonlinear and project.bolts
+        )
+        planes = project.floor is not None or any(not w.attached for w in project.walls)
+        if linked:
+            return (
+                tr(
+                    "{size} — 얹힘·접촉 연결(비선형 해석에서는 볼트도)이 있으면 미지수 "
+                    "{limit:,}개까지만 풀 수 있어 이 메시로는 계산할 수 없습니다. 5단계에서 "
+                    "메시 품질을 낮추거나, 1단계에서 연결을 '접합'으로 바꾸세요.",
+                    size=size,
+                    limit=direct_limit(),
+                ),
+                True,
+            )
+        if planes:
+            # the floor drops out when every node on it is held already
+            return (
+                tr(
+                    "{size} — 바닥·벽에 얹히거나 기댄 부품의 접촉 계산은 미지수 {limit:,}개까지만 "
+                    "됩니다. 바닥·벽에 닿은 면을 모두 '완전 고정'하지 않으면 이 메시로는 "
+                    "계산할 수 없습니다. 5단계에서 메시 품질을 낮추는 방법도 있습니다.",
+                    size=size,
+                    limit=direct_limit(),
+                ),
+                True,
+            )
     if project.analysis == AnalysisKind.THERMAL:
         dof //= 3  # one unknown per node
     limits = _FACTORIZED if heavy else _PLAIN_STATIC

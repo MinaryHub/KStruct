@@ -1,10 +1,19 @@
 """The size / duration sentence shown before a solve."""
 
 import numpy as np
+import pytest
 
+from kstruct.fem.assembly import TooLarge
 from kstruct.fem.estimate import solve_estimate
 from kstruct.fem.mesh import FEMesh
-from kstruct.model import AnalysisKind, Connection, ConnectionKind, FaceRef, Project
+from kstruct.model import AnalysisKind, Connection, ConnectionKind, FaceRef, Floor, Project
+
+LIMIT = 300_000  # the direct solvers' size (PARDISO's; smaller without MKL)
+
+
+@pytest.fixture(autouse=True)
+def _same_limit_everywhere(monkeypatch):
+    monkeypatch.setattr("kstruct.fem.estimate.direct_limit", lambda: LIMIT)
 
 
 def _mesh(nodes: int, tets: int) -> FEMesh:
@@ -28,9 +37,35 @@ def test_estimate_follows_size_and_analysis_kind():
     project.connections = [Connection(ConnectionKind.CONTACT, [FaceRef(0, 0)], [FaceRef(1, 0)])]
     text, warning = solve_estimate(project, _mesh(30_000, 18_000))
     assert "접촉" in text and not warning
-    # far too large for a contact run: a warning that says what to do
+    # large for a contact run, still within reach
+    text, warning = solve_estimate(project, _mesh(90_000, 55_000))
+    assert "몇 분" in text and not warning
+    # past the direct solvers' size it cannot be done at all: said so, not "may be slow"
     text, warning = solve_estimate(project, _mesh(200_000, 120_000))
-    assert warning and "메시 품질" in text and "취소" in text
+    assert warning and "계산할 수 없습니다" in text and "300,000" in text and "접합" in text
     # a plain strength run of that size is still fine
     project.connections = []
     assert not solve_estimate(project, _mesh(200_000, 120_000))[1]
+    # a vibration run that size may be slow or short of memory: a warning that says what to do
+    project.analysis = AnalysisKind.MODAL
+    text, warning = solve_estimate(project, _mesh(200_000, 120_000))
+    assert warning and "메시 품질" in text and "취소" in text
+
+
+def test_a_floor_too_large_for_contact_points_to_fixing_the_faces_on_it():
+    """The floor drops out when every node on it is fixed, so the sentence says what makes
+    the run possible instead of calling it impossible."""
+    project = Project(floor=Floor(0.0, 0.3))
+    text, warning = solve_estimate(project, _mesh(200_000, 120_000))
+    assert warning and "완전 고정" in text and "300,000" in text
+    project.floor = None
+    assert not solve_estimate(project, _mesh(200_000, 120_000))[1]
+
+
+def test_messages_for_a_run_that_is_too_large_or_runs_out_of_memory():
+    from kstruct.ui.main_window import friendly_error
+
+    text = friendly_error(TooLarge(1_753_125, LIMIT))
+    assert "1,753,125" in text and "300,000" in text and "완전 고정" in text
+    text = friendly_error(MemoryError("Unable to allocate 1012. MiB"))
+    assert "메모리" in text and "메시 품질" in text and "allocate" not in text
