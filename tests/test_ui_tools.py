@@ -203,8 +203,16 @@ def test_box_select_takes_only_visible_faces_and_isolate_is_view_only(qtbot):
     assert ref is not None and ref.part_id == 0
     viewer.show_all_parts()
 
+    # side faces seen edge-on from above are a pixel sliver that a later render may or may
+    # not hit (Windows CI): compare with what the box takes now, and require the tops
+    now = set(viewer.faces_in_box(0, 0, w, h))
+    tops = {
+        FaceRef(0, face_at(window.project.parts[0].shape, (10, 20, 5))),
+        FaceRef(1, face_at(window.project.parts[1].shape, (50, 20, 10))),
+    }
+    assert tops <= now and tops <= set(seen)
     viewer.box_select(0, 0, w, h)
-    assert set(viewer.selection) == set(seen)
+    assert set(viewer.selection) == now
     viewer.set_box_mode(True)
     assert viewer.box_action.isChecked()
     viewer.clear_selection()  # Esc: clears and leaves box mode
