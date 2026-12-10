@@ -103,7 +103,6 @@ from kstruct.ui.updates import (
     UpdateDialog,
     open_contact,
     open_discussion,
-    open_sponsor,
 )
 from kstruct.ui.viewer import ModelViewer, ResultField
 from kstruct.ui.worker import Cancelled, JobHandle, run_job
@@ -558,9 +557,6 @@ class MainWindow(QMainWindow):
         contact.setMenu(self.contact_menu)
         bar.widgetForAction(contact).setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         action(tr("문제 보고"), self.report_problem, "help.report", icon="report", icon_only=True)
-        action(
-            tr("후원하기"), lambda: open_sponsor(self), "help.sponsor", icon="heart", icon_only=True
-        )
         action(tr("화면 색"), self.toggle_theme, "view.theme", icon="theme", icon_only=True)
         self.info_button = QToolButton()
         self.info_button.setIcon(theme.icon("info"))
@@ -577,7 +573,6 @@ class MainWindow(QMainWindow):
         info_menu.addAction(tr("오류 신고 (GitHub 이슈)"), lambda: open_contact(self))
         info_menu.addAction(tr("질문·아이디어 (GitHub 토론)"), lambda: open_discussion(self))
         info_menu.addAction(tr("문제 보고 (로그·프로젝트 묶기)"), self.report_problem)
-        info_menu.addAction(tr("후원하기 (GitHub Sponsors)"), lambda: open_sponsor(self))
         info_menu.addSeparator()
         language_menu = info_menu.addMenu("언어 / Language")
         for code, name in i18n.LANGUAGES.items():

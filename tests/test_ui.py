@@ -997,11 +997,10 @@ def test_contact_sponsor_and_update_from_the_toolbar(qtbot, monkeypatch, tmp_pat
     assert contact == ["오류 신고 (GitHub 이슈)", "질문·아이디어 (GitHub 토론)"]
     actions["오류 신고 (GitHub 이슈)"].trigger()
     actions["질문·아이디어 (GitHub 토론)"].trigger()
-    actions["후원하기"].trigger()
+    assert "후원하기" not in actions
     assert opened[0].startswith("https://github.com/MinaryHub/KStruct/issues/new?")
     assert "KStruct" in opened[0]
     assert opened[1] == "https://github.com/MinaryHub/KStruct/discussions/new/choose"
-    assert opened[2] == "https://github.com/sponsors/MinaryHub"
 
     release = update.Release(
         "v99.0.0",
