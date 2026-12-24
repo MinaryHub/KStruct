@@ -1,8 +1,9 @@
 """Condition templates: fixtures and loads saved without the model, and put back on
 another model's faces of the same kind.
 
-A face is remembered by what it is, not by its index: a cylinder (hole or shaft) by its
-radius, a plane by its outward normal and area. Applying a template attaches each
+A face is remembered by what it is, not by its index: a cylinder by its radius and
+whether it is the wall of a hole (a corner rounded with the same radius is not one), a
+plane by its outward normal and area. Applying a template attaches each
 condition to every visible face that matches (a hole fixture saved from one bolt hole
 lands on all holes of that size). Conditions without faces (gravity, a uniform
 temperature) are copied as they are.
@@ -15,10 +16,16 @@ from pathlib import Path
 
 import numpy as np
 
-from kstruct.geometry.face_info import SIMILAR_TOLERANCE, face_info, outward_normal
+from kstruct.geometry.face_info import (
+    SIMILAR_TOLERANCE,
+    face_info,
+    hole_faces,
+    outward_normal,
+)
 from kstruct.geometry.tessellate import faces_of
 from kstruct.i18n import N_
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
+from kstruct.paths import keep_damaged, write_text
 
 NORMAL_TOLERANCE = 0.02  # rad (≈1°) between plane normals still called the same
 VERSION = 1
@@ -33,22 +40,28 @@ BUILT_IN = {
 }
 
 
-def signature(project: Project, ref: FaceRef) -> dict:
-    face = faces_of(project.part(ref.part_id).shape)[ref.face_index]
+def _signature(face, hole: bool) -> dict:
     info = face_info(face)
     if info.radius is not None:
-        return {"kind": "cylinder", "radius": info.radius}
+        return {"kind": "cylinder", "radius": info.radius, "hole": hole}
     normal = outward_normal(face)
     if normal is not None:
         return {"kind": "plane", "normal": list(normal), "area": info.area}
     return {"kind": "other", "area": info.area}
 
 
-def _matches(project: Project, ref: FaceRef, sig: dict) -> bool:
-    mine = signature(project, ref)
+def signature(project: Project, ref: FaceRef) -> dict:
+    shape = project.part(ref.part_id).shape
+    return _signature(faces_of(shape)[ref.face_index], ref.face_index in hole_faces(shape))
+
+
+def _matches(mine: dict, sig: dict) -> bool:
     if mine["kind"] != sig["kind"]:
         return False
     if sig["kind"] == "cylinder":
+        # (templates saved before holes were told apart have no "hole")
+        if mine["hole"] != sig.get("hole", mine["hole"]):
+            return False
         return abs(mine["radius"] - sig["radius"]) <= SIMILAR_TOLERANCE * sig["radius"]
     if abs(mine["area"] - sig["area"]) > SIMILAR_TOLERANCE * sig["area"]:
         return False
@@ -58,17 +71,24 @@ def _matches(project: Project, ref: FaceRef, sig: dict) -> bool:
     return True
 
 
-def matching_faces(project: Project, sigs: list[dict]) -> list[FaceRef]:
-    """Every visible face matching any of the signatures (each once)."""
+Signatures = list[tuple[FaceRef, dict]]
+
+
+def signatures(project: Project) -> Signatures:
+    """What every face of the visible parts is."""
     out = []
     for part in project.parts:
         if not part.visible:
             continue
-        for i in range(len(faces_of(part.shape))):
-            ref = FaceRef(part.id, i)
-            if any(_matches(project, ref, s) for s in sigs):
-                out.append(ref)
+        holes = set(hole_faces(part.shape))
+        for i, face in enumerate(faces_of(part.shape)):
+            out.append((FaceRef(part.id, i), _signature(face, i in holes)))
     return out
+
+
+def matching_faces(faces: Signatures, sigs: list[dict]) -> list[FaceRef]:
+    """Every face matching any of the signatures (each once)."""
+    return [ref for ref, mine in faces if any(_matches(mine, s) for s in sigs)]
 
 
 def make_template(project: Project, fixtures: list[Fixture], loads: list[Load]) -> dict:
@@ -102,8 +122,9 @@ def apply_template(project: Project, template: dict) -> tuple[list[Fixture], lis
     """The template's conditions on this model's matching faces, and how many found no
     face (left out)."""
     fixtures, loads, missed = [], [], 0
+    model = signatures(project)
     for f in template.get("fixtures", []):
-        faces = matching_faces(project, f["faces"])
+        faces = matching_faces(model, f["faces"])
         if not faces:
             missed += 1
             continue
@@ -117,7 +138,7 @@ def apply_template(project: Project, template: dict) -> tuple[list[Fixture], lis
             )
         )
     for ld in template.get("loads", []):
-        faces = matching_faces(project, ld["faces"]) if ld["faces"] else []
+        faces = matching_faces(model, ld["faces"]) if ld["faces"] else []
         if ld["faces"] and not faces:
             missed += 1
             continue
@@ -134,17 +155,32 @@ def apply_template(project: Project, template: dict) -> tuple[list[Fixture], lis
     return fixtures, loads, missed
 
 
-def load_library(path: Path) -> dict[str, dict]:
+def _read_library(path: Path) -> dict | None:
+    """The library file's content; None when it is there but cannot be understood."""
     try:
-        data = json.loads(Path(path).read_text("utf-8"))
+        data = json.loads(path.read_text("utf-8")) if path.is_file() else {}
     except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _usable(template) -> bool:
+    try:
+        return all(
+            isinstance(c["kind"], str) and isinstance(c["faces"], list)
+            for c in [*template["fixtures"], *template["loads"]]
+        )
+    except (TypeError, KeyError):
+        return False
+
+
+def load_library(path: Path) -> dict[str, dict]:
+    return {name: t for name, t in (_read_library(Path(path)) or {}).items() if _usable(t)}
 
 
 def save_library(path: Path, library: dict[str, dict]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".part")
-    tmp.write_text(json.dumps(library, ensure_ascii=False, indent=1), "utf-8")
-    tmp.replace(path)
+    if _read_library(path) is None:
+        keep_damaged(path)
+    write_text(path, json.dumps(library, ensure_ascii=False, indent=1))

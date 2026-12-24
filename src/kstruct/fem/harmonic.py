@@ -21,16 +21,16 @@ analysis.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from kstruct.fem.assembly import SolverError, make_solver, rigid_body_modes
 from kstruct.fem.mesh import FEMesh
-from kstruct.fem.modal import RIGID_HZ, eigenmodes, modal_system
+from kstruct.fem.modal import eigenmodes, modal_system, rigid_modes
 from kstruct.fem.static import StaticResult, _load_vector, recover_stress
 from kstruct.i18n import tr
-from kstruct.model import Material, Project
+from kstruct.model import LoadKind, Material, Project
 
 Progress = Callable[[float, str], None]
 
@@ -173,6 +173,13 @@ def sweep(f_lo: float, f_hi: float, natural: np.ndarray, damping: float, extra=(
     return f[(f >= f_lo) & (f <= f_hi)]
 
 
+def _shaken(project: Project) -> Project:
+    """The project with the loads that swing: gravity is a steady force, so it takes no
+    part in the vibration (it is in the project of every model opened in the window)."""
+    loads = [ld for ld in project.loads if ld.kind != LoadKind.GRAVITY]
+    return replace(project, cases=[replace(project.case, loads=loads)], active_case=0)
+
+
 def solve_harmonic(
     project: Project,
     mesh: FEMesh,
@@ -191,9 +198,14 @@ def solve_harmonic(
     report(0.05, tr("강성·질량 행렬 조립 중"))
     system = modal_system(project, mesh, materials)
     free = system.free
-    f = _load_vector(project, mesh, materials)
+    f = _load_vector(_shaken(project), mesh, materials)
     if not np.any(f):
-        raise SolverError(tr("진동시킬 하중이 없습니다. 5단계에서 하중을 넣어 주세요."))
+        raise SolverError(
+            tr(
+                "진동시킬 하중이 없습니다. 4단계에서 흔들리는 하중을 넣어 주세요(자중은 일정한 "
+                "힘이라 흔들지 않습니다)."
+            )
+        )
 
     report(0.15, tr("정적 변형 계산 중"))
     solve = make_solver(system.Kf.tocsr(), rigid_body_modes(mesh.nodes)[free])
@@ -208,7 +220,7 @@ def solve_harmonic(
     while True:
         omega2, phi = eigenmodes(system, mesh, k)
         natural = np.sqrt(np.clip(omega2, 0, None)) / (2 * np.pi)
-        if np.any(natural <= RIGID_HZ):
+        if np.any(rigid_modes(system, mesh, omega2, phi)):
             raise SolverError("unstable")
         top = f_hi if f_hi > 0 else AUTO_MARGIN * natural[min(project.n_modes, len(natural)) - 1]
         if natural[-1] >= MODE_MARGIN * top or k >= MAX_MODES or len(natural) < k:

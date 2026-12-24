@@ -109,35 +109,29 @@ def solve_buckling(
     Kf, Kgf = K[free][:, free].tocsr(), Kg[free][:, free].tocsr()
 
     report(0.6, tr("좌굴 하중 계산 중"))
-    # K φ = λ (-Kg) φ with K positive definite and Kg indefinite: ARPACK "buckling" mode.
-    # Eigenvalues closest to the shift come first; negative ones (load reversal) are
-    # dropped. Ask for a few extra first and for many more only if the negative ones took
-    # too many places: every requested pair costs ~10 back-substitutions (2n+4 always
-    # was 150 of them, 14 s on a 94k-DOF bracket).
-    sigma = 1e-3
-    # buckling mode inverts K - σ(-Kg); with σ this small it stays positive definite
-    OPinv = inverse_operator(Kf + sigma * Kgf, rigid_body_modes(mesh.nodes)[free])
-    lam = phi = None
-    for k in dict.fromkeys((min(n_modes + 3, len(free) - 2), min(2 * n_modes + 4, len(free) - 2))):
-        try:
-            lam, phi = spla.eigsh(
-                Kf, k=k, M=-Kgf, sigma=sigma, mode="buckling", which="LM", maxiter=300,
-                OPinv=OPinv,
-            )  # fmt: skip
-        except spla.ArpackNoConvergence as e:
-            # no buckling mode anywhere near practical load levels (only tiny local
-            # compression)
-            lam, phi = e.eigenvalues, e.eigenvectors
-            if len(lam) == 0:
-                raise SolverError(tr(NO_COMPRESSION)) from e
-        except RuntimeError as e:
-            raise SolverError("not converged") from e
-        if np.count_nonzero(lam > 1e-9) >= n_modes:
-            break
-    positive = lam > 1e-9
+    # K φ = λ (-Kg) φ with K positive definite and Kg indefinite, solved as
+    # (-Kg) φ = μ K φ for the largest μ = 1/λ: these are the smallest positive load
+    # factors, whatever their size. (ARPACK's "buckling" mode needs a shift below the
+    # first factor: with the fixed 1e-3 it used, a load far beyond buckling returned a
+    # higher mode as the first, ten times too safe.) Negative μ (the load reversed) sit at
+    # the other end of the spectrum and are never asked for.
+    k = min(n_modes, len(free) - 2)
+    try:
+        mu, phi = spla.eigsh(
+            -Kgf, k=k, M=Kf, which="LA", maxiter=300,
+            Minv=inverse_operator(Kf, rigid_body_modes(mesh.nodes)[free]),
+        )  # fmt: skip
+    except spla.ArpackNoConvergence as e:
+        # no buckling mode anywhere near practical load levels (only tiny local compression)
+        mu, phi = e.eigenvalues, e.eigenvectors
+        if len(mu) == 0:
+            raise SolverError(tr(NO_COMPRESSION)) from e
+    except RuntimeError as e:
+        raise SolverError("not converged") from e
+    positive = mu > 1e-9
     if not positive.any():
         raise SolverError(tr(NO_COMPRESSION))
-    lam, phi = lam[positive], phi[:, positive]
+    lam, phi = 1.0 / mu[positive], phi[:, positive]
     order = np.argsort(lam)[:n_modes]
     factors = lam[order]
     shapes = np.zeros((len(factors), n_dof))

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import numpy as np
+
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import tr
 from kstruct.model import FixtureKind, LoadKind, Material, Project
@@ -35,7 +37,8 @@ def why_not_exact(project: Project, result: StaticResult, new: Material) -> str 
             old=current.poisson_ratio,
             new=new.poisson_ratio,
         )
-    if result.thermal is not None:
+    warm = any(ld.kind == LoadKind.TEMPERATURE and ld.magnitude for ld in project.loads)
+    if result.thermal is not None or warm:
         return tr("열응력은 탄성계수와 열팽창계수에 따라 달라집니다.")
     body = {LoadKind.GRAVITY, LoadKind.CENTRIFUGAL}
     if any(ld.kind in body for ld in project.loads) and current.density != new.density:
@@ -47,7 +50,27 @@ def why_not_exact(project: Project, result: StaticResult, new: Material) -> str 
             return tr("강제 변위로 생기는 응력은 탄성계수에 비례합니다.")
     if project.bolts:
         return tr("볼트와 부품의 강성 비율이 바뀝니다.")
+    if result.gap_closed or _reaches_support(project, result, current, new):
+        # with a gap, what touches depends on how far the parts give: a strip that comes
+        # down on the floor in steel would carry more there when it is softer
+        return tr("벌어져 있던 틈이 닿는 정도가 재료에 따라 달라집니다.")
     return None
+
+
+def _reaches_support(
+    project: Project, result: StaticResult, current: Material, new: Material
+) -> bool:
+    """Whether the displacements scaled to the new material go through the floor or a wall
+    somewhere: contact that the solved result does not have."""
+    from kstruct.fem.floor import planes
+
+    u = result.displacement * (current.youngs_modulus / new.youngs_modulus)
+    slack = 1e-3 * float(np.abs(u).max())
+    for plane in planes(project):
+        x = (result.mesh.nodes + u)[:, plane.axis]
+        if (plane.sign * (x - plane.level)).min() < -slack:
+            return True
+    return False
 
 
 def swap_material(

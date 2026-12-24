@@ -131,10 +131,9 @@ def main() -> None:
     prewarm()  # the first mesh then does not wait for a worker process and Netgen
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    if args:
+    # work left by a crash comes first, also when the program was started with a file
+    if not window.offer_recovery() and args:
         window.load(Path(args[0]))
-    elif window.offer_recovery():
-        pass
     sys.exit(app.exec())
 
 

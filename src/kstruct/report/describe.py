@@ -35,6 +35,16 @@ CONNECTION_TEXTS = {
     ConnectionKind.BOLT: N_("볼트: {a} ↔ {b}"),
 }
 
+# directions people name; anything else is given as components
+DIRECTION_WORDS = (
+    ((1, 0, 0), N_("+X 방향")),
+    ((-1, 0, 0), N_("−X 방향")),
+    ((0, 1, 0), N_("+Y 방향")),
+    ((0, -1, 0), N_("−Y 방향")),
+    ((0, 0, 1), N_("+Z 방향 (위)")),
+    ((0, 0, -1), N_("−Z 방향 (아래)")),
+)
+
 FaceNamer = Callable[[list[FaceRef]], str]
 
 
@@ -126,20 +136,27 @@ def describe_connection(project: Project, c: Connection, faces: FaceNamer | None
     return tr(CONNECTION_TEXTS[c.kind], a=a, b=b)
 
 
+def direction_words(vector) -> str:
+    """ "아래(−Z)" for a vector along an axis, else its components as shares of the whole."""
+    norm = sum(c * c for c in vector) ** 0.5
+    if norm == 0:
+        return "–"
+    unit = [c / norm for c in vector]
+    for axis, words in DIRECTION_WORDS:
+        if sum(a * b for a, b in zip(axis, unit, strict=True)) > 1 - 1e-9:
+            return tr(words)
+    x, y, z = unit
+    return tr("비스듬히 (X {x:+.2f}, Y {y:+.2f}, Z {z:+.2f})", x=x, y=y, z=z)
+
+
 def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) -> str:
     faces = faces or plain_faces(project)
     system = system_of(project)
     if ld.kind == LoadKind.FORCE:
-        fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
         return tr(
-            "힘 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}): {faces}",
-            mag=mag,
-            unit=fq.unit,
-            fx=fx,
-            fy=fy,
-            fz=fz,
+            "힘 {value} {direction}: {faces}",
+            value=_size(system, "force", ld.vector),
+            direction=direction_words(ld.vector),
             faces=faces(ld.faces),
         )
     if ld.kind == LoadKind.PRESSURE:
@@ -150,7 +167,7 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
         )
     if ld.kind == LoadKind.GRAVITY:
         g = (sum(c * c for c in ld.vector) ** 0.5) / GRAVITY
-        return tr("자중 {g:.2g} g", g=g)
+        return tr("자중 {g:.3g} g, {direction}", g=g, direction=direction_words(ld.vector))
     if ld.kind == LoadKind.TORQUE:
         return tr(
             "토크 {value}{axis}: {faces}",
@@ -159,32 +176,19 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
             faces=faces(ld.faces),
         )
     if ld.kind == LoadKind.BEARING:
-        fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
         return tr(
-            "베어링 하중 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}): {faces}",
-            mag=mag,
-            unit=fq.unit,
-            fx=fx,
-            fy=fy,
-            fz=fz,
+            "베어링 하중 {value} {direction}: {faces}",
+            value=_size(system, "force", ld.vector),
+            direction=direction_words(ld.vector),
             faces=faces(ld.faces),
         )
     if ld.kind == LoadKind.REMOTE:
-        fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
         lq = quantity(system, "length")
         px, py, pz = (lq.show(c) for c in (ld.point or (0.0, 0.0, 0.0)))
         return tr(
-            "원격 하중 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}), "
-            "작용점 ({px:.4g}, {py:.4g}, {pz:.4g}) {length}: {faces}",
-            mag=mag,
-            unit=fq.unit,
-            fx=fx,
-            fy=fy,
-            fz=fz,
+            "원격 하중 {value} {direction}, 작용점 ({px:.4g}, {py:.4g}, {pz:.4g}) {length}: {faces}",
+            value=_size(system, "force", ld.vector),
+            direction=direction_words(ld.vector),
             px=px,
             py=py,
             pz=pz,
@@ -192,16 +196,10 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
             faces=faces(ld.faces),
         )
     if ld.kind == LoadKind.MOMENT:
-        mq = quantity(system, "torque")
-        mx, my, mz = (mq.show(c) for c in ld.vector)
-        mag = (mx**2 + my**2 + mz**2) ** 0.5
         return tr(
-            "모멘트 {mag:,.4g} {unit} ({mx:+.4g}, {my:+.4g}, {mz:+.4g}): {faces}",
-            mag=mag,
-            unit=mq.unit,
-            mx=mx,
-            my=my,
-            mz=mz,
+            "모멘트 {value}{axis}: {faces}",
+            value=_size(system, "torque", ld.vector),
+            axis=_axis(ld),
             faces=faces(ld.faces),
         )
     if ld.kind == LoadKind.CENTRIFUGAL:
@@ -242,6 +240,48 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
         "온도 변화 {value}",
         value=fmt(system, "temperature_change", ld.magnitude, "+.1f"),
     )
+
+
+def _size(system: str, kind: str, vector) -> str:
+    """Length of a load vector with its unit: whole numbers as they were typed (1000 N),
+    one decimal otherwise."""
+    norm = sum(c * c for c in vector) ** 0.5
+    shown = quantity(system, kind).show(norm)
+    if shown >= 100 and abs(shown - round(shown)) < 1e-6 * shown:
+        return fmt(system, kind, norm, ",.0f")
+    return fmt(system, kind, norm, ",.1f" if shown >= 100 else ",.4g")
+
+
+def fixture_label(fx: Fixture) -> str:
+    """Short text on a fixture's face in the 3D view."""
+    return tr("대칭면") if fx.symmetry else tr(FIXTURE_NAMES[fx.kind])
+
+
+def load_label(project: Project, ld: Load) -> str:
+    """Short text beside a load's arrow in the 3D view ("" when the arrow says it all)."""
+    system = system_of(project)
+    if ld.kind in (LoadKind.FORCE, LoadKind.BEARING, LoadKind.REMOTE):
+        return _size(system, "force", ld.vector)
+    if ld.kind == LoadKind.MOMENT:
+        return _size(system, "torque", ld.vector)
+    if ld.kind == LoadKind.TORQUE:
+        return fmt(system, "torque", ld.magnitude)
+    if ld.kind == LoadKind.PRESSURE:
+        return fmt(system, "stress", ld.magnitude)
+    if ld.kind == LoadKind.CENTRIFUGAL:
+        return fmt(system, "speed", ld.magnitude, ",.0f")
+    if ld.kind == LoadKind.GRAVITY:
+        g = (sum(c * c for c in ld.vector) ** 0.5) / GRAVITY
+        return tr("자중") if abs(g - 1) < 1e-3 else tr("자중 {g:.3g} g", g=g)
+    if ld.kind == LoadKind.FACE_TEMPERATURE:
+        return fmt(system, "temperature", ld.magnitude, ".4g")
+    if ld.kind == LoadKind.HEAT_FLOW:
+        return fmt(system, "power", ld.magnitude)
+    if ld.kind == LoadKind.CONVECTION:
+        return tr("대류")
+    if ld.kind == LoadKind.RADIATION:
+        return tr("복사")
+    return ""
 
 
 def _axis(ld: Load) -> str:

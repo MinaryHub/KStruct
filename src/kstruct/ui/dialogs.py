@@ -28,7 +28,14 @@ from PySide6.QtWidgets import (
 from kstruct import __version__, standards
 from kstruct.i18n import tr
 from kstruct.model import Material
-from kstruct.paths import environment_summary, log_path, notices_text, user_materials_path
+from kstruct.paths import (
+    environment_summary,
+    keep_damaged,
+    log_path,
+    notices_text,
+    user_materials_path,
+    write_text,
+)
 from kstruct.ui.help import with_help
 from kstruct.ui.unit_spin import UnitSpinBox
 from kstruct.units import quantity
@@ -66,26 +73,24 @@ class MaterialDialog(QDialog):
             self.category.setCurrentIndex(max(0, self.category.findData(base.category)))
         form.addRow(tr("종류"), self.category)
 
-        def spin(value, lo, hi, decimals, suffix):
+        def spin(value, lo, hi, decimals, suffix, q=None):
             box = UnitSpinBox()
             box.setRange(lo, hi)
             box.setDecimals(decimals)
             box.setSuffix(f" {suffix}")
-            box.setValue(value)
+            box.show_exact(value, q)
             return box
 
-        b = base
+        b = self._base = base
         self.E = spin((b.youngs_modulus if b else 200_000) / 1000, 0.01, 2000, 1, "GPa")
         self.nu = spin(b.poisson_ratio if b else 0.3, 0.0, 0.499, 3, "")
         self.density = spin(b.density * 1e12 if b else 7850, 1, 30000, 0, "kg/m³")
-        self.yield_ = spin(stress.show(b.yield_strength if b else 250), 0.1, 1e7, 1, stress.unit)
-        self.uts = spin(stress.show(b.tensile_strength if b else 400), 0.1, 1e7, 1, stress.unit)
+        self.yield_ = spin(b.yield_strength if b else 250, 0.1, 1e7, 1, stress.unit, stress)
+        self.uts = spin(b.tensile_strength if b else 400, 0.1, 1e7, 1, stress.unit, stress)
         self.alpha = spin((b.thermal_expansion if b else 12e-6) * 1e6, 0, 1000, 2, "×10⁻⁶/K")
         self.k = spin(b.thermal_conductivity if b else 50, 0, 2000, 2, "W/(m·K)")
         self.cp = spin((b.specific_heat * 1e-6) if b else 460, 0, 20000, 0, "J/(kg·K)")
-        self.fatigue = spin(
-            stress.show(b.fatigue_limit) if b and b.fatigue_limit else 0, 0, 1e7, 1, stress.unit
-        )
+        self.fatigue = spin((b.fatigue_limit or 0) if b else 0, 0, 1e7, 1, stress.unit, stress)
         self.tmax = spin(
             temp.show(b.max_service_temperature) if b and b.max_service_temperature else 0,
             -300,
@@ -136,39 +141,73 @@ class MaterialDialog(QDialog):
             id=self._id,
             name=self.name.text().strip(),
             category=self.category.currentData(),
-            youngs_modulus=self.E.value() * 1000,
-            poisson_ratio=self.nu.value(),
-            density=self.density.value() * 1e-12,
-            yield_strength=s.parse(self.yield_.value()),
-            tensile_strength=s.parse(self.uts.value()),
-            thermal_expansion=self.alpha.value() * 1e-6,
-            thermal_conductivity=self.k.value(),
-            specific_heat=self.cp.value() * 1e6,
-            fatigue_limit=s.parse(self.fatigue.value()) if self.fatigue.value() > 0 else None,
+            youngs_modulus=self.E.exact() * 1000,
+            poisson_ratio=self.nu.exact(),
+            density=self.density.exact() * 1e-12,
+            yield_strength=self.yield_.exact(s),
+            tensile_strength=self.uts.exact(s),
+            thermal_expansion=self.alpha.exact() * 1e-6,
+            thermal_conductivity=self.k.exact(),
+            specific_heat=self.cp.exact() * 1e6,
+            fatigue_limit=self.fatigue.exact(s) if self.fatigue.value() > 0 else None,
             max_service_temperature=t.parse(self.tmax.value()) if self.tmax.value() != 0 else None,
             ductile=self.ductile.isChecked(),
             designations={},
+            **self._carried_over(),
         )
+
+    def _carried_over(self) -> dict:
+        """What the form does not show stays with a copied or edited material while the
+        values it goes with are the same."""
+        b = self._base
+        if b is None:
+            return {}
+        out = {}
+        same_k = self.k.exact() == b.thermal_conductivity
+        same_uts = self.uts.exact(self._stress) == b.tensile_strength
+        same_yield = self.yield_.exact(self._stress) == b.yield_strength
+        if same_k:
+            out["conductivity_table"] = b.conductivity_table
+        if same_uts and self.ductile.isChecked() == b.ductile:
+            out["compressive_strength"] = b.compressive_strength
+        if same_uts and same_yield:
+            out["tangent_modulus"] = b.tangent_modulus
+        return out
 
 
 # --- user material library (persists across projects) -------------------------------
 
 
-def load_user_library() -> dict[str, Material]:
+def _library_records() -> list | None:
+    """The records in the library file; None when the file cannot be understood."""
     path = user_materials_path()
     try:
         records = json.loads(path.read_text("utf-8")) if path.is_file() else []
-        return {m["id"]: standards.material_from_record(m) for m in records}
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError) as e:
         log.warning("user material library unreadable (%s): %s", path, e)
-        return {}
+        return None
+    return records if isinstance(records, list) else None
+
+
+def load_user_library() -> dict[str, Material]:
+    out = {}
+    for record in _library_records() or []:
+        try:
+            material = standards.material_from_record(record)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("skipped a record of the user material library: %s", e)
+            continue
+        out[material.id] = material
+    return out
 
 
 def save_user_library(materials: dict[str, Material]) -> None:
     path = user_materials_path()
+    if _library_records() is None:  # damaged: keep it for whoever wants to repair it
+        keep_damaged(path)
     try:
         records = [standards.material_record(m) for m in materials.values()]
-        path.write_text(json.dumps(records, ensure_ascii=False, indent=2), "utf-8")
+        write_text(path, json.dumps(records, ensure_ascii=False, indent=2))
     except OSError as e:
         log.warning("cannot write user material library (%s): %s", path, e)
 

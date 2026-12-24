@@ -81,6 +81,8 @@ def _read_binary(data: bytes) -> Node:
         pos += 1
         if end == 0:
             return None, pos
+        if not pos < end <= len(data):  # an offset pointing backwards would loop for ever
+            raise FbxError("FBX node ends outside the file", internal=True)
         name = data[pos : pos + name_len].decode("ascii", "replace")
         pos += name_len
         node = Node(name)
@@ -228,8 +230,15 @@ def _read(data: bytes) -> list[FbxMesh]:
         else _read_ascii(data.decode("utf-8", "replace"))
     )
 
-    unit_cm = _properties70(root.find("GlobalSettings")).get("UnitScaleFactor", [1.0])[0]
-    to_mm = 10.0 * float(unit_cm)
+    settings = _properties70(root.find("GlobalSettings"))
+    to_mm = 10.0 * float(settings.get("UnitScaleFactor", [1.0])[0])
+    # stand the model up: gravity and the floor are along Z here, most FBX files use Y
+    stand = np.eye(4)
+    up = int(settings.get("UpAxis", [2])[0])
+    if up == 1:
+        stand[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    elif up == 0:
+        stand[:3, :3] = [[0, 1, 0], [0, 0, 1], [1, 0, 0]]
 
     objects = root.find("Objects")
     if objects is None:
@@ -259,6 +268,7 @@ def _read(data: bytes) -> list[FbxMesh]:
             world = _local_matrix(model) @ world
             node_id = parent.get(node_id)
         name = own or name
+        world = stand @ world
         verts = (np.c_[verts, np.ones(len(verts))] @ world.T)[:, :3] * to_mm
 
         tris, poly = [], []

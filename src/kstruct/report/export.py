@@ -71,7 +71,10 @@ def export_csv(path: str | Path, project, result, summary=None) -> Path:
     cols = result_columns(project, result, summary)
     data = np.column_stack([np.asarray(v, dtype=float) for _, v in cols])
     header = ",".join(name for name, _ in cols)
-    np.savetxt(path, data, delimiter=",", header=header, comments="", fmt="%.6g")
+    # with a byte order mark: without one Excel shows "°C" and "·" as garbage
+    np.savetxt(
+        path, data, delimiter=",", header=header, comments="", fmt="%.6g", encoding="utf-8-sig"
+    )
     return path
 
 

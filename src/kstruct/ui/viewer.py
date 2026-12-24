@@ -22,6 +22,8 @@ from kstruct.geometry.face_info import similar_faces, tangent_faces
 from kstruct.geometry.tessellate import bounding_diagonal
 from kstruct.i18n import N_, tr
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
+from kstruct.report.describe import fixture_label, load_label
+from kstruct.ui import theme
 
 PART_COLORS = ["#9fb4c7", "#c7b29f", "#a8c79f", "#c79fbf", "#9fc7c3", "#c7c39f"]
 SELECT_COLOR = "#ffd23f"
@@ -36,6 +38,11 @@ FIXTURE_COLORS = {
     FixtureKind.ELASTIC: "#8bb04a",
 }
 LOAD_COLOR = "#e8743b"
+# tags beside loads and fixtures: white text, so darker than the colours they belong to
+LOAD_TAG = "#b0451a"
+FIXTURE_TAG = "#1d7343"
+MARKER_TAG = "#22272e"  # values written on a result
+PREVIEW_OPACITY = 0.45  # arrow of a load that has not been added yet
 BOLT_COLOR = "#4a4f57"
 CLICK_TOLERANCE_PX = 4  # press/release further apart than this is a rotate, not a click
 SNAP_PX = 12  # a dragged part snaps to faces / holes / planes within this many pixels
@@ -58,6 +65,10 @@ VIEWS = [
     ("top", N_("위에서 보기"), "7"),
     ("bottom", N_("아래에서 보기"), "Ctrl+7"),
 ]
+
+# medium weight: the variable font of the window is hair-thin here (VTK reads only its
+# default instance)
+LABEL_FONT = resources.files("kstruct.resources").joinpath("fonts/NotoSansKR-Label.ttf")
 
 # Netgen TRI6 (mid nodes on edges 12, 02, 01) -> VTK quadratic triangle (01, 12, 20)
 _TRI6_TO_VTK = [0, 1, 2, 5, 3, 4]
@@ -116,8 +127,6 @@ class ModelViewer(QWidget):
         layout.addWidget(self._build_strip())
         layout.addWidget(self.plotter, 1)
 
-        from kstruct.ui import theme
-
         self._theme = theme.current()
         self.plotter.set_background(self._theme.viewer_bottom, top=self._theme.viewer_top)
         self.plotter.add_axes()
@@ -147,7 +156,8 @@ class ModelViewer(QWidget):
         self._measure_points: list[np.ndarray] = []
         self._measure_actors: list = []
         self.measure_message = ""  # what the last measuring click found
-        self._overlay: list = []  # arrows etc.
+        self._overlay: list = []  # arrows, tags etc. of the loads and fixtures
+        self._preview: list = []  # the load being set up
         self._mesh_actor = None
         self._result_actor = None
         self._result_extras: list = []
@@ -428,6 +438,7 @@ class ModelViewer(QWidget):
         self._problem_parts.clear()
         self._problem_faces.clear()
         self._overlay.clear()
+        self._preview.clear()
         self._result_extras.clear()
         self._mesh_actor = self._result_actor = self._probe_actor = None
         self._floor_actors = []
@@ -688,7 +699,7 @@ class ModelViewer(QWidget):
         )
 
     def annotate(self, fixtures: list[Fixture], loads: list[Load], bolts=()) -> None:
-        """Color fixture/load/bolt faces and draw load arrows."""
+        """Color fixture/load/bolt faces, draw load arrows and say what each one is."""
         self._face_colors.clear()
         for b in bolts:
             self._face_colors[b.hole_a] = BOLT_COLOR
@@ -702,10 +713,57 @@ class ModelViewer(QWidget):
         for actor in self._overlay:
             self.plotter.remove_actor(actor)
         self._overlay.clear()
+        self.preview_load(None)
         if self._project is not None:
+            labels = []
             for ld in loads:
-                self._draw_load_arrow(ld)
+                actors, where = self._load_arrow(ld)
+                self._overlay += actors
+                if where is not None:
+                    labels.append((where, load_label(self._project, ld)))
+            self._overlay += self._labels(labels, LOAD_TAG)
+            labels = []
+            for fx in fixtures:
+                if fx.faces:  # one word per fixture, on its first face
+                    where, _ = self._face_center_normal(fx.faces[:1])
+                    labels.append((where, fixture_label(fx)))
+            self._overlay += self._labels(labels, FIXTURE_TAG)
         self._repaint()
+
+    def preview_load(self, load: Load | None, label: str = "") -> None:
+        """A pale arrow for the load being set up in step 4 (None: nothing)."""
+        had = bool(self._preview)
+        for actor in self._preview:
+            self.plotter.remove_actor(actor)
+        self._preview.clear()
+        if load is not None and self._project is not None and self._meshes:
+            actors, where = self._load_arrow(load, opacity=PREVIEW_OPACITY)
+            self._preview += actors
+            if where is not None and label:
+                self._preview += self._labels([(where, label)], LOAD_TAG)
+        if had or self._preview:
+            self.plotter.render()
+
+    def _labels(self, items: list[tuple[np.ndarray, str]], colour: str) -> list:
+        """Text tags beside points of the model; returns their actors."""
+        items = [(where, text) for where, text in items if text]
+        if not items:
+            return []
+        actor = self.plotter.add_point_labels(
+            np.array([where for where, _ in items], dtype=float),
+            [text for _, text in items],
+            font_size=round(13 * theme.text_scale()),
+            text_color="white",
+            shape_color=colour,
+            shape_opacity=0.9,
+            margin=4,
+            show_points=False,
+            always_visible=True,
+            pickable=False,
+            reset_camera=False,
+        )
+        _label_font(actor)
+        return [actor]
 
     def _face_center_normal(self, refs: list[FaceRef]) -> tuple[np.ndarray, np.ndarray]:
         centers, normals, areas = [], [], []
@@ -723,37 +781,47 @@ class ModelViewer(QWidget):
         n = np.sum(normals, axis=0)
         return c, n / (np.linalg.norm(n) or 1.0)
 
-    def _draw_load_arrow(self, load: Load) -> None:
+    def _load_arrow(self, load: Load, opacity: float = 1.0) -> tuple[list, np.ndarray | None]:
+        """Draw a load: (its actors, the point its label belongs to or None)."""
         diag = max(bounding_diagonal(p.shape) for p in self._project.parts)
         length = 0.15 * diag
+        actors: list = []
+
+        def draw(mesh, **options) -> None:
+            actors.append(
+                self.plotter.add_mesh(
+                    mesh, color=LOAD_COLOR, opacity=opacity, pickable=False, **options
+                )
+            )
+
         if load.kind == LoadKind.GRAVITY:
-            center = np.mean([m.center for m in self._meshes.values()], axis=0)
+            # above the middle of what is there, clear of the model
+            boxes = np.array([m.bounds for m in self._meshes.values()])
+            lo, hi = boxes[:, ::2].min(axis=0), boxes[:, 1::2].max(axis=0)
+            center = 0.5 * (lo + hi)
             direction = np.asarray(load.vector, dtype=float)
+            norm = np.linalg.norm(direction)
+            if norm > 0:
+                reach = 0.5 * float(np.abs(direction / norm) @ (hi - lo))
+                center = center - direction / norm * (reach + 0.3 * length)
         elif load.kind == LoadKind.REMOTE and load.faces and load.point is not None:
             # the arrow at the point the force acts on, and a line to the faces
             face_center, _ = self._face_center_normal(load.faces)
             center = np.asarray(load.point, dtype=float)
             direction = np.asarray(load.vector, dtype=float)
-            link = pv.Line(face_center, center)
-            self._overlay.append(
-                self.plotter.add_mesh(link, color=LOAD_COLOR, line_width=2, pickable=False)
-            )
+            draw(pv.Line(face_center, center), line_width=2)
         elif load.kind == LoadKind.MOMENT and load.faces:
             # moment vector as a double-headed arrow (engineering convention)
             center, _ = self._face_center_normal(load.faces)
             direction = np.asarray(load.vector, dtype=float)
             norm = np.linalg.norm(direction)
             if norm == 0:
-                return
+                return actors, None
             direction = direction / norm
             for back in (0.0, 0.25):
-                tip = pv.Arrow(
-                    start=center + direction * length * back,
-                    direction=direction,
-                    scale=0.75 * length,
-                )
-                self._overlay.append(self.plotter.add_mesh(tip, color=LOAD_COLOR, pickable=False))
-            return
+                start = center + direction * length * back
+                draw(pv.Arrow(start=start, direction=direction, scale=0.75 * length))
+            return actors, center + direction * 1.05 * length
         elif load.kind in (LoadKind.FORCE, LoadKind.PRESSURE, LoadKind.BEARING) and load.faces:
             center, normal = self._face_center_normal(load.faces)
             if load.kind == LoadKind.PRESSURE:
@@ -766,20 +834,19 @@ class ModelViewer(QWidget):
             direction = np.asarray(load.vector, dtype=float) * np.sign(load.magnitude or 1)
             norm = np.linalg.norm(direction)
             if norm == 0:
-                return
+                return actors, None
             direction = direction / norm
-            line = pv.Line(center - direction * length, center + direction * length)
-            self._overlay.append(
-                self.plotter.add_mesh(line, color=LOAD_COLOR, line_width=3, pickable=False)
-            )
+            draw(pv.Line(center - direction * length, center + direction * length), line_width=3)
+        elif load.faces:  # heat conditions: no direction, only the label on the face
+            return actors, self._face_center_normal(load.faces[:1])[0]
         else:
-            return
+            return actors, None
         norm = np.linalg.norm(direction)
         if norm == 0:
-            return
+            return actors, None
         direction = direction / norm
-        arrow = pv.Arrow(start=center - direction * length, direction=direction, scale=length)
-        self._overlay.append(self.plotter.add_mesh(arrow, color=LOAD_COLOR, pickable=False))
+        draw(pv.Arrow(start=center - direction * length, direction=direction, scale=length))
+        return actors, center - direction * 1.05 * length
 
     def _repaint(self) -> None:
         selected = set(self._selection)
@@ -925,8 +992,11 @@ class ModelViewer(QWidget):
             [f"{label} {value:.4g} {field.unit}".rstrip() for label, _, value in marks],
             point_size=14,
             point_color=self._theme.viewer_text,
-            font_size=13,
-            shape_opacity=0.8,
+            font_size=round(14 * theme.text_scale()),
+            text_color="white",
+            shape_color=MARKER_TAG,
+            shape_opacity=0.9,
+            margin=4,
             always_visible=True,
             pickable=False,
         )
@@ -1003,11 +1073,15 @@ class ModelViewer(QWidget):
             [f"{value:.4g} {self._result_field.unit}"],
             point_size=12,
             point_color="#e8743b",
-            font_size=14,
-            shape_opacity=0.85,
+            font_size=round(14 * theme.text_scale()),
+            text_color="white",
+            shape_color=MARKER_TAG,
+            shape_opacity=0.9,
+            margin=4,
             always_visible=True,
             pickable=False,
         )
+        _label_font(self._probe_actor)
         self.probed.emit(f"{self._result_field.title}: {value:.4g} {self._result_field.unit}")
         self.plotter.render()
 
@@ -1815,7 +1889,7 @@ def section_surface(
 
 def _label_font(actor) -> None:
     """Point labels (add_point_labels) in the bundled font: VTK's own has no Hangul."""
-    font = str(resources.files("kstruct.resources").joinpath("fonts/NotoSansKR.ttf"))
+    font = str(LABEL_FONT)
     try:
         hierarchy = actor.GetMapper().GetInputAlgorithm()
         prop = hierarchy.GetTextProperty()
@@ -1827,7 +1901,7 @@ def _label_font(actor) -> None:
 
 def _use_korean_font(scalar_bar) -> None:
     """VTK's built-in fonts have no Hangul; render scalar bar text with the bundled font."""
-    font = str(resources.files("kstruct.resources").joinpath("fonts/NotoSansKR.ttf"))
+    font = str(LABEL_FONT)
     for prop in (scalar_bar.GetTitleTextProperty(), scalar_bar.GetLabelTextProperty()):
         prop.SetFontFamily(VTK_FONT_FILE)
         prop.SetFontFile(font)

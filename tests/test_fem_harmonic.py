@@ -123,7 +123,7 @@ def test_the_verdict_is_taken_at_resonance_with_reversed_fatigue(bar):
     summary = summarize(project, result, standards.effective_pack(project))
     assert summary.fatigue is not None  # vibration is a fully reversed load
     assert summary.notes[0].startswith("진동 응답")
-    assert "1차 고유진동수" in summary.notes[1]
+    assert "공진" in summary.notes[1] and "1차" in summary.notes[1]
     # 25 x the static 10 MPa is beyond the 235 MPa yield
     assert summary.governing_fos < 1.0
 

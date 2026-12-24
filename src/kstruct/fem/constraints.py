@@ -64,6 +64,41 @@ class Constraints:
         self.penalty_rows.append(np.asarray(dofs))
         self.penalty_coefs.append(np.asarray(coefs, dtype=float))
 
+    def support_forces(
+        self, u: np.ndarray, residual: np.ndarray, stiffness_scale: float, exact: bool
+    ) -> tuple[list[np.ndarray], np.ndarray] | None:
+        """((3,) force each fixture puts on the structure, (3N,) support force at every
+        fixed DOF, whatever holds it). residual = internal forces minus
+        loads, without the constraint equations' own forces: on a fixed DOF it is the
+        support force *plus* whatever the equations through that DOF carry (a part bonded
+        along the edge of a fixed face hands its load over right there), so those come off.
+        exact: the equations were eliminated and carry multipliers instead of penalty
+        springs. None when these cannot be determined although a fixture needs them."""
+        full = self.equation_matrix(with_fixed=True)
+        if exact:
+            mu = self._multipliers(residual)
+            if mu is None:
+                if any(len(eqs) for eqs in self.fixture_equations):
+                    return None
+                mu = np.zeros(full.shape[0])
+        else:
+            mu = -PENALTY_FACTOR * stiffness_scale * (full @ u)
+        at_supports = residual - full.T @ mu
+        pushes = {i: -(Ks @ u) for i, Ks in self.springs}  # elastic supports
+        out = []
+        for i, (dofs, eqs) in enumerate(
+            zip(self.fixture_dofs, self.fixture_equations, strict=True)
+        ):
+            r = np.zeros(3)
+            np.add.at(r, dofs % 3, at_supports[dofs])
+            if i in pushes:
+                r += pushes[i].reshape(-1, 3).sum(axis=0)
+            if len(eqs):
+                own = full[eqs.start : eqs.stop].T @ mu[eqs.start : eqs.stop]
+                r += own.reshape(-1, 3).sum(axis=0)
+            out.append(r)
+        return out, at_supports
+
     def penalty_forces(self, u: np.ndarray, equations: range, stiffness_scale: float) -> np.ndarray:
         """(3,) total force the given penalty equations exert on the structure."""
         alpha = PENALTY_FACTOR * stiffness_scale
@@ -74,15 +109,18 @@ class Constraints:
             np.add.at(total, dofs % 3, force)
         return total
 
-    def equation_matrix(self) -> sp.csr_matrix:
-        """(m, 3N) one row per penalty equation, with the fixed DOFs' columns zeroed."""
+    def equation_matrix(self, with_fixed: bool = False) -> sp.csr_matrix:
+        """(m, 3N) one row per penalty equation, with the fixed DOFs' columns zeroed
+        (unless with_fixed)."""
         n_dof = len(self.fixed)
         if not self.penalty_rows:
             return sp.csr_matrix((0, n_dof))
         sizes = np.array([len(d) for d in self.penalty_rows])
         rows = np.repeat(np.arange(len(sizes)), sizes)
         cols = np.concatenate(self.penalty_rows)
-        vals = np.concatenate(self.penalty_coefs) * ~self.fixed[cols]
+        vals = np.concatenate(self.penalty_coefs)
+        if not with_fixed:
+            vals = vals * ~self.fixed[cols]
         C = sp.csr_matrix((vals, (rows, cols)), shape=(len(sizes), n_dof))
         C.eliminate_zeros()
         return C
@@ -173,29 +211,23 @@ class Constraints:
         slaves = sp.csr_matrix((-X.data, (slave[X.row], X.col)), shape=(n_dof, k))
         return (identity + slaves).tocsr(), masters
 
-    def multiplier_forces(self, residual: np.ndarray) -> np.ndarray | None:
-        """(m, 3) force each penalty equation exerts on the structure when the constraints
-        hold exactly: K u - f = Cᵀ μ on the free DOFs, solved for μ in the least-squares
-        sense. None when the equations are dependent."""
+    def _multipliers(self, residual: np.ndarray) -> np.ndarray | None:
+        """(m,) multiplier μ of each equation when the constraints hold exactly:
+        K u - f = Cᵀ μ on the free DOFs, solved for μ in the least-squares sense.
+        None when the equations are dependent."""
         C = self.equation_matrix()
         m = C.shape[0]
+        mu = np.zeros(m)
         if m == 0:
-            return np.zeros((0, 3))
+            return mu
         r = residual * ~self.fixed
         G = (C @ C.T).tocsc()
-        used = G.diagonal() > 0
-        mu = np.zeros(m)
+        idx = np.flatnonzero(G.diagonal() > 0)
         try:
-            idx = np.flatnonzero(used)
             mu[idx] = sp.linalg.spsolve(G[idx][:, idx], (C @ r)[idx])
         except RuntimeError:
             return None
-        if not np.all(np.isfinite(mu)):
-            return None
-        forces = np.zeros((m, 3))
-        Cc = C.tocoo()
-        np.add.at(forces, (Cc.row, Cc.col % 3), Cc.data * mu[Cc.row])
-        return forces
+        return mu if np.all(np.isfinite(mu)) else None
 
     def penalty_matrix(self, n_dof: int, stiffness_scale: float) -> sp.csr_matrix:
         if not self.penalty_rows:

@@ -36,6 +36,7 @@ from kstruct.fem.constraints import (
     _tri6_shape,
 )
 from kstruct.fem.mesh import FEMesh
+from kstruct.fem.singularity import _tri6_normal
 from kstruct.i18n import tr
 from kstruct.model import Connection
 
@@ -156,13 +157,19 @@ class ContactSet:
         """(P, 2) relative tangential displacement of the slave against the master."""
         return np.einsum("pki,pi->pk", self.tcoefs, u[self.dofs])
 
-    def force(self, u: np.ndarray, alpha: float, alpha_t: float) -> np.ndarray:
+    def force(
+        self, u: np.ndarray, alpha: float, alpha_t: float, movable: np.ndarray | None = None
+    ) -> np.ndarray:
         """(n_dof,) the forces the closed pairs put on the parts: the normal springs and
         the friction (the tangential springs, or mu N along the slide when gross). The
         residual K u - f carries the same forces, but where two sets share a node (a
-        part in the corner between the floor and a wall) only this tells them apart."""
+        part in the corner between the floor and a wall) only this tells them apart.
+        movable: (n_dof,) leave out pairs none of whose DOFs can move (two fixed faces
+        in contact transfer nothing; their gap is round-off times a stiff spring)."""
         out = np.zeros(len(u))
         act = self.active
+        if movable is not None:
+            act = act & movable[self.dofs].any(axis=1)
         if not act.any():
             return out
         dofs = self.dofs[act]
@@ -198,6 +205,7 @@ def build_contact(mesh: FEMesh, connection: Connection) -> ContactSet:
     _, normals, _ = tet10.tri6_load_weights(X[master])
     edge = np.linalg.norm(B - A, axis=1).mean()
     search = 0.5 * edge
+    round_off = _curvature_error(X[master], normals)  # 0 for the flat triangles
 
     tree = cKDTree((A + B + C) / 3)
     k = min(8, len(master))
@@ -214,7 +222,14 @@ def build_contact(mesh: FEMesh, connection: Connection) -> ContactSet:
         t = tris[best]
         n = normals[t]
         N = _tri6_shape(u[best], v[best], w[best])
-        point = u[best] * A[t] + v[best] * B[t] + w[best] * C[t]
+        if round_off[t] > 0.0:
+            # A pin in a hole: the chord of the triangle lies far inside the arc (0.5 mm
+            # on a coarse Ø20 hole), so measure from the curved face itself
+            point = N @ X[master[t]]
+            n = _tri6_normal(X[master[t]][None], (u[best], v[best], w[best]))[0]
+        else:
+            point = u[best] * A[t] + v[best] * B[t] + w[best] * C[t]
+        gap = float((X[node] - point) @ n)
         dofs.append(
             np.concatenate(
                 [node * 3 + np.arange(3), (master[t][:, None] * 3 + np.arange(3)).ravel()]
@@ -222,7 +237,7 @@ def build_contact(mesh: FEMesh, connection: Connection) -> ContactSet:
         )
         coefs.append(np.concatenate([n, (-N[:, None] * n).ravel()]))
         tcoefs.append([np.concatenate([t, (-N[:, None] * t).ravel()]) for t in _tangents(n)])
-        gaps.append((X[node] - point) @ n)
+        gaps.append(0.0 if abs(gap) <= round_off[t] else gap)
     if not dofs:
         raise ConstraintError(tr("접촉면이 서로 너무 멀리 떨어져 있습니다."))
     gap0 = np.array(gaps)
@@ -235,6 +250,40 @@ def build_contact(mesh: FEMesh, connection: Connection) -> ContactSet:
         friction=max(float(connection.friction), 0.0),
         tcoefs=np.array(tcoefs),
     )
+
+
+def _engage_deepest_first(active: np.ndarray, new_active: np.ndarray, g: np.ndarray) -> None:
+    """Hold back pairs that are about to close when they are more than the closed ones, in
+    favour of those that penetrate most (in place). A bar bending down onto the floor goes
+    through it along half its length before any pair is closed; closing them all glued it
+    down, and it then came loose only one row of nodes per iteration, never in time. From
+    its tip the contact grows to the right size in a few steps."""
+    closing = np.flatnonzero(new_active & ~active)
+    if len(closing) <= active.sum():
+        return
+    depth = g[closing]
+    allowed = max(int(active.sum()), int((depth <= 0.9 * depth.min()).sum()))
+    if allowed < len(closing):
+        new_active[closing[np.argsort(depth, kind="stable")[allowed:]]] = False
+
+
+def _curvature_error(X: np.ndarray, normals: np.ndarray) -> np.ndarray:
+    """(T,) how far quadratic triangles X (T, 6, 3) can lie from the smooth face they were
+    made on; 0 for flat ones. A parabola through three points of an arc of angle θ misses
+    the arc by edge·θ³/512; four times that covers the inside of a triangle. A gap below
+    it is the mesh, not a clearance (left in, it squeezed a pin that just fits)."""
+    size = np.linalg.norm(X[:, 1] - X[:, 0], axis=1)
+    bulge = np.abs(np.einsum("tki,ti->tk", X[:, 3:] - X[:, :1], normals)).max(axis=1)
+    bent = bulge > 1e-6 * size
+    out = np.zeros(len(X))
+    if bent.any():
+        corners = [_tri6_normal(X[bent], L) for L in ((1.0, 0, 0), (0, 1.0, 0), (0, 0, 1.0))]
+        turn = np.zeros(int(bent.sum()))
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            cos = np.clip(np.einsum("ti,ti->t", corners[a], corners[b]), -1.0, 1.0)
+            turn = np.maximum(turn, np.arccos(cos))
+        out[bent] = np.maximum(size[bent] * turn**3 / 128, 1e-9 * size[bent])
+    return out
 
 
 def _tangents(n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -690,7 +739,10 @@ class ContactSolver:
                 pressure = -spring[cs.active & (spring < 0)]
                 force_tol = max(1e-9 * load_scale, 1e-3 * (pressure.max() if len(pressure) else 0))
                 new_active = np.where(cs.active, spring <= force_tol, g < -max(cs.tol, geom_tol))
-                frozen = count >= MAX_FLIPS
+                _engage_deepest_first(cs.active, new_active, g)
+                # over the cap a pair stays open but is never glued shut: a pulling pair
+                # held closed turned a strip touching down into one stuck to the floor
+                frozen = (count >= MAX_FLIPS) & ~cs.active
                 new_active = np.where(frozen, cs.active, new_active)
                 flipped = new_active != cs.active
                 count += flipped
@@ -701,8 +753,9 @@ class ContactSolver:
                     forces_changed |= moved
                 cs.active = new_active
             log.debug(
-                "contact iteration: %d open/closed changes so far, springs %s, forces %s",
+                "contact iteration: %d changes so far, %d closed, springs %s, forces %s",
                 sum(int(x.sum()) for x in flips),
+                sum(int(cs.active.sum()) for cs in self.contacts),
                 "changed" if changed else "same",
                 "moving" if forces_changed else "settled",
             )

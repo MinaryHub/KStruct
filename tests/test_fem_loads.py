@@ -147,5 +147,5 @@ def test_new_loads_round_trip_and_describe(tmp_path):
     assert loaded.loads == project.loads
     texts = [describe_load(loaded, ld) for ld in loaded.loads]
     assert texts[0].startswith("토크 12 N·m, Z 축")
-    assert texts[1].startswith("베어링 하중 500.0 N")
+    assert texts[1].startswith("베어링 하중 500 N")
     assert texts[2].startswith("원심력 3,000 rpm, Z 축")

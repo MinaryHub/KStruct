@@ -12,8 +12,8 @@ import traceback
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QLibraryInfo, QSize, Qt, QTimer, QTranslator, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -50,17 +50,17 @@ from kstruct.geometry import GeometryImportError, load_cad
 from kstruct.geometry.assembly import (
     bounds,
     default_floor,
-    keep_connection_kinds,
     matrix,
     move_part,
     place_beside,
     planes_support,
+    reconnect,
     set_placement,
     support_faces,
     translation,
 )
-from kstruct.geometry.contacts import find_touching_faces
-from kstruct.geometry.mesh_import import MESH_SUFFIXES
+from kstruct.geometry.face_info import face_at
+from kstruct.geometry.mesh_import import MESH_SUFFIXES, suspicious_size
 from kstruct.geometry.samples import bolted_plates, l_bracket, two_plates, write_step
 from kstruct.geometry.step_import import IGES_SUFFIXES, STEP_SUFFIXES
 from kstruct.i18n import N_, tr, tr_data
@@ -69,6 +69,9 @@ from kstruct.model import (
     TEMPERATURE_REFERENCES,
     THERMAL_LOADS,
     AnalysisKind,
+    FaceRef,
+    Fixture,
+    FixtureKind,
     Load,
     LoadKind,
     Project,
@@ -86,16 +89,20 @@ from kstruct.project_io import (
     to_document,
 )
 from kstruct.report.summary import (
+    BOLT_TARGET,
     VERDICT_STYLE,
     CaseOverview,
     Summary,
     compare_cases,
+    factor_text,
     format_duration,
+    net_load,
     summarize,
     summarize_buckling,
     summarize_modal,
     summarize_thermal,
 )
+from kstruct.solved import Run, SolvedRuns, result_key
 from kstruct.ui import prefs, steps, theme
 from kstruct.ui.dialogs import AboutDialog, save_bug_report
 from kstruct.ui.help import HelpDialog, topic
@@ -106,6 +113,7 @@ from kstruct.ui.updates import (
     open_discussion,
 )
 from kstruct.ui.viewer import ModelViewer, ResultField
+from kstruct.ui.widgets import StepGuide
 from kstruct.ui.worker import Cancelled, JobHandle, run_job
 from kstruct.units import fmt, quantity, system_of
 
@@ -127,7 +135,7 @@ MOUSE_HELP = [
     (N_("파일 끌어다 놓기"), N_("모델·프로젝트 열기")),
 ]
 MAX_UNDO = 50  # steps kept in the undo history
-SIDE_MIN_WIDTH = 340  # px; widened when a step's panel needs more (see _fit_side)
+SIDE_MIN_WIDTH = 340  # px; widened when a step's panel needs more (see fit_side)
 SAMPLES = {"bracket": l_bracket, "two_plates": two_plates, "bolted": bolted_plates}
 SAMPLE_PART_NAMES = {
     "bracket": [N_("브래킷")],
@@ -147,23 +155,6 @@ STEP_NAMES = [
     N_("7. 결과"),
 ]
 THERMAL_FIELDS = [("temp", N_("온도")), ("flux", N_("열 흐름 (열유속)"))]
-# shown in the status bar when a step is opened and its input is still missing
-NEXT_HINTS = {
-    1: N_("다음에 할 일: 부품마다 재료를 고르세요."),
-    0: N_(
-        "다음에 할 일: 부품이 여러 개면 3D 화면에서 끌어 조립하고(가까이 가면 맞춰 붙음), 부품 "
-        "사이 연결(접합·얹힘·볼트)을 정하세요."
-    ),
-    2: N_(
-        "다음에 할 일: 3D 화면에서 붙잡힌 면(볼트 구멍·바닥 등)을 클릭하고 "
-        "'선택한 면을 고정'을 누르세요."
-    ),
-    3: N_("다음에 할 일: 힘을 받는 면을 클릭하고 종류·크기·방향을 정한 뒤 '하중 추가'를 누르세요."),
-    4: N_(
-        "다음에 할 일: '메시 만들기'를 누르세요. 바로 6단계로 가도 메시는 자동으로 만들어집니다."
-    ),
-    5: N_("다음에 할 일: 확인 목록이 모두 ✔이면 '해석 시작'(F5)을 누르세요."),
-}
 STEP_KEYS = [
     "step.open",
     "step.material",
@@ -233,6 +224,21 @@ def friendly_error(e: Exception) -> str:
     return tr("예상하지 못한 오류가 발생했습니다:\n{kind}: {error}", kind=type(e).__name__, error=e)
 
 
+def translate_qt(app: QApplication, language: str) -> None:
+    """Qt's own texts (예/아니요, 취소, the copy / paste menus) in the UI language."""
+    old = getattr(app, "_kstruct_qt_text", None)
+    if old is not None:
+        app.removeTranslator(old)
+        app._kstruct_qt_text = None
+    if language == "en":  # what Qt says without a translation
+        return
+    text = QTranslator(app)
+    folder = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    if text.load(f"qtbase_{language}", folder):
+        app.installTranslator(text)
+        app._kstruct_qt_text = text  # Qt keeps no reference of its own
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -259,7 +265,10 @@ class MainWindow(QMainWindow):
         self._mesh_check_line: str | None = None  # outcome of the last mesh check
         self.showing_envelope = False
         self._solved_quality: str | None = None  # mesh preset the current result used
+        self._runs = SolvedRuns()  # results that come back when the project does
+        self._run: Run | None = None  # the one shown now
         self._dirty = False  # unsaved changes (drives autosave and the close prompt)
+        self._recovered: Path | None = None  # autosave of a crashed run this work is from
         self.ask_before_close = True  # tests switch the "save changes?" prompt off
         self._sample_files: set[Path] = set()
         self.materials: dict = {}
@@ -274,10 +283,15 @@ class MainWindow(QMainWindow):
         self._restoring = False
 
         app = QApplication.instance()
-        self.theme = theme.apply(app, prefs.theme()) if app is not None else theme.current()
+        self.theme = (
+            theme.apply(app, prefs.theme(), prefs.text_size())
+            if app is not None
+            else theme.current()
+        )
         self.setWindowIcon(theme.app_icon())
         if app is not None:
             app.setWindowIcon(self.windowIcon())
+            translate_qt(app, i18n.language())
         self.viewer = ModelViewer()
         self.viewer.apply_theme(self.theme)
         self.viewer.colorblind = prefs.colorblind()
@@ -322,7 +336,7 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._autosave)
         self._autosave_timer.start()
         self._go(STEP_OPEN)
-        self.statusBar().showMessage(tr("'파일 열기'로 STEP 파일을 불러오거나 예제를 눌러 보세요."))
+        self.panels[STEP_OPEN].refresh()
 
     # --- layout ----------------------------------------------------------------------
 
@@ -353,6 +367,8 @@ class MainWindow(QMainWindow):
         rule.setStyleSheet(f"color: {self.theme.border};")
         self._rule = rule
         layout.addWidget(rule)
+        self.guide = StepGuide()  # what to do now
+        layout.addWidget(self.guide)
 
         self.stack = QStackedWidget()
         for panel in self.panels:
@@ -375,15 +391,23 @@ class MainWindow(QMainWindow):
         footer = QWidget()
         footer.setObjectName("stepFooter")
         footer.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        buttons = QHBoxLayout(footer)
-        buttons.setContentsMargins(16, 10, 16, 10)
+        box = QVBoxLayout(footer)
+        box.setContentsMargins(16, 10, 16, 10)
+        box.setSpacing(8)
+        # the action of the step stands here too, so it never scrolls out of sight
+        solve, result = self.panels[STEP_SOLVE], self.panels[STEP_RESULT]
+        box.addWidget(solve.job_row)
+        buttons = QHBoxLayout()
         self.prev_btn = QPushButton(tr("이전"))
         self.next_btn = QPushButton(tr("다음 단계"))
-        theme.mark(self.next_btn, primary="true")
         self.prev_btn.clicked.connect(lambda: self._go(self.nav.currentRow() - 1))
-        self.next_btn.clicked.connect(lambda: self._go(self.nav.currentRow() + 1))
+        self.next_btn.clicked.connect(self._next)
         buttons.addWidget(self.prev_btn)
+        buttons.addWidget(solve.cancel)
+        buttons.addWidget(solve.run, 1)
+        buttons.addWidget(result.report, 1)
         buttons.addWidget(self.next_btn, 1)
+        box.addLayout(buttons)
         layout.addWidget(footer)
         return side
 
@@ -426,11 +450,15 @@ class MainWindow(QMainWindow):
         formats.setProperty("role", "hint")
         box.addWidget(formats)
 
+        first = QHBoxLayout()
         tour = QPushButton(tr("처음이라면: 1분 둘러보기"))
-        tour.setFlat(True)
-        tour.setCursor(Qt.CursorShape.PointingHandCursor)
         tour.clicked.connect(self.start_tour)
-        box.addWidget(tour)
+        first.addWidget(tour, 1)
+        finished = QPushButton(tr("완성 예제의 결과 먼저 보기"))
+        finished.setToolTip(tr("재료·고정·하중이 다 들어 있는 브래킷을 바로 해석해 보여 줍니다."))
+        finished.clicked.connect(self.open_finished_sample)
+        first.addWidget(finished, 1)
+        box.addLayout(first)
 
         box.addSpacing(10)
         section = QLabel(tr("예제로 시작하기"))
@@ -473,7 +501,7 @@ class MainWindow(QMainWindow):
             link.clicked.connect(lambda _=False, p=path: self.load(p))
             self._welcome_recent.addWidget(link)
 
-    def _fit_side(self) -> None:
+    def fit_side(self) -> None:
         """Keep the side bar at least as wide as the current step's panel needs: it does
         not scroll sideways, so a bar dragged narrower would cut the panel's right edge
         off (rows of buttons need up to ~400 px, more in English)."""
@@ -486,6 +514,14 @@ class MainWindow(QMainWindow):
         )
         self._side.setMinimumWidth(max(SIDE_MIN_WIDTH, need))
 
+    # what the step panels may use
+    def go(self, step: int) -> None:
+        self._go(step)
+
+    def stage(self) -> steps.StepPanel:
+        """The panel of the step that is open."""
+        return self.panels[max(0, self.nav.currentRow())]
+
     def _show_pane(self) -> None:
         """Welcome page without a project, the 3D view with one."""
         if self.project is None:
@@ -494,6 +530,7 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self) -> None:
         bar = self.addToolBar(tr("기본"))
+        self.toolbar = bar
         bar.setMovable(False)
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -581,7 +618,13 @@ class MainWindow(QMainWindow):
         contact.setMenu(self.contact_menu)
         bar.widgetForAction(contact).setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         action(tr("문제 보고"), self.report_problem, "help.report", icon="report", icon_only=True)
-        action(tr("화면 색"), self.toggle_theme, "view.theme", icon="theme", icon_only=True)
+        self.theme_button = QToolButton()
+        self.theme_button.setIcon(theme.icon("theme"))
+        self._icons.append((self.theme_button, "theme"))
+        self.theme_button.setToolTip(topic("view.theme").short)
+        self.theme_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.theme_button.setMenu(self._build_appearance_menu(self.theme_button))
+        bar.addWidget(self.theme_button)
         self.info_button = QToolButton()
         self.info_button.setIcon(theme.icon("info"))
         self._icons.append((self.info_button, "info"))
@@ -605,6 +648,37 @@ class MainWindow(QMainWindow):
             item.setChecked(code == prefs.language())
         self.info_button.setMenu(info_menu)
         bar.addWidget(self.info_button)
+        self._fit_toolbar()
+
+    def _build_appearance_menu(self, parent: QWidget) -> QMenu:
+        """Colours and text size, each a list with the current choice ticked."""
+        menu = QMenu(parent)
+        self._appearance: dict[tuple[str, str], QAction] = {}
+        for title, what, names, current in (
+            (tr("화면 색"), "name", theme.THEME_NAMES, prefs.theme()),
+            (tr("글자 크기"), "size", theme.TEXT_SIZE_NAMES, prefs.text_size()),
+        ):
+            menu.addAction(title).setEnabled(False)
+            group = QActionGroup(menu)
+            for key, label in names.items():
+                a = menu.addAction(tr(label))
+                a.setCheckable(True)
+                a.setChecked(key == current)
+                a.triggered.connect(lambda _=False, w=what, k=key: self.set_appearance(**{w: k}))
+                group.addAction(a)
+                self._appearance[what, key] = a
+            menu.addSeparator()
+        return menu
+
+    def _fit_toolbar(self) -> None:
+        """Large text does not fit beside every icon: the icons and their tooltips do."""
+        style = (
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            if theme.text_scale() < 1.1
+            else Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        self.toolbar.setToolButtonStyle(style)
+        self.recent_button.setToolButtonStyle(style)
 
     def start_tour(self) -> None:
         """A one-minute guided tour of the window (opens the sample bracket first when
@@ -630,7 +704,7 @@ class MainWindow(QMainWindow):
                 tr("입력 패널"),
                 tr(
                     "지금 단계의 입력을 여기서 합니다. 항목 옆의 ? 를 누르면 쉬운 설명이 "
-                    "나오고, 아래 상태 표시줄이 다음에 할 일을 알려 줍니다."
+                    "나오고, 단계 아래의 색 띠가 지금 할 일을 알려 줍니다."
                 ),
             ),
             (
@@ -646,7 +720,7 @@ class MainWindow(QMainWindow):
                 lambda: self.next_btn,
                 tr("다음 단계"),
                 tr(
-                    "입력이 끝나면 '다음 단계'를 누르세요. 6단계에서 해석을 시작하면 "
+                    "입력이 끝나면 '다음 단계'를 누르세요. 6단계의 '해석 시작'도 이 자리에 있고, 끝나면 "
                     "7단계에 판정과 색 지도가 나옵니다."
                 ),
             ),
@@ -797,10 +871,25 @@ class MainWindow(QMainWindow):
             self.load(path)
 
     def may_discard(self) -> bool:
-        """Before something replaces the current project: ask if it has unsaved changes."""
+        """Before something replaces or closes the current project: offer to save unsaved
+        changes. False when the user wants to stay."""
         if self.project is None or not self._dirty or not self.ask_before_close:
             return True
-        return self._confirm(tr("저장하지 않은 변경이 있습니다. 저장하지 않고 다른 파일을 열까요?"))
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr("저장하지 않은 변경"))
+        box.setText(tr("저장하지 않은 변경이 있습니다. 프로젝트를 저장할까요?"))
+        save = box.addButton(tr("저장"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr("저장 안 함"), QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(tr("취소"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.exec()
+        if box.clickedButton() is cancel:
+            return False
+        if box.clickedButton() is save:
+            self.save_project()
+            return not self._dirty  # still unsaved: the save dialog was cancelled or failed
+        return True
 
     def choose_language(self, lang: str) -> None:
         """Saved now, applied at the next start (widgets are built with their texts)."""
@@ -845,18 +934,30 @@ class MainWindow(QMainWindow):
 
     def toggle_theme(self) -> None:
         """Switch between the light and the dark look and remember the choice."""
-        name = "dark" if self.theme.name == "light" else "light"
-        prefs.set_theme(name)
-        self.theme = theme.apply(QApplication.instance(), name)
+        self.set_appearance(name="light" if self.theme.name == "dark" else "dark")
+
+    def set_appearance(self, name: str | None = None, size: str | None = None) -> None:
+        """Colours (theme.THEMES) and text size (theme.TEXT_SIZES), remembered."""
+        if name is not None:
+            prefs.set_theme(name)
+        if size is not None:
+            prefs.set_text_size(size)
+        name, size = prefs.theme(), prefs.text_size()
+        self.theme = theme.apply(QApplication.instance(), name, size)
+        self._appearance["name", name].setChecked(True)
+        self._appearance["size", size].setChecked(True)
         for holder, icon_name in self._icons:
             holder.setIcon(theme.icon(icon_name))
         self._rule.setStyleSheet(f"color: {self.theme.border};")
         self.viewer.apply_theme(self.theme)
+        self.nav.refit()
         self.nav.viewport().update()
+        self._fit_toolbar()
         if self.project is not None:
             self.panels[self.nav.currentRow()].refresh()
         if self.result is not None and self.nav.currentRow() == STEP_RESULT:
             self.show_result()
+        QTimer.singleShot(0, self.fit_side)
 
     def _fill_recent_menu(self) -> None:
         self.recent_menu.clear()
@@ -880,27 +981,13 @@ class MainWindow(QMainWindow):
         prefs.set_window_state(bytes(self.saveGeometry().data()), self._splitter.sizes())
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if not self.may_discard():
+            event.ignore()
+            return
         if self._job is not None:  # don't leave a solve running behind a closed window
             self._job.cancel()
-        if self.project is not None and self._dirty and self.ask_before_close:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Question)
-            box.setWindowTitle(tr("저장하지 않은 변경"))
-            box.setText(tr("저장하지 않은 변경이 있습니다. 프로젝트를 저장할까요?"))
-            save = box.addButton(tr("저장"), QMessageBox.ButtonRole.AcceptRole)
-            box.addButton(tr("저장 안 함"), QMessageBox.ButtonRole.DestructiveRole)
-            cancel = box.addButton(tr("취소"), QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            if box.clickedButton() is cancel:
-                event.ignore()
-                return
-            if box.clickedButton() is save:
-                self.save_project()
-                if self._dirty:  # the save dialog was cancelled
-                    event.ignore()
-                    return
         self._autosave_timer.stop()
-        prefs.clear_autosave()
+        self._forget_autosave()
         self._save_window_state()
         self.viewer.shutdown()
         super().closeEvent(event)
@@ -915,6 +1002,13 @@ class MainWindow(QMainWindow):
             log.info("autosaved")
         except Exception:  # never let the timer kill the app
             log.exception("autosave failed")
+
+    def _forget_autosave(self) -> None:
+        """The work is saved (or given up): this window's copies are not needed any more."""
+        prefs.clear_autosave()
+        if self._recovered is not None:
+            prefs.clear_autosave(self._recovered)
+            self._recovered = None
 
     def offer_recovery(self) -> bool:
         """At start-up: load the autosave left by an unclean exit if the user wants it."""
@@ -933,7 +1027,7 @@ class MainWindow(QMainWindow):
             ),
         )
         if answer != QMessageBox.StandardButton.Yes:
-            prefs.clear_autosave()
+            prefs.clear_autosave(pending["path"])
             return False
         return self.recover()
 
@@ -945,8 +1039,9 @@ class MainWindow(QMainWindow):
             project = load_project(pending["path"])
         except (ProjectFileError, KeyError, ValueError) as e:
             self.warn(tr("복구 파일을 읽을 수 없습니다: {error}", error=e))
-            prefs.clear_autosave()
+            prefs.clear_autosave(pending["path"])
             return False
+        self._recovered = pending["path"]  # kept until the work is saved
         source = Path(pending["source"]) if pending["source"] else None
         self._set_project(project, source if source and source.suffix.lower() == SUFFIX else None)
         if source and source.suffix.lower() != SUFFIX:
@@ -1037,9 +1132,50 @@ class MainWindow(QMainWindow):
             else:
                 item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
             item.setData(theme.STEP_DONE, self._step_done(i))
-        row = self.nav.currentRow()
+        self.update_footer()
+
+    def update_footer(self) -> None:
+        """The buttons under the panel: always the one thing to do next, in the accent
+        colour, and nothing that does not apply. Also the guide strip above it."""
+        row = max(0, self.nav.currentRow())
+        solve = self.panels[STEP_SOLVE]
+        solving = solve.progress.isVisibleTo(solve.job_row)
+        on_solve = row == STEP_SOLVE
+        missing = self._first_missing() if on_solve and self.project is not None else None
+        solved = self.result is not None
         self.prev_btn.setEnabled(row > 0)
-        self.next_btn.setEnabled(row < STEP_RESULT and self._step_available(row + 1))
+        solve.job_row.setVisible(solving or (on_solve and bool(solve.status.text())))
+        solve.run.setVisible(on_solve and not solving)
+        solve.run.setText(tr("다시 해석") if solved else tr("해석 시작"))
+        theme.mark(solve.run, primary="false" if solved or missing is not None else "true")
+        self.panels[STEP_RESULT].report.setVisible(row == STEP_RESULT and solved)
+        if on_solve:
+            self.next_btn.setVisible(not solving and (solved or missing is not None))
+            self.next_btn.setText(
+                tr("{step} 단계로 가기", step=tr(STEP_NAMES[missing]))
+                if missing is not None
+                else tr("결과 보기")
+            )
+            self.next_btn.setEnabled(True)
+            theme.mark(self.next_btn, primary="true")
+        else:
+            self.next_btn.setVisible(row != STEP_RESULT)
+            self.next_btn.setText(tr("다음 단계"))
+            self.next_btn.setEnabled(row < STEP_RESULT and self._step_available(row + 1))
+            theme.mark(self.next_btn, primary="true" if self._step_done(row) else "false")
+        self.update_guide()
+
+    def update_guide(self) -> None:
+        self.guide.show_state(*self.stage().guide())
+
+    def _first_missing(self) -> int | None:
+        """The first step whose input the analysis still needs."""
+        return next((step for ok, _, step in self.checks() if not ok and step is not None), None)
+
+    def _next(self) -> None:
+        row = self.nav.currentRow()
+        missing = self._first_missing() if row == STEP_SOLVE else None
+        self._go(row + 1 if missing is None else missing)
 
     def _go(self, step: int) -> None:
         if 0 <= step < len(self.panels) and self._step_available(step):
@@ -1051,6 +1187,8 @@ class MainWindow(QMainWindow):
         if not self._step_available(step):
             self._go(STEP_OPEN)
             return
+        if self.stack.currentIndex() != step:
+            self.statusBar().clearMessage()  # it was about the step left behind
         self.stack.setCurrentIndex(step)
         if self.project is not None:
             self.panels[step].refresh()
@@ -1060,25 +1198,21 @@ class MainWindow(QMainWindow):
         if step != STEP_RESULT:
             self.viewer.clear_result()
         self.viewer.set_highlight([])
+        self.viewer.preview_load(None)
         if step in (STEP_OPEN, STEP_FIXTURE, STEP_LOAD, STEP_MESH):
             self.viewer.set_selection([])
         self.viewer.show_mesh(self.mesh if step == STEP_MESH else None)
         if step == STEP_RESULT and self.result is not None:
             self.show_result()
         self._update_nav()
-        self._fit_side()
-        if self.project is not None and step in NEXT_HINTS and not self._step_done(step):
-            self.statusBar().showMessage(tr(NEXT_HINTS[step]), 12000)
+        self.fit_side()
 
     # --- project lifecycle -----------------------------------------------------------
 
     def _set_project(self, project: Project, path: Path | None = None) -> None:
         self.project = project
         self.project_path = path
-        self.mesh = self.result = self.summary = None
-        self.case_results = self.overview = None
-        self.previous = None
-        self.reference, self.compare_view = None, None
+        self._forget_results()
         self.viewer.load_project(project)
         for part in project.parts:
             if not part.visible:
@@ -1094,26 +1228,34 @@ class MainWindow(QMainWindow):
             self._go(STEP_OPEN)
         self.stack.setCurrentIndex(STEP_OPEN)
         self._show_pane()
-        self._fit_side()  # the assembly boxes appear with a model
+        self.fit_side()  # the assembly boxes appear with a model
         self._reset_history()
         name = path.name if path else (project.source_path.name if project.source_path else "")
         self.setWindowTitle(f"KStruct — {name}" if name else tr("KStruct — 부품 강도 해석"))
 
+    def _forget_results(self) -> None:
+        """Another project: nothing solved before has to do with it."""
+        self._runs.clear()
+        self._run = None
+        self.mesh = self.result = self.summary = None
+        self.case_results = self.overview = None
+        self.previous = None
+        self.reference, self.compare_view = None, None
+        self._trial_material = self._mesh_check_line = self._envelope = None
+        self.showing_envelope = False
+
     def new_project(self) -> None:
-        if self.project is not None and not self._confirm(
-            tr("지금 작업을 지우고 새로 시작할까요?")
-        ):
+        if not self.may_discard():
             return
         self.project = None
         self.project_path = None
         self._dirty = False
-        self.mesh = self.result = self.summary = None
-        self.case_results = self.overview = None
-        self.previous = None
+        self._forget_results()
         self.viewer.set_floor(None)
+        self.viewer.annotate([], [])
         self.viewer.plotter.clear_actors()
         self.viewer.plotter.render()
-        self.panels[STEP_OPEN].parts.clear()
+        self.panels[STEP_OPEN].refresh()
         self._go(STEP_OPEN)
         self._update_nav()
         self._show_pane()
@@ -1149,18 +1291,39 @@ class MainWindow(QMainWindow):
                 part.name = tr(label)  # not the temporary file's name "kstruct_bracket"
             self.panels[STEP_OPEN].refresh()
             self._reset_history()
+        if self.project is not None:  # what was changed after loading
+            self._annotate()
+            self._update_nav()
+
+    def open_finished_sample(self) -> None:
+        """The bracket with everything filled in, solved right away: shows what the program
+        gives before anyone has to learn the steps."""
+        self.open_sample("bracket")
+        project = self.project
+        if project is None:
+            return
+        part = project.parts[0]
+        part.material_id = "s235"
+
+        def face(point) -> FaceRef:
+            return FaceRef(part.id, face_at(part.shape, point))
+
+        project.fixtures = [Fixture(FixtureKind.FIXED, [face((0, 30, 40))])]
+        project.loads = [Load(LoadKind.FORCE, [face((90, 30, 8))], vector=(0.0, 0.0, -2000.0))]
+        self._annotate()
+        self._reset_history()
+        self._go(STEP_SOLVE)
+        self._update_nav()
+        self.solve()
 
     def load(self, path: Path) -> None:
         if path.suffix.lower() == SUFFIX:
             self._load_project_file(path)
             return
-        log.info("open %s", path)
-        try:
-            project = load_cad(path)
-        except GeometryImportError as e:
-            log.warning("import failed: %s", e)
-            self.warn(str(e))
+        read = self._read_model(path)
+        if read is None:
             return
+        project, notes = read
         project.floor = default_floor(project)  # a fresh model stands on the floor
         # and is loaded by its own weight to begin with (more loads are added in step 4)
         project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY))]
@@ -1172,8 +1335,61 @@ class MainWindow(QMainWindow):
         if path not in self._sample_files:  # built-in samples are not "recent files"
             prefs.remember_file(path)
         self.statusBar().showMessage(
-            tr("{file}: 부품 {n}개를 불러왔습니다.", file=path.name, n=len(project.parts))
+            " ".join(
+                [tr("{file}: 부품 {n}개를 불러왔습니다.", file=path.name, n=len(project.parts))]
+                + notes
+            )
         )
+
+    def _read_model(self, path: Path) -> tuple[Project, list[str]] | None:
+        """Read a CAD or mesh file: the project and what to tell the user about it, or
+        None (after saying why) when it cannot be opened."""
+        log.info("open %s", path)
+        notes: list[str] = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            project = load_cad(path, notes)
+        except GeometryImportError as e:
+            log.warning("import failed: %s", e)
+            QApplication.restoreOverrideCursor()
+            self.warn(str(e))
+            return None
+        except BaseException:
+            QApplication.restoreOverrideCursor()
+            raise
+        QApplication.restoreOverrideCursor()
+        size = suspicious_size(project)
+        if size is not None:
+            scale = self._ask_scale(path, size)
+            if scale != 1.0:
+                project = load_cad(path, notes, scale)
+        return project, notes
+
+    def _ask_scale(self, path: Path, size: float) -> float:
+        """Mesh files do not say their unit: a part of 0.02 mm was drawn in metres. Returns
+        the factor to millimetres the user picks."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr("모델의 단위 확인"))
+        box.setText(
+            tr(
+                "'{file}'에는 단위가 적혀 있지 않아 mm로 읽었더니, 가장 긴 쪽이 {size}입니다. "
+                "원래 어떤 단위로 만든 모델인가요?",
+                file=path.name,
+                size=f"{size:,.4g} mm",
+            )
+        )
+        choices = {}
+        for text, scale in (
+            (tr("mm (그대로)"), 1.0),
+            (tr("m (1000배)"), 1000.0),
+            (tr("인치 (25.4배)"), 25.4),
+        ):
+            button = QPushButton(text)
+            choices[button] = scale
+            box.addButton(button, QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        return choices.get(box.clickedButton(), 1.0)
 
     def open_project(self) -> None:
         if not self.may_discard():
@@ -1196,6 +1412,7 @@ class MainWindow(QMainWindow):
         self._set_project(project, path)
         self.mesh = load_project_mesh(path, project)
         self._dirty = False
+        self._update_nav()
         prefs.remember_file(path)
         extra = tr(" (저장된 메시 포함)") if self.mesh is not None else ""
         self.statusBar().showMessage(
@@ -1208,30 +1425,55 @@ class MainWindow(QMainWindow):
         path = self.project_path
         if path is None:
             source = self.project.source_path
-            default = source.with_suffix(SUFFIX).name if source else ""
+            default = source.stem + SUFFIX if source else ""
             start = str(Path(prefs.last_dir() or ".") / default) if default else prefs.last_dir()
             chosen, _ = QFileDialog.getSaveFileName(
                 self, tr("프로젝트 저장"), start, tr(PROJECT_FILTER, suffix=SUFFIX)
             )
             if not chosen:
                 return
-            path = Path(chosen).with_suffix(SUFFIX)
-        save_project(self.project, path, self.mesh)
+            path = Path(chosen)
+            if path.suffix.lower() != SUFFIX:  # "브래킷 v1.2" is not "브래킷 v1" + ".2"
+                path = path.with_name(path.name + SUFFIX)
+                if path.exists() and not self._confirm(
+                    tr("'{file}' 파일이 이미 있습니다. 바꿀까요?", file=path.name)
+                ):
+                    return
+        if not self._write(path, lambda: save_project(self.project, path, self.mesh)):
+            return
         self.project_path = path
         self._dirty = False
-        prefs.clear_autosave()
+        self._forget_autosave()
         prefs.remember_file(path)
         self.statusBar().showMessage(tr("{file}에 저장했습니다.", file=path.name))
+
+    def _write(self, path: Path | str, action) -> bool:
+        """Run something that writes a file; say why when it cannot be written."""
+        try:
+            action()
+        except (OSError, ProjectFileError) as e:
+            log.warning("could not write %s: %s", path, e)
+            self.warn(
+                tr(
+                    "파일을 저장하지 못했습니다: {path}\n\n{error}\n\n"
+                    "• 같은 파일이 다른 프로그램(엑셀, PDF 뷰어 등)에 열려 있으면 닫으세요.\n"
+                    "• 저장할 수 있는 폴더인지, 디스크에 빈 공간이 있는지 확인하세요.",
+                    path=path,
+                    error=e,
+                )
+            )
+            return False
+        return True
 
     def detect_connections(self, quiet: bool = False) -> None:
         if self.project is None:
             return
-        found = find_touching_faces(active_project(self.project))
-        self.project.connections = keep_connection_kinds(self.project.connections, found)
+        self.project.connections = reconnect(self.project)
         self.invalidate_mesh()
         self.panels[STEP_OPEN].refresh()
         if not quiet:
-            self.statusBar().showMessage(tr("맞닿은 면 {n}쌍을 찾아 접합했습니다.", n=len(found)))
+            n = len(self.project.connections)
+            self.statusBar().showMessage(tr("맞닿은 면 {n}쌍을 찾아 연결했습니다.", n=n))
 
     # --- assembly --------------------------------------------------------------------
 
@@ -1249,19 +1491,23 @@ class MainWindow(QMainWindow):
         """Read a CAD / mesh file and append its parts (new ids, same order) to the project,
         beside the others (or where it was dropped: `at`, the 3D view's widget position)
         and on the floor. Returns the new part ids."""
-        try:
-            extra = load_cad(path)
-        except GeometryImportError as e:
-            self.warn(str(e))
+        read = self._read_model(path)
+        if read is None:
             return []
+        extra, notes = read
         ids = self._add_parts(extra.parts, at)
         prefs.remember_file(path)
         self.statusBar().showMessage(
-            tr(
-                "{file}: 부품 {n}개를 추가했습니다. 3D 화면에서 끌어 옮기면 다른 부품·바닥·벽에 "
-                "맞춰 붙습니다.",
-                file=path.name,
-                n=len(ids),
+            " ".join(
+                [
+                    tr(
+                        "{file}: 부품 {n}개를 추가했습니다. 3D 화면에서 끌어 옮기면 다른 "
+                        "부품·바닥·벽에 맞춰 붙습니다.",
+                        file=path.name,
+                        n=len(ids),
+                    )
+                ]
+                + notes
             )
         )
         return ids
@@ -1304,14 +1550,19 @@ class MainWindow(QMainWindow):
 
     def _add_parts(self, parts: list, at) -> list[int]:
         project = self.project
-        next_id = max((p.id for p in project.parts), default=-1) + 1
+        # never the id of a removed part: undoing the removal looks its shape up by id
+        next_id = max([-1, *self._base_shapes, *(p.id for p in project.parts)]) + 1
         names = {p.name for p in project.parts}
         added = []
         # parts of one file keep their relative position: move them together
         for i, part in enumerate(parts):
             part.id = next_id + i
             if part.name in names:
-                part.name = f"{part.name} ({part.id + 1})"
+                n = 2
+                while f"{part.name} ({n})" in names:
+                    n += 1
+                part.name = f"{part.name} ({n})"
+            names.add(part.name)
             project.parts.append(part)
             added.append(part)
             self._base_shapes[part.id] = part.base_shape
@@ -1323,8 +1574,7 @@ class MainWindow(QMainWindow):
         self.viewer.select_parts([p.id for p in added])
         self._show_floor()
         if len(project.parts) > 1:
-            found = find_touching_faces(active_project(project))
-            project.connections = keep_connection_kinds(project.connections, found)
+            project.connections = reconnect(project, {p.id for p in added})
         self.invalidate_mesh()
         self.panels[STEP_OPEN].refresh()
         self._annotate()
@@ -1365,8 +1615,7 @@ class MainWindow(QMainWindow):
         self.viewer.sync_parts(self.project)
         self._show_floor()
         if len(self.project.parts) > 1:
-            found = find_touching_faces(active_project(self.project))
-            self.project.connections = keep_connection_kinds(self.project.connections, found)
+            self.project.connections = reconnect(self.project, {part_id})
         self.invalidate_mesh()
         self.panels[STEP_OPEN].refresh()
         self._annotate()
@@ -1436,10 +1685,23 @@ class MainWindow(QMainWindow):
         self._dirty = True
         self.mesh = None
         self.viewer.clear_problem()
-        self._invalidate_result()
+        self._refresh_result()
         self._record()
 
+    def _refresh_result(self) -> None:
+        """After an edit: keep the result when nothing it depends on changed (judged
+        again), bring back one solved earlier for exactly this state, else drop it."""
+        run = self._runs.get(self.project)
+        if run is None:
+            self._invalidate_result()
+            return
+        if run is not self._run:
+            self.previous = run.previous
+        self._adopt(run)
+        self._update_nav()
+
     def _invalidate_result(self) -> None:
+        self._run = None
         self._trial_material = None
         self._mesh_check_line = None
         self._envelope = None
@@ -1453,8 +1715,8 @@ class MainWindow(QMainWindow):
     def _project_changed(self) -> None:
         self._dirty = True
         self.viewer.clear_problem()
-        self._fit_side()
-        self._invalidate_result()
+        self.fit_side()
+        self._refresh_result()
         self._annotate()
         self._record()
 
@@ -1532,11 +1794,13 @@ class MainWindow(QMainWindow):
                 self.mesh = None
             self._dirty = True
             self.viewer.clear_problem()
-            self._invalidate_result()
+            self._refresh_result()
             self._annotate()
             self.panels[STEP_OPEN].refresh()
             row = self.nav.currentRow()
-            if row == STEP_RESULT:
+            if row == STEP_RESULT and self.result is not None:
+                self._nav_changed(row)  # another result, or the same judged anew
+            elif row == STEP_RESULT:
                 self._go(STEP_SOLVE)  # the result is gone
             elif row != STEP_OPEN:
                 self.panels[row].refresh()
@@ -1561,22 +1825,41 @@ class MainWindow(QMainWindow):
         panel = self.panels[self.nav.currentRow()]
         if hasattr(panel, "update_selection"):
             panel.update_selection(refs)
+        self.update_guide()
 
     def readiness(self) -> list[tuple[bool, str]]:
+        """(ready, text) of every item of the check before solving."""
+        return [(ok, text) for ok, text, _ in self.checks()]
+
+    def checks(self) -> list[tuple[bool, str, int | None]]:
+        """The check before solving: (ready, text, step that fixes it)."""
+        out = []
+        for ok, text, *step in self._check_items():
+            out.append((ok, text, step[0] if step else None))
+        return out
+
+    def _check_items(self) -> list[tuple]:
         if self.project is None:
-            return [(False, tr("모델을 여세요"))]
+            return [(False, tr("모델을 여세요"), STEP_OPEN)]
         p = active_project(self.project)
         visible = p.parts
         if not visible:
-            return [(False, tr("모든 부품이 숨겨져 있습니다. 1단계에서 부품을 체크하세요"))]
-        missing = [x.name for x in visible if x.material_id is None]
+            return [
+                (
+                    False,
+                    tr("모든 부품이 숨겨져 있습니다. 1단계에서 부품을 체크하세요"),
+                    STEP_OPEN,
+                )
+            ]
+        missing = [tr_data(x.name) for x in visible if x.material_id is None]
         checks = [
-            (True, tr("모델: 부품 {n}개", n=len(visible))),
+            (True, tr("모델: 부품 {n}개", n=len(visible)), STEP_OPEN),
             (
                 not missing,
                 tr("재료: 모든 부품 지정됨")
                 if not missing
                 else tr("재료 미지정: {names}", names=", ".join(missing)),
+                STEP_MATERIAL,
             ),
         ]
         thermal_bcs = [ld for ld in p.loads if ld.kind in THERMAL_LOADS]
@@ -1594,7 +1877,14 @@ class MainWindow(QMainWindow):
                 )
             else:
                 text = tr("고정이 없습니다")
-            checks.append((bool(p.fixtures) or on_floor, text))
+            floating = (p.floor is not None or p.walls) and not on_floor
+            checks.append(
+                (
+                    bool(p.fixtures) or on_floor,
+                    text,
+                    STEP_OPEN if floating else STEP_FIXTURE,
+                )
+            )
             if p.analysis == AnalysisKind.STATIC and len(p.cases) > 1:
                 empty = [c.name for c in p.cases if not c.loads]
                 checks.append(
@@ -1607,6 +1897,7 @@ class MainWindow(QMainWindow):
                         )
                         if not empty
                         else tr("하중이 없는 케이스: {names}", names=", ".join(empty)),
+                        STEP_LOAD,
                     )
                 )
             else:
@@ -1617,9 +1908,9 @@ class MainWindow(QMainWindow):
                 if p.analysis == AnalysisKind.HARMONIC:
                     if not mech:
                         text = tr("흔들릴 하중이 없습니다 (열 조건은 진동시키지 않습니다)")
-                    checks.append((bool(mech), text))
+                    checks.append((bool(mech), text, STEP_LOAD))
                 else:
-                    checks.append((bool(mech or thermal_bcs), text))
+                    checks.append((bool(mech or thermal_bcs), text, STEP_LOAD))
         elif p.analysis == AnalysisKind.MODAL:
             checks.append(
                 (
@@ -1640,6 +1931,7 @@ class MainWindow(QMainWindow):
                     )
                     if thermal_bcs
                     else tr("4단계에서 열 입력·고정 온도·대류·복사 중 하나 이상을 지정하세요"),
+                    STEP_LOAD,
                 )
             )
         else:
@@ -1652,6 +1944,7 @@ class MainWindow(QMainWindow):
                     else tr(
                         "4단계에서 '고정 온도', '대류 냉각', '복사 냉각' 중 하나 이상을 지정하세요"
                     ),
+                    STEP_LOAD,
                 )
             )
         if p.analysis == AnalysisKind.STATIC and (p.plasticity or p.large_deformation):
@@ -1693,7 +1986,7 @@ class MainWindow(QMainWindow):
             self._job = None
             panel.set_busy(False)
             self.mesh = mesh
-            self._invalidate_result()
+            self._refresh_result()
             panel.refresh()
             if self.nav.currentRow() == STEP_MESH:
                 self.viewer.show_mesh(mesh if panel.show_mesh.isChecked() else None)
@@ -1718,8 +2011,8 @@ class MainWindow(QMainWindow):
             self._job.cancel()
             solve_panel = self.panels[STEP_SOLVE]
             text = tr("취소하는 중… 지금 계산 중인 단계가 끝나면 멈춥니다.")
-            if solve_panel.cancel.isVisible():
-                solve_panel.status.setText(text)
+            if solve_panel.cancel.isVisibleTo(self):
+                solve_panel.show_message(text)
             else:
                 self.panels[STEP_MESH].info.setText(text)
 
@@ -1730,6 +2023,7 @@ class MainWindow(QMainWindow):
         project, mesh = active_project(self.project), self.mesh
         materials = standards.part_materials(project)
         kind = project.analysis
+        key = result_key(self.project)
         self._busy = True
         log.info(
             "solve %s: parts=%d fixtures=%d loads=%d mesh=%s",
@@ -1765,38 +2059,19 @@ class MainWindow(QMainWindow):
         def done(value):
             self._busy = False
             self._job = None
-            self._trial_material = None
-            self._mesh_check_line = None
-            self._envelope = None
-            self.showing_envelope = False
-            self.previous = self._key_numbers() or self.previous  # solved again unchanged
-            self._solved_quality = project.mesh_quality
-            self.mesh, self.result = value
-            self.materials = materials
-            if isinstance(self.result, list):  # strength: one result per load case
-                pack = standards.effective_pack(project)
-                names = [c.name for c in project.cases]
-                self.case_results = [
-                    (name, r, summarize(with_case(project, i), r, pack))
-                    for i, (name, r) in enumerate(zip(names, self.result, strict=True))
-                ]
-                summaries = [s for _, _, s in self.case_results]
-                self.overview = compare_cases(names, summaries) if len(names) > 1 else None
-                chosen = self.overview.worst if self.overview else 0
-                self.result, self.summary = self.case_results[chosen][1:]
-                self.project.active_case = chosen
-            elif isinstance(self.result, ModalResult):
-                self.summary = summarize_modal(project, self.result)
-            elif isinstance(self.result, ThermalResult):
-                self.summary = summarize_thermal(project, self.result, materials)
-            elif isinstance(self.result, BucklingResult):
-                pack = standards.effective_pack(project)
-                self.summary = summarize_buckling(project, self.result, pack)
-            else:  # vibration response: the worst state over the sweep
-                self.case_results = self.overview = None
-                self.summary = summarize(project, self.result, standards.effective_pack(project))
+            before = self._key_numbers() or self.previous  # solved again unchanged
+            mesh, raw = value
+            run = Run(mesh, project.mesh_quality, raw, materials, before)
+            self._runs.put(key, run)
+            if result_key(self.project) != key:  # edited while it was running
+                panel.set_progress(None, "")
+                panel.show_message(
+                    tr("계산하는 동안 조건이 바뀌어 결과를 보여 주지 않습니다. 다시 해석하세요.")
+                )
+                return
+            self.previous = before
+            self._adopt(run, worst=True)
             panel.set_progress(None, "")
-            self._configure_result_panel()
             self._update_nav()
             self._go(STEP_RESULT)
             seconds = time.perf_counter() - started
@@ -1810,7 +2085,7 @@ class MainWindow(QMainWindow):
             self._job = None
             panel.set_progress(None, "")
             if isinstance(e, Cancelled):
-                panel.status.setText(tr("해석을 취소했습니다."))
+                panel.show_message(tr("해석을 취소했습니다."))
                 return
             log.warning("solve failed: %s: %s", type(e).__name__, e)
             self.report_failure(e, project)
@@ -1818,6 +2093,45 @@ class MainWindow(QMainWindow):
         self._job = run_job(job, done, failed, show_progress)
 
     # --- results ---------------------------------------------------------------------
+
+    def _adopt(self, run: Run, worst: bool = False) -> None:
+        """Make a solved run the current result, judged by the project as it is now
+        (standard, recommended factors, fatigue settings, names). worst: show the most
+        unfavourable load case instead of the active one."""
+        project = active_project(self.project)
+        pack = standards.effective_pack(project)
+        self._run = run
+        self._trial_material = None
+        self._mesh_check_line = run.mesh_check
+        self._envelope = None
+        self.showing_envelope = False
+        self._solved_quality = run.quality
+        self.mesh, self.materials = run.mesh, run.materials
+        self.case_results = self.overview = None
+        raw = run.raw
+        if isinstance(raw, list):  # strength: one result per load case
+            names = [c.name for c in project.cases]
+            self.case_results = [
+                (name, r, summarize(with_case(project, i), r, pack))
+                for i, (name, r) in enumerate(zip(names, raw, strict=True))
+            ]
+            summaries = [s for _, _, s in self.case_results]
+            self.overview = compare_cases(names, summaries) if len(names) > 1 else None
+            if worst:
+                self.project.active_case = self.overview.worst if self.overview else 0
+            shown = min(self.project.active_case, len(raw) - 1)
+            self.result, self.summary = self.case_results[shown][1:]
+        else:
+            self.result = raw
+            if isinstance(raw, ModalResult):
+                self.summary = summarize_modal(project, raw)
+            elif isinstance(raw, ThermalResult):
+                self.summary = summarize_thermal(project, raw, run.materials)
+            elif isinstance(raw, BucklingResult):
+                self.summary = summarize_buckling(project, raw, pack)
+            else:  # vibration response: the worst state over the sweep
+                self.summary = summarize(project, raw, pack)
+        self._configure_result_panel()
 
     def _configure_result_panel(self) -> None:
         panel: steps.ResultStep = self.panels[STEP_RESULT]
@@ -1859,11 +2173,12 @@ class MainWindow(QMainWindow):
         self._configure_compare(panel)
         if self.case_results and len(self.case_results) > 1:
             labels = [
-                f"{name} — {VERDICT_STYLE[s.verdict][0]} {s.governing_fos:.2f}"
+                f"{tr_data(name)} — {VERDICT_STYLE[s.verdict][0]} {factor_text(s.governing_fos)}"
                 + (tr(" ◀ 가장 불리") if self.overview and i == self.overview.worst else "")
                 for i, (name, _, s) in enumerate(self.case_results)
             ]
-            labels.append(tr("포락 (케이스별 최악값)"))
+            if self._envelope_makes_sense():
+                labels.append(tr("모든 케이스에서 가장 나쁜 값 (포락)"))
             current = len(self.case_results) if self.showing_envelope else self.project.active_case
             panel.set_cases(labels, current)
         else:
@@ -1945,7 +2260,9 @@ class MainWindow(QMainWindow):
                 return
         library = templates.load_library(paths.templates_path())
         library[name.strip()] = templates.make_template(p, p.fixtures, p.loads)
-        templates.save_library(paths.templates_path(), library)
+        where = paths.templates_path()
+        if not self._write(where, lambda: templates.save_library(where, library)):
+            return
         self.statusBar().showMessage(
             tr("조건 묶음 '{name}'을 저장했습니다.", name=name.strip()), 5000
         )
@@ -2059,8 +2376,8 @@ class MainWindow(QMainWindow):
         rows = [
             (
                 tr("판정 안전율"),
-                f"{ref.governing_fos:.2f}",
-                f"{now.governing_fos:.2f}",
+                factor_text(ref.governing_fos),
+                factor_text(now.governing_fos),
                 change(ref.governing_fos, now.governing_fos),
             ),
             (
@@ -2145,6 +2462,8 @@ class MainWindow(QMainWindow):
             finer_mesh, finer_summary = value
             check = meshcheck.compare(quality, target, mesh, finer_mesh, summary, finer_summary)
             self._mesh_check_line = self._mesh_check_text(check)
+            if self._run is not None:
+                self._run.mesh_check = self._mesh_check_line
             panel.mesh_check.setEnabled(True)
             panel.mesh_check_text.setText(self._mesh_check_line)
 
@@ -2266,6 +2585,10 @@ class MainWindow(QMainWindow):
             tr("'{material}' 기준으로 다시 판정했습니다.", material=tr_data(new.name)), 8000
         )
 
+    def _envelope_makes_sense(self) -> bool:
+        """Not after yielding: the strain and the load reached belong to one case."""
+        return all(r.nonlinear is None for _, r, _ in self.case_results or [])
+
     def envelope_result(self) -> tuple[StaticResult, Summary]:
         """(result, summary) of the worst value of every load case at every node."""
         if self._envelope is None:
@@ -2293,6 +2616,10 @@ class MainWindow(QMainWindow):
         for _, _, summary in self.case_results or []:
             if summary.notes:
                 summary.notes.pop(0)  # no longer a trial
+        # the converted results are this project's results from now on
+        raw = [r for _, r, _ in self.case_results or []]
+        self._run = Run(self.mesh, self._solved_quality or "", raw, self.materials, self.previous)
+        self._runs.put(result_key(self.project), self._run)
         self._dirty = True
         self._record()
         self._configure_result_panel()
@@ -2328,12 +2655,12 @@ class MainWindow(QMainWindow):
         us = system_of(self.project)
         stress = max(x.max_stress for x in s.parts)
         text = tr(
-            "<b>이전 해석과 비교</b> ({label}): 안전율 {fos0:.2f} → "
-            "<b>{fos1:.2f}</b>{dfos}, 최대 응력 {stress0} → {stress1}{dstress}, "
+            "<b>이전 해석과 비교</b> ({label}): 안전율 {fos0} → "
+            "<b>{fos1}</b>{dfos}, 최대 응력 {stress0} → {stress1}{dstress}, "
             "최대 변형 {disp0} → {disp1}{ddisp}",
             label=prev["label"],
-            fos0=prev["fos"],
-            fos1=s.governing_fos,
+            fos0=factor_text(prev["fos"]),
+            fos1=factor_text(s.governing_fos),
             dfos=delta(prev["fos"], s.governing_fos),
             stress0=fmt(us, "stress", prev["stress"], ",.1f"),
             stress1=fmt(us, "stress", stress, ",.1f"),
@@ -2352,6 +2679,8 @@ class MainWindow(QMainWindow):
         if not self.case_results or not 0 <= index <= len(self.case_results):
             return
         if index == len(self.case_results):
+            if not self._envelope_makes_sense():
+                return
             self.result, self.summary = self.envelope_result()
             self.showing_envelope = True
             self._configure_result_panel()
@@ -2585,7 +2914,9 @@ class MainWindow(QMainWindow):
         panel.card_title.setText(
             f"<span style='font-size:14pt; color:{color}'><b>{s.headline}</b></span>"
         )
+        panel.card_body.setTextFormat(Qt.TextFormat.PlainText)  # part names stand in it
         panel.card_body.setText(s.explanation)
+        self._fill_gauge(panel)
         lines = []
         r = self.result
         us = system_of(self.project)
@@ -2607,10 +2938,14 @@ class MainWindow(QMainWindow):
                 )
             lines.append("<br>".join(rows))
         elif isinstance(r, BucklingResult):
-            applied = np.linalg.norm(r.static.applied_load)
+            applied = net_load(active_project(self.project), r.static)
             rows = [
                 tr("{n}차 하중 배수 <b>{f:,.2f}</b>", n=i + 1, f=f)
-                + (tr(" (약 {load:,.0f} N에서 좌굴)", load=f * applied) if applied > 0 else "")
+                + (
+                    tr(" (약 {load}에서 좌굴)", load=fmt(us, "force", f * applied, ",.0f"))
+                    if applied > 0
+                    else ""
+                )
                 for i, f in enumerate(r.factors)
             ]
             lines.append("<br>".join(rows))
@@ -2618,12 +2953,15 @@ class MainWindow(QMainWindow):
             for pid, m in self.materials.items():
                 nodes = r.mesh.part_nodes(pid)
                 limit = (
-                    tr(" (권장 최고 {t:.0f} °C)", t=m.max_service_temperature)
+                    tr(
+                        " (권장 최고 {t})",
+                        t=fmt(us, "temperature", m.max_service_temperature, ".0f"),
+                    )
                     if m.max_service_temperature
                     else ""
                 )
                 lines.append(
-                    f"<b>{self.project.part(pid).name}</b>: "
+                    f"<b>{html.escape(tr_data(self.project.part(pid).name))}</b>: "
                     f"{fmt(us, 'temperature', r.temperature[nodes].min(), '.1f')}"
                     f" ~ <b>{fmt(us, 'temperature', r.temperature[nodes].max(), '.1f')}</b>{limit}"
                 )
@@ -2641,81 +2979,98 @@ class MainWindow(QMainWindow):
                 lines.append(
                     tr(
                         "<b>{headline}</b> ({worst}). 지금 보는 케이스: {case}",
-                        headline=o.headline,
+                        headline=html.escape(o.headline),
                         worst=o.summaries[o.worst].headline,
-                        case=tr("포락") if self.showing_envelope else self.project.case.name,
+                        case=tr("모두 (가장 나쁜 값)")
+                        if self.showing_envelope
+                        else html.escape(tr_data(self.project.case.name)),
                     )
                 )
             comparison = self._comparison_line()
             if comparison:
                 lines.append(comparison)
             for p in s.parts:
+                # the number the verdict rests on comes first; a peak at a sharp corner that
+                # was set aside is named as such
+                aside = p.ductile and p.hotspot_fos is not None
+                stress = p.hotspot_stress if aside else p.max_stress
                 lines.append(
                     tr(
                         "<b>{name}</b> ({material})<br>"
-                        "&nbsp;최대 응력 {stress} / 강도 {capacity}<br>"
-                        "&nbsp;최소 안전율 <b>{fos:.2f}</b> (권장 {target:.1f})"
-                        " · 최대 변형 {disp}",
-                        name=p.name,
-                        material=p.material,
-                        stress=fmt(us, "stress", p.max_stress, ",.1f"),
+                        "&nbsp;안전율 <b>{fos}</b> (권장 {target:g} 이상) · 최대 변형 {disp}<br>"
+                        "&nbsp;최대 응력 {stress} / 강도 {capacity}",
+                        name=html.escape(tr_data(p.name)),
+                        material=html.escape(tr_data(p.material)),
+                        stress=fmt(us, "stress", stress, ",.1f"),
                         capacity=fmt(us, "stress", p.capacity, ",.0f"),
-                        fos=p.min_fos,
+                        fos=factor_text(p.governing_fos),
                         target=p.target,
                         disp=fmt(us, "length", p.max_disp),
                     )
                 )
-                if p.hotspot_fos is not None:
+                if aside:
                     lines[-1] += tr(
-                        "<br>&nbsp;특이점({kind}) 제외: 응력 {stress}, 안전율 <b>{fos:.2f}</b>",
-                        kind=tr_data(p.singular_kind),
-                        stress=fmt(us, "stress", p.hotspot_stress, ",.1f"),
-                        fos=p.hotspot_fos,
+                        "<br>&nbsp;{kind} 한 점의 응력 {stress}(특이점)은 판정에서 뺐습니다",
+                        kind=tr(p.singular_kind),
+                        stress=fmt(us, "stress", p.max_stress, ",.1f"),
                     )
                 if p.plastic_strain is not None:
                     lines[-1] += tr(
-                        "<br>&nbsp;소성 변형률 <b>{strain:.2g}%</b>", strain=p.plastic_strain * 100
-                    ) + (tr(" (안전율 1 미만 = 항복한 곳)") if p.plastic_strain > 0 else "")
+                        "<br>&nbsp;영구 변형된 정도(소성 변형률) <b>{strain:.2g}%</b>",
+                        strain=p.plastic_strain * 100,
+                    )
                 if p.fatigue_fos is not None:
                     life = (
                         tr("무한") if p.fatigue_life >= 1e9 else tr("{n:,.0f}회", n=p.fatigue_life)
                     )
                     lines[-1] += tr(
-                        "<br>&nbsp;피로 안전율 <b>{fos:.2f}</b> · 예상 수명 {life}",
-                        fos=p.fatigue_fos,
+                        "<br>&nbsp;피로 안전율 <b>{fos}</b> · 예상 수명 {life}",
+                        fos=factor_text(p.fatigue_fos),
                         life=life,
                     )
             for b in r.bolts or []:
                 lines.append(
                     tr(
-                        "<b>{name}</b> ({size} {grade}) 축력 {axial} · 전단 {shear}"
-                        " · 안전율 <b>{fos:.2f}</b>",
-                        name=b.name,
+                        "<b>{name}</b> ({size} {grade}) 당기는 힘 {axial} · 옆으로 미는 힘 {shear}"
+                        " · 안전율 <b>{fos}</b> (권장 {target:g} 이상)",
+                        name=html.escape(tr_data(b.name)),
                         size=b.size,
                         grade=b.grade,
                         axial=fmt(us, "force", b.axial, ",.0f"),
                         shear=fmt(us, "force", b.shear, ",.0f"),
-                        fos=b.safety_factor,
+                        fos=factor_text(b.safety_factor),
+                        target=BOLT_TARGET,
                     )
                 )
             if r.thermal is not None:
                 lines.append(
                     tr(
-                        "열응력 포함: 온도 {tmin:.1f} ~ {tmax:.1f} °C"
-                        " (응력 없는 기준 온도 {tref:.0f} °C)",
-                        tmin=r.thermal.temperature.min(),
-                        tmax=r.thermal.temperature.max(),
-                        tref=self.project.reference_temperature,
+                        "열응력 포함: 온도 {tmin} ~ {tmax} (응력 없는 기준 온도 {tref})",
+                        tmin=fmt(us, "temperature", r.thermal.temperature.min(), ".1f"),
+                        tmax=fmt(us, "temperature", r.thermal.temperature.max(), ".1f"),
+                        tref=fmt(us, "temperature", self.project.reference_temperature, ".0f"),
                     )
                 )
-        advice = getattr(s, "advice", None)
-        if advice:
-            lines.append(
-                tr("<b>개선 방법</b>") + "".join(f"<br>&nbsp;• {html.escape(a)}" for a in advice)
-            )
-        for note in s.notes:
-            lines.append(f"<span style='color:{self.theme.warn}'>※ {note}</span>")
         panel.summary.setText("<br><br>".join(lines))
+        panel.summary_box.setVisible(bool(lines))
+        advice = getattr(s, "advice", None) or []
+        panel.advice.setText(
+            tr("<b>개선 방법</b>") + "".join(f"<br>• {html.escape(a)}" for a in advice)
+        )
+        panel.advice.setVisible(bool(advice))
+        panel.show_notes(s.notes, any(p.singular_kind for p in getattr(s, "parts", ())))
+
+    def _fill_gauge(self, panel: steps.ResultStep) -> None:
+        """The safety factor on its scale, where one number says it."""
+        s, r = self.summary, self.result
+        number = None
+        if isinstance(r, BucklingResult):
+            number = (float(r.factors[0]), standards.effective_pack(self.project).target_buckling)
+        elif isinstance(s, Summary) and r.nonlinear is None:
+            number = (s.governing_fos, s.governing_target)
+        panel.gauge.setVisible(number is not None)
+        if number is not None:
+            panel.gauge.set_data(*number)
 
     def save_report(self) -> None:
         if self.result is None:
@@ -2728,12 +3083,37 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
         images = self.capture_result_images()
         html_text = build_html(
-            self.project, self.result, self.summary, images, self.materials, self.overview
+            self.project,
+            self.result,
+            self.summary,
+            images,
+            self.materials,
+            self.overview,
+            envelope=self.showing_envelope,
         )
-        write_pdf(html_text, path)
-        self.statusBar().showMessage(tr("보고서를 저장했습니다: {path}", path=path))
+        if self._write(path, lambda: write_pdf(html_text, path)):
+            self._saved(tr("보고서를 저장했습니다: {path}", path=path), path)
+
+    def _saved(self, message: str, path: str | Path) -> None:
+        """Say where a file went, with a button that opens it for a while."""
+        self.statusBar().showMessage(message, 30_000)
+        if not hasattr(self, "_open_saved"):
+            self._open_saved = QPushButton(tr("파일 열기"))
+            self._open_saved.setProperty("compact", "true")
+            self.statusBar().addPermanentWidget(self._open_saved)
+            self._open_saved.clicked.connect(
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._saved_path))
+            )
+            self._hide_saved = QTimer(self)
+            self._hide_saved.setSingleShot(True)
+            self._hide_saved.timeout.connect(self._open_saved.hide)
+        self._saved_path = str(path)
+        self._open_saved.show()
+        self._hide_saved.start(30_000)
 
     def export_result(self) -> None:
         if self.result is None:
@@ -2749,11 +3129,14 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        if "vtu" in chosen or path.lower().endswith(".vtu"):
-            out = export_vtu(path, self.project, self.result, self.summary)
-        else:
-            out = export_csv(path, self.project, self.result, self.summary)
-        self.statusBar().showMessage(tr("결과를 내보냈습니다: {path}", path=out))
+        if not path.lower().endswith((".csv", ".vtu")):
+            path += ".vtu" if "vtu" in chosen else ".csv"
+        export = export_vtu if path.lower().endswith(".vtu") else export_csv
+        out = []
+        if self._write(
+            path, lambda: out.append(export(path, self.project, self.result, self.summary))
+        ):
+            self._saved(tr("결과를 내보냈습니다: {path}", path=out[0]), out[0])
 
     def capture_result_images(self) -> list[tuple[str, bytes]]:
         """Render the main result fields to PNG for the report, then restore the view."""

@@ -20,7 +20,7 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Shape
 
 from kstruct.geometry.face_info import faces_centroid, outward_normal
-from kstruct.geometry.tessellate import faces_of, tessellate
+from kstruct.geometry.tessellate import faces_of
 from kstruct.model import IDENTITY_PLACEMENT, FaceRef, Floor, Part, Project, Wall
 
 # --- placement matrices ------------------------------------------------------------------
@@ -227,79 +227,33 @@ def mate(project: Project, moving: FaceRef, target: FaceRef) -> np.ndarray:
 # --- dropping --------------------------------------------------------------------------
 
 
-def _surface_triangles(shape: TopoDS_Shape) -> tuple[np.ndarray, np.ndarray]:
-    mesh = tessellate(shape, 2e-3)
-    if mesh.n_cells == 0:
-        return np.zeros((0, 3)), np.zeros((0, 3, 3))
-    points = np.asarray(mesh.points, dtype=float)
-    return points, points[mesh.faces.reshape(-1, 4)[:, 1:]]
-
-
-def _height_gaps(points: np.ndarray, triangles: np.ndarray, down: bool, tol: float) -> float:
-    """Smallest vertical distance from the points to triangles below them (down=True) or
-    above them (down=False); inf when no triangle lies under / over any point."""
-    if len(points) == 0 or len(triangles) == 0:
-        return np.inf
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    tri_lo = triangles[:, :, :2].min(axis=1) - tol
-    tri_hi = triangles[:, :, :2].max(axis=1) + tol
-    det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
-    flat = np.abs(det) > 1e-14  # triangles standing upright have no height to land on
-    a, b, c, det = a[flat], b[flat], c[flat], det[flat]
-    tri_lo, tri_hi = tri_lo[flat], tri_hi[flat]
-    best = np.inf
-    chunk = max(1, 2_000_000 // max(len(a), 1))
-    for start in range(0, len(points), chunk):
-        p = points[start : start + chunk, None, :]  # (R, 1, 3)
-        inside_box = np.all((p[:, :, :2] >= tri_lo) & (p[:, :, :2] <= tri_hi), axis=2)
-        if not inside_box.any():
-            continue
-        r, t = np.nonzero(inside_box)
-        q = points[start + r]
-        A, B, C, D = a[t], b[t], c[t], det[t]
-        l1 = (
-            (q[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1])
-        ) / D
-        l2 = (
-            (B[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1]) - (q[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-        ) / D
-        e = 1e-9
-        hit = (l1 >= -e) & (l2 >= -e) & (l1 + l2 <= 1 + e)
-        if not hit.any():
-            continue
-        z = A[:, 2] + l1 * (B[:, 2] - A[:, 2]) + l2 * (C[:, 2] - A[:, 2])
-        gap = (q[:, 2] - z) if down else (z - q[:, 2])
-        gap = gap[hit & ((q[:, 2] - z if down else z - q[:, 2]) >= -tol)]
-        if len(gap):
-            best = min(best, float(gap.min()))
-    return best
-
-
 def drop_distance(project: Project, part_id: int) -> float | None:
     """How far the part can move straight down (−Z) before it rests on another visible
     part or on the floor; None when nothing is under it."""
+    from kstruct.geometry.collide import body, travel
+
     part = project.part(part_id)
-    points, triangles = _surface_triangles(part.shape)
     lo, hi = bounds([part.shape])
     tol = 1e-6 * max(1.0, float(np.max(hi - lo)))
-    best = np.inf
+    to_floor = np.inf
     if project.floor is not None:
-        best = max(float(lo[2]) - project.floor.height, 0.0)
+        to_floor = max(float(lo[2]) - project.floor.height, 0.0)
+    below = []
     for other in project.parts:
         if other.id == part_id or not other.visible:
             continue
         olo, ohi = bounds([other.shape])
         if np.any(olo[:2] > hi[:2] + tol) or np.any(ohi[:2] < lo[:2] - tol) or olo[2] > hi[2]:
             continue  # not under this part at all
-        o_points, o_triangles = _surface_triangles(other.shape)
-        best = min(
-            best,
-            _height_gaps(points, o_triangles, True, tol),  # our corners onto their faces
-            _height_gaps(o_points, triangles, False, tol),  # their corners into our faces
-        )
-    if not np.isfinite(best):
-        return None
-    return max(best, 0.0)
+        below.append(body(other.shape))
+    to_part = np.inf
+    if below:
+        # further than anything can be: `travel` gives this back when nothing is met
+        reach = float(hi[2]) - min(float(b.lo[2]) for b in below) + 1.0
+        free = travel(body(part.shape), below, (0.0, 0.0, -1.0), reach, tol)
+        to_part = free if free < reach else np.inf
+    best = min(to_floor, to_part)
+    return float(best) if np.isfinite(best) else None
 
 
 # --- bolt holes that line up -----------------------------------------------------------
@@ -327,7 +281,7 @@ def _holes(project: Project, part: Part):
         d /= np.linalg.norm(d)
         if not _concave(face, point, d):  # a pin or boss, not a hole
             continue
-        s = _extent(face, point, d)
+        s = cylinder_extent(face, point, d)
         out.append((i, point, d, cyl.Radius(), (float(s.min()), float(s.max()))))
     merged = []
     for h in out:
@@ -341,13 +295,15 @@ def _holes(project: Project, part: Part):
     return merged
 
 
-def _extent(face, point: np.ndarray, d: np.ndarray) -> np.ndarray:
-    """Positions along the axis (point, d) of the corners of the face's bounding box."""
-    lo, hi = bounds([face])
-    corners = np.array(
-        [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
-    )
-    return (corners - point) @ d
+def cylinder_extent(face, point: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """Where a cylindrical face starts and ends along the axis (point, d). (The corners
+    of its bounding box reach too far on a slanted axis: holes that do not meet paired.)"""
+    surf = BRepAdaptor_Surface(face)
+    axis = surf.Cylinder().Axis()
+    origin = np.array(axis.Location().Coord())
+    along = np.array(axis.Direction().Coord())
+    ends = [origin + v * along for v in (surf.FirstVParameter(), surf.LastVParameter())]
+    return (np.array(ends) - point) @ d
 
 
 def _concave(face, point: np.ndarray, d: np.ndarray) -> bool:
@@ -389,7 +345,7 @@ def aligned_holes(project: Project) -> list[HolePair]:
                     if not _coaxial(a_pt, a_d, b_pt, b_d, max(tol, 0.05 * min(a_r, b_r))):
                         continue
                     # extents along a's axis must touch or overlap
-                    s = _extent(faces_of(pb.shape)[fb], a_pt, a_d)
+                    s = cylinder_extent(faces_of(pb.shape)[fb], a_pt, a_d)
                     if s.min() > a_ext[1] + 10 * tol or s.max() < a_ext[0] - 10 * tol:
                         continue
                     ra, rb = FaceRef(pa.id, fa), FaceRef(pb.id, fb)
@@ -485,3 +441,44 @@ def keep_connection_kinds(old: list, new: list) -> list:
         if before is not None:
             c.kind, c.friction = before.kind, before.friction
     return new
+
+
+def reconnect(project: Project, moved: set[int] | None = None) -> list:
+    """The project's connections with the touching faces of the `moved` parts (None: of
+    every part) found again. The others stay as the user left them: one that was deleted
+    does not come back because another part moved, and a hidden part keeps its own."""
+    from kstruct.geometry.contacts import find_touching_faces
+    from kstruct.model import active_project
+
+    hidden = {p.id for p in project.parts if not p.visible}
+
+    def again(c) -> bool:
+        ids = {r.part_id for r in (*c.faces_a, *c.faces_b)}
+        return not ids & hidden and (moved is None or bool(ids & moved))
+
+    kept = [c for c in project.connections if not again(c)]
+    found = find_touching_faces(active_project(project), only=moved)
+    return kept + keep_connection_kinds(project.connections, found)
+
+
+def quick_faces(project: Project, what: str) -> list[FaceRef]:
+    """The faces people pick most, over the visible parts: "bottom" / "top" are the flat
+    faces the whole model ends with (parts that end higher up are left out), "holes" the
+    walls of every round hole."""
+    from kstruct.geometry.face_info import end_faces, faces_centroid, hole_faces
+
+    parts = [p for p in project.parts if p.visible]
+    if what == "holes":
+        return [FaceRef(p.id, i) for p in parts for i in hole_faces(p.shape)]
+    side = {"bottom": -1, "top": 1}[what]
+    found = []
+    for p in parts:
+        faces = faces_of(p.shape)
+        for i in end_faces(p.shape, 2, side):
+            found.append((float(faces_centroid([faces[i]])[2]) * side, FaceRef(p.id, i)))
+    if not found:
+        return []
+    outermost = max(level for level, _ in found)
+    lo, hi = bounds([p.shape for p in parts])
+    tol = 1e-3 * max(float(hi[2] - lo[2]), 1.0)
+    return [ref for level, ref in found if outermost - level <= tol]

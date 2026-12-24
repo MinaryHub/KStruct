@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QStyleFactory,
 )
 
+from kstruct.i18n import N_
 from kstruct.standards import Verdict
 
 
@@ -109,12 +110,52 @@ DARK = Theme(
     viewer_top="#2B333F",
     viewer_text="#DDE3EB",
 )
-THEMES = {"light": LIGHT, "dark": DARK}
+# for low vision and bright rooms: black on white, hard borders, darker state colours
+CONTRAST = Theme(
+    name="contrast",
+    window="#FFFFFF",
+    surface="#FFFFFF",
+    raised="#E4E7EB",
+    border="#4A525C",
+    text="#000000",
+    muted="#2F363F",
+    accent="#0A3FA8",
+    accent_hover="#062C78",
+    accent_text="#FFFFFF",
+    accent_soft="#D6E4FF",
+    ok="#00552B",
+    ok_soft="#D9F2E3",
+    warn="#6B3A00",
+    warn_soft="#FFE9C2",
+    fail="#8E0B0B",
+    fail_soft="#FFDAD6",
+    viewer_bottom="#FFFFFF",
+    viewer_top="#FFFFFF",
+    viewer_text="#000000",
+)
+THEMES = {"light": LIGHT, "dark": DARK, "contrast": CONTRAST}
+THEME_NAMES = {
+    "light": N_("밝은 화면"),
+    "dark": N_("어두운 화면"),
+    "contrast": N_("고대비 (또렷하게)"),
+}
+# text size of the whole window (multiplies every point size)
+TEXT_SIZES = {"normal": 1.0, "large": 1.15, "larger": 1.3}
+TEXT_SIZE_NAMES = {
+    "normal": N_("보통"),
+    "large": N_("크게"),
+    "larger": N_("아주 크게"),
+}
 _current = LIGHT
+_scale = 1.0
 
 
 def current() -> Theme:
     return _current
+
+
+def text_scale() -> float:
+    return _scale
 
 
 def _check_image(t: Theme) -> str:
@@ -141,6 +182,10 @@ def _check_image(t: Theme) -> str:
 
 def _stylesheet(t: Theme) -> str:
     check = _check_image(t)
+
+    def pt(size: float) -> str:
+        return f"{size * _scale:.4g}pt"
+
     return f"""
 QMainWindow, QDialog {{ background: {t.window}; }}
 QToolTip {{
@@ -170,19 +215,43 @@ QFrame#tourHighlight {{
 /* the slim bar above the 3D view */
 QToolBar#viewStrip {{ padding: 1px 8px; }}
 QToolBar#viewStrip QToolButton {{ padding: 3px 8px; }}
-QLabel#appName {{ font-size: 15pt; font-weight: 700; color: {t.text}; padding: 0 12px 0 2px; }}
+QLabel#appName {{ font-size: {pt(15)}; font-weight: 700; color: {t.text}; padding: 0 12px 0 2px; }}
 QLabel#appName[accent="true"] {{ color: {t.accent}; }}
 
 /* side panel */
 QWidget#sidePanel {{ background: {t.surface}; border-right: 1px solid {t.border}; }}
 QListWidget#stepNav {{ background: transparent; border: 0; outline: 0; }}
 QWidget#stepFooter {{ border-top: 1px solid {t.border}; }}
-QLabel#stepTitle {{ font-size: 14pt; font-weight: 700; color: {t.text}; }}
+QLabel#stepTitle {{ font-size: {pt(14)}; font-weight: 700; color: {t.text}; }}
 QLabel[role="hint"] {{ color: {t.muted}; }}
 QLabel[role="section"] {{ font-weight: 700; color: {t.text}; padding-top: 6px; }}
-QLabel[role="disclaimer"] {{ color: {t.warn}; font-size: 9pt; }}
+QLabel[role="disclaimer"] {{ color: {t.warn}; font-size: {pt(9)}; }}
 QScrollArea {{ background: transparent; border: 0; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
+
+/* what to do now, under the step navigator */
+QFrame#stepGuide {{ border: 0; border-bottom: 1px solid {t.border}; }}
+QFrame#stepGuide[state="todo"] {{ background: {t.accent_soft}; }}
+QFrame#stepGuide[state="done"] {{ background: {t.ok_soft}; }}
+QFrame#stepGuide[state="warn"] {{ background: {t.warn_soft}; }}
+QLabel#guideMark {{ font-weight: 700; }}
+QLabel#guideMark[state="todo"] {{ color: {t.accent}; }}
+QLabel#guideMark[state="done"] {{ color: {t.ok}; }}
+QLabel#guideMark[state="warn"] {{ color: {t.warn}; }}
+
+/* boxes that stand out in a panel: the faces picked, the checklist before a run */
+QFrame#facePicker, QFrame#checkCard {{
+    background: {t.window}; border: 1px solid {t.border}; border-radius: 8px;
+}}
+QFrame#facePicker[picked="true"] {{ background: {t.accent_soft}; border-color: {t.accent}; }}
+
+/* foldable sections */
+QFrame#sectionHead {{ border: 0; border-top: 1px solid {t.border}; }}
+QToolButton#sectionButton {{
+    background: transparent; border: 0; border-radius: 4px; color: {t.text};
+    font-weight: 700; padding: 8px 4px 8px 0;
+}}
+QToolButton#sectionButton:hover {{ color: {t.accent}; }}
 
 /* buttons */
 QPushButton {{
@@ -201,13 +270,17 @@ QPushButton[primary="true"]:disabled {{
     background: {t.raised}; color: {t.muted}; border-color: {t.border};
 }}
 QPushButton[compact="true"] {{ padding: 4px 8px; }}
+QPushButton[chip="true"] {{ padding: 4px 8px; border-radius: 13px; }}
+QPushButton[chip="true"]:checked {{
+    background: {t.accent_soft}; color: {t.accent}; border-color: {t.accent}; font-weight: 700;
+}}
 QPushButton:flat {{
     border: 0; background: transparent; color: {t.accent}; text-align: left; padding: 4px 2px;
 }}
 QPushButton:flat:hover {{ text-decoration: underline; background: transparent; }}
 QToolButton[role="help"] {{
     color: {t.muted}; background: transparent; border: 1px solid {t.border};
-    border-radius: 10px; font-weight: 700; font-size: 9pt;
+    border-radius: 10px; font-weight: 700; font-size: {pt(9)};
 }}
 QToolButton[role="help"]:hover {{ color: {t.accent}; border-color: {t.accent}; }}
 
@@ -258,7 +331,7 @@ QFrame#verdictCard {{ border-radius: 8px; }}
 QFrame#welcomeCard {{
     background: {t.surface}; border: 1px solid {t.border}; border-radius: 12px;
 }}
-QLabel#welcomeTitle {{ font-size: 20pt; font-weight: 700; color: {t.text}; }}
+QLabel#welcomeTitle {{ font-size: {pt(20)}; font-weight: 700; color: {t.text}; }}
 
 /* chrome */
 QStatusBar {{ background: {t.surface}; color: {t.muted}; border-top: 1px solid {t.border}; }}
@@ -321,7 +394,7 @@ def _ui_font() -> QFont:
         families = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(path))
         _font_family = families[0] if families else ""
     font = QFont(_font_family) if _font_family else QFont()
-    font.setPointSize(10)
+    font.setPointSizeF(10 * _scale)
     weighted(font, False)
     return font
 
@@ -335,10 +408,12 @@ def weighted(font: QFont, bold: bool) -> QFont:
     return font
 
 
-def apply(app: QApplication, name: str = "light") -> Theme:
-    """Install the theme on the application and make it the current one."""
-    global _current
+def apply(app: QApplication, name: str = "light", size: str = "normal") -> Theme:
+    """Install the theme (and the text size) on the application and make it the current
+    one."""
+    global _current, _scale
     _current = THEMES.get(name, LIGHT)
+    _scale = TEXT_SIZES.get(size, 1.0)
     fusion = QStyleFactory.create("Fusion")
     if fusion is not None:
         app.setStyle(fusion)
@@ -485,6 +560,8 @@ def _paths() -> dict[str, list]:
             [(6.2, 8.6), (10, 12.4), (13.8, 8.6)],
             [(3.5, 12.5), (3.5, 16.5), (16.5, 16.5), (16.5, 12.5)],
         ],
+        "chevron_right": [[(7, 4), (13, 10), (7, 16)]],
+        "chevron_down": [[(4, 7), (10, 13), (16, 7)]],
         "theme": [
             ("circle", 10, 10, 3.6),
             [(10, 2), (10, 4)],
@@ -559,7 +636,12 @@ class StepDelegate(QStyledItemDelegate):
         view = option.widget
         count = max(index.model().rowCount(), 1)
         width = view.viewport().width() // count if view is not None else 52
-        return QSize(max(width, 40), self.HEIGHT)
+        return QSize(max(width, 40), self.height())
+
+    @classmethod
+    def height(cls) -> int:
+        """Badge and one line of text at the current text size."""
+        return round(cls.HEIGHT + (_scale - 1.0) * 24)
 
     def paint(self, painter: QPainter, option, index) -> None:
         t = _current
@@ -639,8 +721,13 @@ class StepNav(QListWidget):
         self.setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setFixedHeight(StepDelegate.HEIGHT + 4)
+        self.setFixedHeight(StepDelegate.height() + 4)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def refit(self) -> None:
+        """The text size changed."""
+        self.setFixedHeight(StepDelegate.height() + 4)
+        self.scheduleDelayedItemsLayout()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
         super().resizeEvent(event)

@@ -274,14 +274,14 @@ def face_sizes(
                 thin.append(t)
         if thin:
             prefix = f"{part.name}: " if len(parts) > 1 else ""
+            low, high = f"{min(thin):.3g}", f"{max(thin):.3g}"
             notes.append(
                 tr(
-                    "{prefix}얇은 부분(두께 약 {t_min:.3g}~{t_max:.3g} mm) {n}개 면의 "
+                    "{prefix}얇은 부분(두께 약 {thickness} mm) {n}개 면의 "
                     "요소를 {size:.3g} mm로 줄여 두께 방향으로 {layers}개 이상 "
                     "넣었습니다.",
                     prefix=prefix,
-                    t_min=min(thin),
-                    t_max=max(thin),
+                    thickness=low if low == high else f"{low}~{high}",
                     n=len(thin),
                     size=min(sizes.values()),
                     layers=preset.layers,

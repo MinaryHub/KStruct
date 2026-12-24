@@ -27,6 +27,7 @@ from kstruct.fem.bolts import (
     build_bolts,
     evaluate,
     locked_pulls,
+    thermal_pulls,
 )
 from kstruct.fem.constraints import Constraints, build_constraints
 from kstruct.fem.contact import ContactSolver, build_contact, stabilizer_springs
@@ -86,6 +87,7 @@ class StaticResult:
     # attached to, or that nothing touches) and the force each pushes with (None: none)
     walls: list | None = None
     wall_reactions: list | None = None
+    gap_closed: bool = False  # surfaces that started apart touch in this state
 
     @property
     def von_mises(self) -> np.ndarray:
@@ -467,6 +469,9 @@ def solve_static(
     dT = temperature_change(project, mesh, thermal)
     f = f_mech if dT is None else f_mech + _thermal_load(mesh, materials, dT)
     pulls = np.zeros(len(connectors))
+    warm_pulls = thermal_pulls(connectors, dT)  # the bolts expand as well
+    if np.any(warm_pulls):
+        f = f + bolt_stiffness_and_preload(connectors, n_dof, warm_pulls)[1]
     unit_solver = None
     u_set = c.prescribed()  # displacement imposed by DISPLACEMENT fixtures (else zero)
     moved = bool(np.any(u_set))
@@ -586,26 +591,17 @@ def solve_static(
     stress = recover_stress(mesh, materials, u, dT)
 
     residual = K @ u - f
-    # exact constraints carry multipliers instead of penalty spring forces
-    needs = st.exact and contact_solver is None and any(len(e) for e in c.fixture_equations)
-    multipliers = c.multiplier_forces(residual) if needs else None
-    if needs and multipliers is None:
+    # at a fixed DOF K u - f also holds what the contact with another part puts there
+    # (planes excepted: the force on a node that is fixed anyway counts as the fixture's)
+    at_supports = residual
+    for cs in contacts[: len(contact_connections)]:
+        at_supports = at_supports - cs.force(
+            u, contact_solver.alpha, contact_solver.alpha_t, movable=~c.fixed
+        )
+    supported = c.support_forces(u, at_supports, scale, exact=st.exact and contact_solver is None)
+    if supported is None:
         raise SolverError("not converged")
-    reactions = []
-    spring_force = {i: -(Ks @ u) for i, Ks in c.springs}  # what each support pushes with
-    for i, (dofs, equations) in enumerate(zip(c.fixture_dofs, c.fixture_equations, strict=True)):
-        r = np.zeros(3)
-        np.add.at(r, dofs % 3, residual[dofs])
-        if i in spring_force:
-            r += spring_force[i].reshape(-1, 3).sum(axis=0)
-            reactions.append(r)
-            continue
-        if len(equations) == 0:
-            reactions.append(r)
-        elif multipliers is not None:
-            reactions.append(r + multipliers[equations.start : equations.stop].sum(axis=0))
-        else:
-            reactions.append(r + c.penalty_forces(u, equations, scale))
+    reactions, at_supports = supported
     applied = f_mech.reshape(-1, 3).sum(axis=0)
     floor_state = floor_reaction = None
     walls = getattr(project, "walls", [])
@@ -636,8 +632,9 @@ def solve_static(
             wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
     for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
         force = np.zeros(3)
-        np.add.at(force, dofs % 3, residual[dofs])
+        np.add.at(force, dofs % 3, at_supports[dofs])
         wall_reactions[i] = force
+    gap_closed = any(bool((cs.active & (cs.gap0 > cs.tol)).any()) for cs in contacts)
     if supports:
         contacts = contacts[: len(contacts) - len(supports)]
 
@@ -663,7 +660,8 @@ def solve_static(
         floor_reaction=floor_reaction,
         walls=wall_states if walls else None,
         wall_reactions=wall_reactions if walls else None,
-        bolts=evaluate(connectors, u, pulls),
+        gap_closed=gap_closed,
+        bolts=evaluate(connectors, u, pulls + warm_pulls),
         bolt_nodes=np.unique(
             np.concatenate([np.r_[b.weights_a[0], b.weights_b[0]] for b in connectors])
         )

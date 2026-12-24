@@ -501,6 +501,7 @@ def solve_nonlinear(
         bolt_stiffness_and_preload,
         build_bolts,
         evaluate,
+        thermal_pulls,
     )
     from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact
     from kstruct.fem.static import (
@@ -574,6 +575,9 @@ def solve_nonlinear(
     stab = stabilizer_springs(project, mesh, K0, c.wall_dofs) if contacts is not None else None
     space = _Space(c, mesh, scale, K_bolts, contacts, stab)
     preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
+    warm_pulls = thermal_pulls(connectors, dT)  # the bolts expand as well, with the load
+    if np.any(warm_pulls):
+        f_mech = f_mech + bolt_stiffness_and_preload(connectors, n_dof, warm_pulls)[1]
     if preload.any():
         joined = {
             frozenset((x.faces_a[0].part_id, x.faces_b[0].part_id)) for x in project.connections
@@ -773,7 +777,7 @@ def solve_nonlinear(
     report(0.88, tr("응력 계산 중"))
     loaded_u = u.copy()
     contact_state = contacts.stats() if contacts is not None else []
-    bolt_results = evaluate(connectors, loaded_u, pulls) if connectors else []
+    bolt_results = evaluate(connectors, loaded_u, pulls + lam * warm_pulls) if connectors else []
     points = _cauchy(stress_points, el, mesh, u) if large else stress_points.copy()
     # in elements that yielded the stress is capped by the flow stress: a linear
     # extrapolation to the corners overshoots it (676 MPa shown for a 360 MPa material),
@@ -786,7 +790,10 @@ def solve_nonlinear(
     # equilibrium residual without the penalty springs: at the fixed DOFs it is the support
     # force; on the free DOFs it is what the constraint equations carry
     residual = space.internal(f_int, u, penalty=False) - loading.force(lam)
-    reactions = _reactions(c, space, residual, u)
+    supported = c.support_forces(u, residual, space.scale, space.exact)
+    if supported is None:
+        raise SolverError("not converged")
+    reactions, at_supports = supported
     floor_state = floor_reaction = None
     walls = getattr(project, "walls", [])
     wall_states: list = [None] * len(walls)
@@ -812,7 +819,7 @@ def solve_nonlinear(
             wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
     for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
         force = np.zeros(3)
-        np.add.at(force, dofs % 3, residual[dofs])
+        np.add.at(force, dofs % 3, at_supports[dofs])
         wall_reactions[i] = force
 
     permanent = None
@@ -917,22 +924,3 @@ def _nodal(mesh: FEMesh, values: np.ndarray) -> np.ndarray:
     )
     count = np.asarray(scatter.sum(axis=1)).ravel()
     return (scatter @ nodal.reshape(-1, k)) / np.maximum(count, 1)[:, None]
-
-
-def _reactions(c: Constraints, space: _Space, residual: np.ndarray, u: np.ndarray):
-    """Per fixture (3,) support force from the equilibrium residual."""
-    multipliers = c.multiplier_forces(residual) if space.exact else None
-    out = []
-    spring_force = {i: -(Ks @ u) for i, Ks in c.springs}
-    for i, (dofs, equations) in enumerate(zip(c.fixture_dofs, c.fixture_equations, strict=True)):
-        r = np.zeros(3)
-        np.add.at(r, dofs % 3, residual[dofs])
-        if i in spring_force:
-            r += spring_force[i].reshape(-1, 3).sum(axis=0)
-        elif len(equations):
-            if multipliers is not None:
-                r += multipliers[equations.start : equations.stop].sum(axis=0)
-            else:
-                r += c.penalty_forces(u, equations, space.scale)
-        out.append(r)
-    return out

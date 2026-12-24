@@ -35,6 +35,22 @@ def data_dir() -> Path:
     return base
 
 
+def write_text(path: Path, text: str) -> None:
+    """Write a small settings file so that a failure half-way leaves the old one."""
+    data = text.encode("utf-8")
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def keep_damaged(path: Path) -> None:
+    """Put a file that cannot be read aside as .bak before it is written anew."""
+    try:
+        os.replace(path, path.with_name(path.name + ".bak"))
+    except OSError as e:
+        logging.getLogger(__name__).warning("cannot put %s aside: %s", path, e)
+
+
 def log_path() -> Path:
     return data_dir() / LOG_NAME
 
@@ -48,16 +64,21 @@ def templates_path() -> Path:
     return data_dir() / "templates.json"
 
 
-def setup_logging() -> Path:
+def setup_logging() -> Path | None:
     """Rotating log file in the data folder (plus stderr when there is a console).
     Returns the log path. Safe to call more than once."""
     root = logging.getLogger()
-    path = log_path()
+    try:
+        path = log_path()
+    except OSError:  # the data folder cannot be made: keep going without a file
+        path = None
     if any(getattr(h, "kstruct_file", False) for h in root.handlers):
         return path
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
+        if path is None:
+            raise OSError("no data folder")
         handler = logging.handlers.RotatingFileHandler(
             path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
         )

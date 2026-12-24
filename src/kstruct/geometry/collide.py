@@ -67,6 +67,9 @@ def body(shape: TopoDS_Shape) -> Body:
         extra.append(a[sel] + t * (b[sel] - a[sel]))
     if extra:
         points = np.vstack([points, *extra])
+    # an edge between two triangles was sampled from both sides, corners once per face
+    digits = 9 - int(np.floor(np.log10(max(float(np.max(hi - lo)), 1e-9))))
+    points = points[np.unique(np.round(points, digits), axis=0, return_index=True)[1]]
     # tessellate() winds every triangle outward (reversed faces are flipped)
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     return Body(points, triangles, rim, normals, lo, hi)
@@ -75,34 +78,82 @@ def body(shape: TopoDS_Shape) -> Body:
 RIM = 1e-6  # a point this close (barycentric) to a face's edge only grazes the face
 
 
+def _pairs(points: np.ndarray, lo: np.ndarray, hi: np.ndarray, limit: int = 4_000_000):
+    """Index pairs (points, boxes) with lo <= point <= hi in the plane, a chunk at a time,
+    through a uniform grid over the boxes: testing every point against every triangle made
+    a drilled plate lag behind the mouse."""
+    n = len(lo)
+    if n == 0 or len(points) == 0:
+        return
+    origin = lo.min(axis=0)
+    span = np.maximum(hi.max(axis=0) - origin, 1e-12)
+    cells = int(np.clip(np.sqrt(n), 1, 128))
+    size = span / cells
+
+    def cell_of(q):
+        return np.clip(((q - origin) // size).astype(int), 0, cells - 1)
+
+    # every box is listed in each cell it covers
+    first, last = cell_of(lo), cell_of(hi)
+    wide = last - first + 1
+    count = wide[:, 0] * wide[:, 1]
+    box = np.repeat(np.arange(n), count)
+    k = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
+    cell = (first[box, 0] + k % wide[box, 0]) * cells + first[box, 1] + k // wide[box, 0]
+    order = np.argsort(cell, kind="stable")
+    box = box[order]
+    start = np.searchsorted(cell[order], np.arange(cells * cells + 1))
+
+    near = np.flatnonzero(np.all((points >= origin) & (points <= origin + span), axis=1))
+    q = cell_of(points[near])
+    q = q[:, 0] * cells + q[:, 1]
+    many = start[q + 1] - start[q]
+    ends = np.cumsum(many)
+    a = 0
+    while a < len(near):
+        done = ends[a - 1] if a else 0
+        b = max(a + 1, int(np.searchsorted(ends, done + limit, side="right")))
+        r = np.repeat(np.arange(a, b), many[a:b])
+        if len(r):
+            offset = np.arange(len(r)) - np.repeat(np.cumsum(many[a:b]) - many[a:b], many[a:b])
+            t = box[start[q[r]] + offset]
+            r = near[r]
+            inside = np.all((points[r] >= lo[t]) & (points[r] <= hi[t]), axis=1)
+            yield r[inside], t[inside]
+        a = b
+
+
+def _weights(q, A, B, C, D):
+    """Barycentric weights of B and C at the points q (plan view; D: twice the area)."""
+    l1 = ((q[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1])) / D
+    l2 = ((B[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1]) - (q[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])) / D
+    return l1, l2
+
+
+def _plan(triangles: np.ndarray):
+    """Corners and plan-view determinant of the triangles, and which are not edge-on."""
+    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+    det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
+    area = np.abs(det)
+    flat = area > 1e-12 * max(1.0, float(area.max(initial=0.0)))  # edge-on: nothing to hit
+    return a[flat], b[flat], c[flat], det[flat], flat
+
+
 def _gaps(points, triangles, rim, tol: float) -> float:
     """Smallest distance from the points down (-Z) onto the triangles below them; inf when
     none is below. A point that only meets a face at the face's edge (the parts slide
     along each other in contact) does not count; inner triangle edges do."""
     if len(points) == 0 or len(triangles) == 0:
         return np.inf
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
-    area = np.abs(det)
-    flat = area > 1e-12 * max(1.0, float(area.max(initial=0.0)))  # edge-on: nothing to hit
-    a, b, c, det, rim = a[flat], b[flat], c[flat], det[flat], rim[flat]
+    a, b, c, det, flat = _plan(triangles)
+    rim = rim[flat]
     lo = np.minimum(np.minimum(a, b), c)[:, :2] - tol
     hi = np.maximum(np.maximum(a, b), c)[:, :2] + tol
     best = np.inf
-    chunk = max(1, 2_000_000 // max(len(a), 1))
-    for start in range(0, len(points), chunk):
-        p = points[start : start + chunk, None, :2]
-        r, t = np.nonzero(np.all((p >= lo) & (p <= hi), axis=2))
-        if len(r) == 0:
-            continue
-        q = points[start + r]
-        A, B, C, D = a[t], b[t], c[t], det[t]
-        l1 = (
-            (q[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1])
-        ) / D
-        l2 = (
-            (B[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1]) - (q[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-        ) / D
+    for r, t in _pairs(points[:, :2], lo, hi):
+        q = points[r]
+        A, B, C = a[t], b[t], c[t]
+        l1, l2 = _weights(q, A, B, C, det[t])
         bary = np.stack([1.0 - l1 - l2, l1, l2], axis=1)  # weights of A, B, C
         need = np.where(rim[t], RIM, -1e-9)  # weight of A belongs to edge (B, C), ...
         hit = np.all(bary >= need, axis=1)
@@ -244,40 +295,24 @@ def _inside(points: np.ndarray, other: Body, tol: float) -> np.ndarray:
     for u in _RAYS:
         R = _frame(u / np.linalg.norm(u))
         q = points @ R.T
-        tris = other.triangles @ R.T
-        a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
-        det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
-        flat = np.abs(det) > 1e-12 * max(1.0, float(np.abs(det).max(initial=0.0)))
-        a, b, c, det = a[flat], b[flat], c[flat], det[flat]
-        lo = np.minimum(np.minimum(a, b), c)[:, :2]
-        hi = np.maximum(np.maximum(a, b), c)[:, :2]
+        a, b, c, det, _ = _plan(other.triangles @ R.T)
+        lo = np.minimum(np.minimum(a, b), c)[:, :2] - tol
+        hi = np.maximum(np.maximum(a, b), c)[:, :2] + tol
         crossings = np.zeros(len(q), dtype=int)
         touching = np.zeros(len(q), dtype=bool)
-        chunk = max(1, 2_000_000 // max(len(a), 1))
-        for start in range(0, len(q), chunk):
-            p = q[start : start + chunk, None, :2]
-            r, t = np.nonzero(np.all((p >= lo - tol) & (p <= hi + tol), axis=2))
-            if len(r) == 0:
-                continue
-            s = q[start + r]
+        for r, t in _pairs(q[:, :2], lo, hi):
+            s = q[r]
             A, B, C, D = a[t], b[t], c[t], det[t]
-            l1 = (
-                (s[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1])
-                - (C[:, 0] - A[:, 0]) * (s[:, 1] - A[:, 1])
-            ) / D
-            l2 = (
-                (B[:, 0] - A[:, 0]) * (s[:, 1] - A[:, 1])
-                - (s[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-            ) / D
+            l1, l2 = _weights(s, A, B, C, D)
             l0 = 1.0 - l1 - l2
             z = A[:, 2] + l1 * (B[:, 2] - A[:, 2]) + l2 * (C[:, 2] - A[:, 2])
             gap = s[:, 2] - z
             hit = (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
-            np.add.at(crossings, start + r[hit & (gap > tol)], 1)
+            np.add.at(crossings, r[hit & (gap > tol)], 1)
             # on (or within tol of) the surface: touching, not inside
             size = tol / np.maximum(np.abs(D), 1e-300) ** 0.5
             near = (l0 >= -size) & (l1 >= -size) & (l2 >= -size) & (np.abs(gap) <= tol)
-            touching[start + r[near]] = True
+            touching[r[near]] = True
         out &= (crossings % 2 == 1) & ~touching
     return out
 

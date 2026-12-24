@@ -3,10 +3,11 @@ MainWindow (passed in as `app`) and emits `changed` when the project was modifie
 
 from __future__ import annotations
 
+import html
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -27,7 +29,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -48,8 +49,11 @@ from kstruct.geometry.assembly import (
     lowest_point,
     matrix,
     move_part,
+    planes_support,
+    quick_faces,
     rotation,
     set_placement,
+    support_faces,
     translation,
     volume,
 )
@@ -77,13 +81,15 @@ from kstruct.report.describe import (
     describe_fixture,
     describe_load,
     describe_wall,
+    load_label,
 )
 from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
 from kstruct.ui.response_curve import ResponseCurve
 from kstruct.ui.unit_spin import UnitSpinBox
-from kstruct.units import quantity, system_of
+from kstruct.ui.widgets import Chips, SafetyGauge, Section
+from kstruct.units import fmt, quantity, system_of
 
 if TYPE_CHECKING:
     from kstruct.ui.main_window import MainWindow
@@ -122,9 +128,9 @@ LOAD_QUANTITY = {
     LoadKind.MOMENT: "torque",
 }
 FIXTURE_LABELS = {
-    FixtureKind.FIXED: (N_("완전 고정"), "fixture.fixed"),
-    FixtureKind.ROLLER: (N_("미끄럼 지지"), "fixture.roller"),
-    FixtureKind.PIN: (N_("핀 지지 (구멍·축)"), "fixture.pin"),
+    FixtureKind.FIXED: (N_("완전 고정 — 볼트·용접으로 붙어 꼼짝 못 함"), "fixture.fixed"),
+    FixtureKind.ROLLER: (N_("미끄럼 지지 — 얹혀 있어 옆으로는 미끄러짐"), "fixture.roller"),
+    FixtureKind.PIN: (N_("핀 지지 — 구멍에 끼운 축, 돌 수는 있음"), "fixture.pin"),
     FixtureKind.DISPLACEMENT: (N_("강제 변위 (정해진 만큼 움직임)"), "fixture.displacement"),
     FixtureKind.ELASTIC: (N_("탄성 지지 (고무·스프링 받침)"), "fixture.elastic"),
 }
@@ -172,7 +178,33 @@ DIRECTIONS = [
     (N_("−Y 방향"), (0, -1, 0), 1.0),
     (N_("+Z 방향"), (0, 0, 1), 1.0),
     (N_("−Z 방향 (아래)"), (0, 0, -1), 1.0),
+    (N_("비스듬히 (X·Y·Z 직접)"), "custom", 1.0),
 ]
+DOWN = 7  # DIRECTIONS index of −Z
+CUSTOM = 8  # ... of the slanted direction
+# load kinds as the list shows them: the everyday ones first, the rest under headings
+LOAD_GROUPS = (
+    (None, (LoadKind.FORCE, LoadKind.PRESSURE, LoadKind.GRAVITY)),
+    (
+        N_("축·구멍·회전"),
+        (LoadKind.BEARING, LoadKind.TORQUE, LoadKind.CENTRIFUGAL),
+    ),
+    (N_("떨어진 곳에서 미는 힘"), (LoadKind.REMOTE, LoadKind.MOMENT)),
+    (
+        N_("온도와 열"),
+        (
+            LoadKind.TEMPERATURE,
+            LoadKind.FACE_TEMPERATURE,
+            LoadKind.HEAT_FLOW,
+            LoadKind.CONVECTION,
+            LoadKind.RADIATION,
+        ),
+    ),
+)
+# only one of these per load case: a new one takes the old one's place
+SINGLE_LOADS = (LoadKind.GRAVITY, LoadKind.TEMPERATURE, LoadKind.CENTRIFUGAL)
+# fixtures most parts need; the others fold away
+BASIC_FIXTURES = (FixtureKind.FIXED, FixtureKind.ROLLER, FixtureKind.PIN)
 
 
 def _title(text: str, key: str) -> QWidget:
@@ -210,6 +242,70 @@ def _row(*widgets: QWidget) -> QWidget:
     return box
 
 
+def _fit_list(widget: QListWidget, most: int) -> None:
+    """Height for the rows a list has (up to `most`, then it scrolls); an empty list
+    takes no room at all."""
+    rows = min(widget.count(), most)
+    widget.setVisible(rows > 0)
+    if rows:
+        row = max(widget.sizeHintForRow(i) for i in range(min(widget.count(), 8)))
+        widget.setFixedHeight(row * rows + 2 * widget.frameWidth() + 6)
+
+
+class FacePicker(QFrame):
+    """What is picked in the 3D view, and buttons for the faces people pick most: the
+    bottom, the top and every hole."""
+
+    CHOICES = (
+        ("bottom", N_("아랫면")),
+        ("top", N_("윗면")),
+        ("holes", N_("구멍 모두")),
+    )
+
+    def __init__(self, app: MainWindow) -> None:
+        super().__init__()
+        self.app = app
+        self.setObjectName("facePicker")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        self.label = QLabel()
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for what, text in self.CHOICES:
+            b = QPushButton(tr(text))
+            b.setProperty("compact", "true")
+            b.clicked.connect(lambda _=False, w=what: self.pick(w))
+            row.addWidget(b)
+        self.clear = QPushButton(tr("해제"))
+        self.clear.setProperty("compact", "true")
+        self.clear.clicked.connect(app.viewer.clear_selection)
+        row.addWidget(self.clear)
+        row.addWidget(HelpButton("fixture.quick_pick"))
+        layout.addLayout(row)
+
+    def pick(self, what: str) -> None:
+        refs = quick_faces(self.app.project, what) if self.app.project is not None else []
+        if not refs:
+            self.app.statusBar().showMessage(
+                tr("이 모델에는 그런 면이 없습니다. 3D 화면에서 직접 클릭하세요."), 6000
+            )
+            return
+        self.app.viewer.set_selection(refs)
+
+    def show_selection(self, faces: str, count: int) -> None:
+        if count:
+            self.label.setText(tr("✔ 면 {n}개 선택: {faces}", n=count, faces=faces))
+        else:
+            self.label.setText(
+                tr("3D 화면에서 면을 클릭하세요. 여러 면은 Ctrl을 누른 채 클릭합니다.")
+            )
+        self.clear.setEnabled(count > 0)
+        theme.mark(self, picked="true" if count else "false")
+
+
 class FaceHighlighter(QObject):
     """Paints the faces of the list entry under the mouse (else the current one) in the
     3D view, so it is clear which faces an entry like "고정: 면#3, 면#7" is about."""
@@ -245,14 +341,21 @@ class StepPanel(QWidget):
         self.app = app
         self.layout_ = QVBoxLayout(self)
         self.layout_.addWidget(_title(title, key))
-        self.layout_.addWidget(_hint(topic(key).short))
 
     def add(self, widget: QWidget, stretch: int = 0) -> QWidget:
         self.layout_.addWidget(widget, stretch)
+        if isinstance(widget, Section):  # what unfolds may need a wider side bar
+            widget.toggled.connect(lambda _on: QTimer.singleShot(0, self.app.fit_side))
         return widget
 
     def refresh(self) -> None:
         """Re-read the project into the widgets."""
+
+    def guide(self) -> tuple[str, str]:
+        """What to do now, for the strip above the panel: (widgets.StepGuide state, text)."""
+        return "todo", topic(f"step.{self.STEP}").short
+
+    STEP = ""
 
     def describe_faces(self, refs: list[FaceRef]) -> str:
         project = self.app.project
@@ -270,20 +373,23 @@ class StepPanel(QWidget):
 # --- 1. open ----------------------------------------------------------------------
 
 
-class BoltBox(QGroupBox):
+class BoltBox(Section):
     """Bolts from the standard size table between two parts' holes: chosen by hand (two
     hole faces) or for every pair of holes that line up (geometry.assembly.aligned_holes)."""
 
     def __init__(self, panel: StepPanel) -> None:
-        super().__init__(tr("볼트 체결"))
+        super().__init__(tr("볼트 체결"), "bolt.joint")
         self.panel = panel
         self.app = panel.app
-        layout = QVBoxLayout(self)
+        layout = self.content
+        self.aligned_btn = QPushButton(tr("줄 맞은 구멍 모두 볼트로 연결"))
+        self.aligned_btn.clicked.connect(self.add_aligned)
+        layout.addWidget(with_help(self.aligned_btn, "assembly.aligned_bolts"))
         layout.addWidget(
             _hint(
                 tr(
-                    "구멍이 줄 맞은 곳은 아래 버튼 하나로 모두 체결됩니다. 구멍을 직접 고르려면 "
-                    "'구멍 고르기'를 켜고 두 부품의 구멍을 Ctrl+클릭으로 하나씩 고르세요."
+                    "볼트 크기는 구멍에 맞춰 자동으로 정합니다. 구멍을 직접 고르려면 '구멍 고르기'를 "
+                    "켜고 두 부품의 구멍을 Ctrl+클릭으로 하나씩 고르세요."
                 )
             )
         )
@@ -314,22 +420,23 @@ class BoltBox(QGroupBox):
         self.pick_btn.toggled.connect(self._picking)
         self.add_btn = QPushButton(tr("선택한 두 구멍을 볼트로 연결"))
         self.add_btn.clicked.connect(self.add_bolt)
-        layout.addWidget(_row(with_help(self.pick_btn, "bolt.pick"), self.add_btn))
-        self.aligned_btn = QPushButton(tr("줄 맞은 구멍 모두 볼트로 연결"))
-        self.aligned_btn.clicked.connect(self.add_aligned)
-        layout.addWidget(with_help(self.aligned_btn, "assembly.aligned_bolts"))
+        layout.addWidget(with_help(self.pick_btn, "bolt.pick"))
+        layout.addWidget(self.add_btn)
         self.list = QListWidget()
         FaceHighlighter(
             self.app,
             self.list,
             lambda row: [self.app.project.bolts[row].hole_a, self.app.project.bolts[row].hole_b],
         )
-        self.list.setMaximumHeight(100)
         layout.addWidget(self.list)
-        remove = QPushButton(tr("선택한 볼트 삭제"))
-        remove.clicked.connect(self.remove_bolt)
-        layout.addWidget(remove)
+        self.remove_btn = QPushButton(tr("선택한 볼트 삭제"))
+        self.remove_btn.clicked.connect(self.remove_bolt)
+        layout.addWidget(self.remove_btn)
         self._update_preload()
+
+    def _force(self):
+        project = self.app.project
+        return quantity(system_of(project) if project is not None else "SI", "force")
 
     def _picking(self, on: bool) -> None:
         """Bolt holes are faces: while this is on, clicks in the 3D view pick faces instead
@@ -347,9 +454,11 @@ class BoltBox(QGroupBox):
 
     def _update_preload(self) -> None:
         self.preload.setEnabled(not self.auto.isChecked())
+        force = self._force()
+        self.preload.setSuffix(f" {force.unit}")
         if self.auto.isChecked():
             self.preload.setValue(
-                recommended_preload(self.size.currentData(), self.grade.currentData())
+                force.show(recommended_preload(self.size.currentData(), self.grade.currentData()))
             )
 
     def hole_pair(self, refs: list[FaceRef]):
@@ -375,7 +484,14 @@ class BoltBox(QGroupBox):
             )
             return
         self.app.project.bolts.append(
-            self._bolt(refs[0], refs[1], self.size.currentData(), self.preload.value())
+            self._bolt(
+                refs[0],
+                refs[1],
+                self.size.currentData(),
+                recommended_preload(self.size.currentData(), self.grade.currentData())
+                if self.auto.isChecked()
+                else self._force().parse(self.preload.value()),
+            )
         )
         self.app.viewer.set_selection([])
         self.stop_picking()
@@ -398,7 +514,7 @@ class BoltBox(QGroupBox):
             preload = (
                 recommended_preload(size, self.grade.currentData())
                 if self.auto.isChecked()
-                else self.preload.value()
+                else self._force().parse(self.preload.value())
             )
             self.app.project.bolts.append(self._bolt(pair.hole_a, pair.hole_b, size, preload))
         self.panel.changed.emit()
@@ -413,18 +529,24 @@ class BoltBox(QGroupBox):
             self.refresh()
 
     def refresh(self) -> None:
+        project = self.app.project
+        self._update_preload()
         self.list.clear()
-        for b in self.app.project.bolts if self.app.project else []:
+        bolts = project.bolts if project else []
+        for b in bolts:
             self.list.addItem(
                 tr(
-                    "{name}: {size} {grade}, 체결력 {preload:,.0f} N — {faces}",
+                    "{name}: {size} {grade}, 체결력 {preload} — {faces}",
                     name=b.name,
                     size=b.size,
                     grade=b.grade,
-                    preload=b.preload,
+                    preload=fmt(system_of(project), "force", b.preload, ",.0f"),
                     faces=self.panel.describe_faces([b.hole_a, b.hole_b]),
                 )
             )
+        _fit_list(self.list, 5)
+        self.remove_btn.setVisible(bool(bolts))
+        self.set_status(tr("{n}개", n=len(bolts)) if bolts else tr("없음"))
 
     def update_selection(self, refs: list[FaceRef]) -> None:
         holes = self.hole_pair(refs)
@@ -438,63 +560,86 @@ class BoltBox(QGroupBox):
 class OpenStep(StepPanel):
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("1. 모델·조립"), "step.open")
-        open_btn = _primary(QPushButton(tr("파일 열기…")))
-        open_btn.clicked.connect(app.open_file)
+        self.open_btn = _primary(QPushButton(tr("파일 열기…")))
+        self.open_btn.clicked.connect(app.open_file)
+        self.add(with_help(self.open_btn, "step.open"))
         self.add_part_btn = QPushButton(tr("부품 추가…"))
         self.add_part_btn.clicked.connect(app.add_part_file)
+        self.add_part_box = with_help(self.add_part_btn, "assembly.add")
         self.shape_btn = QPushButton(tr("기본 도형…"))
         self.shape_btn.clicked.connect(self._add_shape)
-        self.add(
-            _row(
-                with_help(open_btn, "step.open"),
-                with_help(self.add_part_btn, "assembly.add"),
-                with_help(self.shape_btn, "assembly.shape"),
+        self.add(_row(self.add_part_box, with_help(self.shape_btn, "assembly.shape")))
+
+        # before a model is open: which files work, and nothing else to wade through
+        self.start_box = QWidget()
+        start = QVBoxLayout(self.start_box)
+        start.setContentsMargins(0, 6, 0, 0)
+        start.addWidget(
+            _hint(
+                tr(
+                    "파일을 이 창에 끌어다 놓아도 열립니다. 파일이 없다면 오른쪽의 예제를 "
+                    "눌러 보거나 '기본 도형'으로 간단한 모양을 만들어 보세요."
+                )
             )
         )
-        cad_help = QPushButton(tr("SolidWorks·Inventor·CATIA 파일은?"))
-        cad_help.setFlat(True)
-        cad_help.clicked.connect(lambda: HelpDialog("file.export_step", self.window()).exec())
-        self.add(with_help(cad_help, "file.export_step"))
-        mesh_help = QPushButton(tr("STL·FBX 등 메시 파일은?"))
-        mesh_help.setFlat(True)
-        mesh_help.clicked.connect(lambda: HelpDialog("file.mesh_formats", self.window()).exec())
-        self.add(with_help(mesh_help, "file.mesh_formats"))
-
-        samples = QHBoxLayout()
-        for label, name in (
-            (tr("예제: 브래킷"), "bracket"),
-            (tr("예제: 판 2장"), "two_plates"),
-            (tr("예제: 볼트"), "bolted"),
+        for text, key in (
+            (tr("SolidWorks·Inventor·CATIA 파일은?"), "file.export_step"),
+            (tr("STL·FBX 등 메시 파일은?"), "file.mesh_formats"),
         ):
-            b = QPushButton(label)
-            b.clicked.connect(lambda _=False, n=name: app.may_discard() and app.open_sample(n))
-            samples.addWidget(b)
-        box = QWidget()
-        box.setLayout(samples)
-        self.add(box)
+            link = QPushButton(text)
+            link.setFlat(True)
+            link.setCursor(Qt.CursorShape.PointingHandCursor)
+            link.clicked.connect(lambda _=False, k=key: HelpDialog(k, self.window()).exec())
+            start.addWidget(link)
+        self.add(self.start_box)
 
-        self.add(with_help(_section(tr("부품")), "view.parts"))
+        self.parts_title = with_help(_section(tr("부품")), "view.parts")
+        self.add(self.parts_title)
         self.parts = QListWidget()
         self.parts.itemChanged.connect(self._toggled)
         self.parts.currentRowChanged.connect(self._part_row)
         self.parts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.parts.customContextMenuRequested.connect(self._parts_menu)
-        self.add(self.parts, 1)
+        self.add(self.parts)
 
+        self._build_connection_box()
+        self.bolt_box = self.add(BoltBox(self))
         self._build_assembly_box()
         self._build_floor_box()
         self._build_wall_box()
+        self.layout_.addStretch(1)
+        self._was_multi = False
 
-        self.conn_box = QGroupBox(tr("부품 사이 연결"))
-        conn = QVBoxLayout(self.conn_box)
-        conn.addWidget(_hint(topic("connection.bonded").short))
-        detect = QPushButton(tr("맞닿은 면 자동으로 찾기"))
-        detect.clicked.connect(app.detect_connections)
-        conn.addWidget(with_help(detect, "connection.bonded"))
+    def guide(self) -> tuple[str, str]:
+        project = self.app.project
+        if project is None:
+            return "todo", tr("파일을 열거나, 오른쪽의 예제를 눌러 시작하세요.")
+        parts = project.visible_parts()
+        if not parts:
+            return "warn", tr("모든 부품이 꺼져 있습니다. 목록에서 해석할 부품을 체크하세요.")
+        if len(parts) > 1:
+            joined = {ref.part_id for c in project.connections for ref in [*c.faces_a, *c.faces_b]}
+            joined |= {ref.part_id for b in project.bolts for ref in (b.hole_a, b.hole_b)}
+            joined |= {ref.part_id for ref, _ in support_faces(project)}
+            loose = [p for p in parts if p.id not in joined]
+            if loose:
+                return "warn", tr(
+                    "'{name}'이(가) 다른 부품이나 바닥에 닿아 있지 않습니다. 3D 화면에서 끌어 "
+                    "붙이세요. (따로 고정할 부품이면 그대로 두세요)",
+                    name=tr_data(loose[0].name),
+                )
+            return "done", tr(
+                "부품이 서로 닿은 곳을 찾아 연결했습니다. '부품 사이 연결'이 실제와 같은지 "
+                "확인하고 다음 단계로 가세요."
+            )
+        return "done", tr("모델이 준비됐습니다. 다음 단계에서 재료를 고르세요.")
+
+    def _build_connection_box(self) -> None:
+        self.conn_box = Section(tr("부품 사이 연결"), "connection.bonded", opened=True)
+        conn = self.conn_box.content
         self.connections = QListWidget()
-        self.connections.setMaximumHeight(110)
         FaceHighlighter(
-            app,
+            self.app,
             self.connections,
             lambda row: (
                 self.app.project.connections[row].faces_a
@@ -502,12 +647,17 @@ class OpenStep(StepPanel):
             ),
         )
         conn.addWidget(self.connections)
+        self.connection_hint = _hint(
+            tr("목록에서 연결을 고르고, 붙어 있는지(용접·접착) 얹혀만 있는지 정하세요.")
+        )
+        conn.addWidget(self.connection_hint)
         self.conn_kind = QComboBox()
         for kind, label in CONNECTION_LABELS.items():
             self.conn_kind.addItem(tr(label), kind)
         self.conn_kind.activated.connect(self._kind_chosen)
         self.connections.currentRowChanged.connect(self._connection_selected)
-        conn.addWidget(with_help(self.conn_kind, "connection.contact"))
+        self.conn_kind_box = with_help(self.conn_kind, "connection.contact")
+        conn.addWidget(self.conn_kind_box)
         self.friction = UnitSpinBox()
         self.friction.setRange(0.0, 2.0)
         self.friction.setSingleStep(0.05)
@@ -520,26 +670,24 @@ class OpenStep(StepPanel):
         row.addWidget(QLabel(tr("마찰계수 μ")))
         row.addWidget(with_help(self.friction, "connection.friction"), 1)
         conn.addWidget(self.friction_row)
-        remove = QPushButton(tr("선택한 연결 삭제"))
-        remove.clicked.connect(self._remove_connection)
-        conn.addWidget(remove)
+        detect = QPushButton(tr("맞닿은 면 다시 찾기"))
+        detect.clicked.connect(self.app.detect_connections)
+        self.connection_remove = QPushButton(tr("연결 삭제"))
+        self.connection_remove.clicked.connect(self._remove_connection)
+        conn.addWidget(_row(detect, self.connection_remove))
         self.add(self.conn_box)
-        self.bolt_box = BoltBox(self)
-        self.add(with_help(self.bolt_box, "bolt.joint"))
 
     # --- assembly ----------------------------------------------------------------------
 
     def _build_assembly_box(self) -> None:
-        self.assembly_box = QGroupBox(tr("조립 — 부품 위치 맞추기"))
-        layout = QVBoxLayout(self.assembly_box)
+        self.assembly_box = Section(tr("부품 위치 맞추기"), "assembly.drag")
+        layout = self.assembly_box.content
         layout.addWidget(
             _hint(
                 tr(
-                    "3D 화면에서 부품을 클릭하면 빨강·초록·파랑 화살표와 고리(X·Y·Z)가 "
-                    "나옵니다. 화살표를 끌면 그 방향으로, 고리를 끌면 그 축으로 돌고, 부품을 "
-                    "끌면 바닥과 나란히(Shift: 위아래로) 움직입니다. 다른 부품·바닥·벽 가까이 "
-                    "가면 맞춰 붙고, 부품끼리는 겹치지 않고 닿은 곳에서 멈춥니다. 파일을 3D "
-                    "화면에 끌어다 놓으면 그 자리에 부품이 추가됩니다."
+                    "3D 화면에서 부품을 끌면 바닥과 나란히 움직이고(Shift: 위아래로), 다른 부품 "
+                    "가까이 가면 맞춰 붙습니다. 부품을 클릭하면 나오는 화살표로 한 방향씩, "
+                    "고리로 돌릴 수 있습니다."
                 )
             )
         )
@@ -549,12 +697,8 @@ class OpenStep(StepPanel):
         self.no_overlap = QCheckBox(tr("부품끼리 겹치지 않게"))
         self.no_overlap.setChecked(True)
         self.no_overlap.toggled.connect(lambda on: setattr(self.app.viewer, "collisions", on))
-        layout.addWidget(
-            _row(
-                with_help(self.snap, "assembly.snap"),
-                with_help(self.no_overlap, "assembly.no_overlap"),
-            )
-        )
+        layout.addWidget(with_help(self.snap, "assembly.snap"))
+        layout.addWidget(with_help(self.no_overlap, "assembly.no_overlap"))
         self.drop_btn = QPushButton(tr("아래로 내려놓기"))
         self.drop_btn.clicked.connect(self._drop)
         layout.addWidget(with_help(self.drop_btn, "assembly.drop"))
@@ -584,11 +728,12 @@ class OpenStep(StepPanel):
         self.add(self.assembly_box)
 
     def _build_floor_box(self) -> None:
-        self.floor_box = QGroupBox(tr("바닥"))
-        form = QFormLayout(self.floor_box)
+        self.floor_box = Section(tr("바닥"), "assembly.floor")
+        form = QFormLayout()
+        self.floor_box.content.addLayout(form)
         self.floor_on = QCheckBox(tr("바닥 위에 놓기 (닿은 곳을 바닥이 받침)"))
         self.floor_on.toggled.connect(self._floor_toggled)
-        form.addRow(with_help(self.floor_on, "assembly.floor"))
+        form.addRow(self.floor_on)
         self.floor_height = UnitSpinBox()
         self.floor_height.setRange(-99_999, 99_999)
         self.floor_height.setDecimals(2)
@@ -606,8 +751,8 @@ class OpenStep(StepPanel):
         self.add(self.floor_box)
 
     def _build_wall_box(self) -> None:
-        self.wall_box = QGroupBox(tr("벽"))
-        layout = QVBoxLayout(self.wall_box)
+        self.wall_box = Section(tr("벽"), "assembly.wall")
+        layout = self.wall_box.content
         layout.addWidget(
             _hint(
                 tr(
@@ -621,12 +766,13 @@ class OpenStep(StepPanel):
             self.wall_side.addItem(tr(label), (axis, side))
         add = QPushButton(tr("벽 세우기"))
         add.clicked.connect(self._add_wall)
-        layout.addWidget(with_help(_row(self.wall_side, add), "assembly.wall"))
+        layout.addWidget(_row(self.wall_side, add))
         self.walls = QListWidget()
-        self.walls.setMaximumHeight(80)
         self.walls.currentRowChanged.connect(self._wall_selected)
         layout.addWidget(self.walls)
-        form = QFormLayout()
+        self.wall_form = QWidget()  # only with a wall to set up
+        form = QFormLayout(self.wall_form)
+        form.setContentsMargins(0, 0, 0, 0)
         self.wall_mode = QComboBox()
         self.wall_mode.addItem(tr("기댐 (누르면 받침, 떨어지면 놓음)"), False)
         self.wall_mode.addItem(tr("붙임 (볼트·앵커로 고정)"), True)
@@ -643,10 +789,10 @@ class OpenStep(StepPanel):
         self.wall_friction.setDecimals(2)
         self.wall_friction.editingFinished.connect(self._wall_edited)
         form.addRow(tr("마찰계수 μ"), self.wall_friction)
-        layout.addLayout(form)
         remove = QPushButton(tr("선택한 벽 삭제"))
         remove.clicked.connect(self._remove_wall)
-        layout.addWidget(remove)
+        form.addRow(remove)
+        layout.addWidget(self.wall_form)
         self.add(self.wall_box)
 
     def _add_wall(self) -> None:
@@ -669,7 +815,7 @@ class OpenStep(StepPanel):
             length = quantity(system_of(project), "length")
             self.wall_mode.setCurrentIndex(self.wall_mode.findData(wall.attached))
             self.wall_position.setSuffix(f" {length.unit}")
-            self.wall_position.setValue(length.show(wall.position))
+            self.wall_position.show_exact(wall.position, length)
             self.wall_friction.setValue(wall.friction)
             self.wall_friction.setEnabled(not wall.attached)
         for w in (self.wall_mode, self.wall_position, self.wall_friction):
@@ -684,7 +830,7 @@ class OpenStep(StepPanel):
         length = quantity(system_of(project), "length")
         new = Wall(
             wall.axis,
-            length.parse(self.wall_position.value()),
+            self.wall_position.exact(length),
             wall.side,
             bool(self.wall_mode.currentData()),
             float(self.wall_friction.value()),
@@ -841,7 +987,7 @@ class OpenStep(StepPanel):
         if project is None or project.floor is None:
             return
         length = quantity(system_of(project), "length")
-        height = length.parse(self.floor_height.value())
+        height = self.floor_height.exact(length)
         friction = float(self.floor_friction.value())
         if (height, friction) == (project.floor.height, project.floor.friction):
             return
@@ -874,8 +1020,14 @@ class OpenStep(StepPanel):
         if project and project.parts:
             self.parts.setCurrentRow(min(max(current, 0), len(project.parts) - 1))
         self.parts.blockSignals(False)
-        self.add_part_btn.setEnabled(project is not None)
-        self.assembly_box.setVisible(project is not None)
+        opened = project is not None
+        self.start_box.setVisible(not opened)
+        self.parts_title.setVisible(opened)
+        _fit_list(self.parts, 8)
+        theme.mark(self.open_btn, primary="false" if opened else "true")
+        self.add_part_btn.setEnabled(opened)
+        self.add_part_box.setVisible(opened)
+        self.assembly_box.setVisible(opened)
         self.floor_box.setVisible(project is not None)
         self.wall_box.setVisible(project is not None)
         wall_row = self.walls.currentRow()
@@ -886,6 +1038,11 @@ class OpenStep(StepPanel):
         self.walls.blockSignals(False)
         if project and project.walls:
             self.walls.setCurrentRow(min(max(wall_row, 0), len(project.walls) - 1))
+        _fit_list(self.walls, 4)
+        self.wall_form.setVisible(bool(project and project.walls))
+        self.wall_box.set_status(
+            tr("{n}개", n=len(project.walls)) if project and project.walls else tr("없음")
+        )
         self._wall_selected()
         if project is not None:
             length = quantity(system_of(project), "length")
@@ -898,13 +1055,21 @@ class OpenStep(StepPanel):
             self.floor_height.setEnabled(floor is not None)
             self.floor_friction.setEnabled(floor is not None)
             if floor is not None:
-                self.floor_height.setValue(length.show(floor.height))
+                self.floor_height.show_exact(floor.height, length)
                 self.floor_friction.setValue(floor.friction)
             for w in (self.floor_on, self.floor_height, self.floor_friction):
                 w.blockSignals(False)
+            self.floor_box.set_status(
+                tr("켜짐 · 높이 {z}", z=fmt(system_of(project), "length", floor.height, ".4g"))
+                if floor is not None
+                else tr("없음")
+            )
         multi = bool(project and len(project.parts) > 1)
         self.conn_box.setVisible(multi)
         self.bolt_box.setVisible(multi)
+        if multi and not self._was_multi:  # an assembly: placing the parts comes first
+            self.assembly_box.set_open(True)
+        self._was_multi = multi
         row = self.connections.currentRow()
         self.connections.blockSignals(True)
         self.connections.clear()
@@ -913,6 +1078,8 @@ class OpenStep(StepPanel):
         self.connections.blockSignals(False)
         if project and project.connections:
             self.connections.setCurrentRow(min(max(row, 0), len(project.connections) - 1))
+        _fit_list(self.connections, 5)
+        self._show_connection_status()
         self._connection_selected()
         self.bolt_box.refresh()
         self.update_selection(self.app.viewer.selection if project else [])
@@ -920,6 +1087,24 @@ class OpenStep(StepPanel):
     def update_selection(self, refs: list[FaceRef]) -> None:
         self.update_parts(self.app.viewer.selected_parts)
         self.bolt_box.update_selection(refs)
+
+    def _show_connection_status(self) -> None:
+        connections = self.app.project.connections if self.app.project else []
+        resting = sum(c.kind == ConnectionKind.CONTACT for c in connections)
+        bonded = len(connections) - resting
+        words = []
+        if bonded:
+            words.append(tr("접합 {n}", n=bonded))
+        if resting:
+            words.append(tr("얹힘 {n}", n=resting))
+        self.conn_box.set_status(" · ".join(words) if words else tr("없음"))
+        self.connection_hint.setText(
+            tr("목록에서 연결을 고르고, 붙어 있는지(용접·접착) 얹혀만 있는지 정하세요.")
+            if connections
+            else tr("맞닿은 면이 없습니다. 부품을 끌어 서로 붙이면 자동으로 연결됩니다.")
+        )
+        self.conn_kind_box.setVisible(bool(connections))
+        self.connection_remove.setEnabled(bool(connections))
 
     def _connection_selected(self) -> None:
         row = self.connections.currentRow()
@@ -1018,8 +1203,67 @@ class OpenStep(StepPanel):
 
 
 class MaterialStep(StepPanel):
+    MATCHES = 6  # rows of search results shown at once
+
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("2. 재료"), "step.material")
+        self.parts_title = self.add(_section(tr("부품을 고르고 재료를 지정하세요")))
+        self.parts = QListWidget()
+        self.parts.currentRowChanged.connect(lambda _: self._show_part())
+        FaceHighlighter(app, self.parts, self._part_faces)
+        self.add(self.parts)
+
+        # the quick way: an everyday name, or a click on a common material
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(tr("이름으로 찾기: 철, 스텐, SS400, 6061, 플라스틱…"))
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._search)
+        self.search.returnPressed.connect(self._take_first_match)
+        self.add(with_help(self.search, "material.search"))
+        self.matches = QListWidget()
+        self.matches.itemClicked.connect(self._match_chosen)
+        self.matches.setVisible(False)
+        self.add(self.matches)
+        self.common = Chips(
+            [(tr_data(label), mid) for mid, label in standards.common_materials()], columns=3
+        )
+        self.common.chosen.connect(self._assign)
+        self.add(self.common)
+        self.material = QComboBox()
+        self.material.setMaxVisibleItems(25)
+        self.material.activated.connect(self._material_chosen)
+        self.add(with_help(self.material, "material.choose"))
+        self.apply_all = QPushButton(tr("모든 부품에 같은 재료 적용"))
+        self.apply_all.clicked.connect(self._apply_all)
+        self.add(self.apply_all)
+        self.props = QLabel()
+        self.props.setWordWrap(True)
+        self.props.setTextFormat(Qt.TextFormat.RichText)
+        self.props_box = with_help(self.props, "material.properties")
+        self.add(self.props_box)
+
+        self.mass_box = Section(tr("무게"), "part.mass")
+        self.use_mass = QCheckBox(tr("무게 직접 입력"))
+        self.use_mass.toggled.connect(self._mass_toggled)
+        self.mass = UnitSpinBox()
+        self.mass.setRange(0.0, 1e7)
+        self.mass.setDecimals(2)
+        self.mass.editingFinished.connect(self._mass_edited)
+        self.mass_box.add(_row(self.use_mass, self.mass))
+        self.add(self.mass_box)
+
+        self.custom_box = Section(tr("목록에 없는 재료 만들기"), "material.custom")
+        self.custom_add = QPushButton(tr("추가…"))
+        self.custom_add.clicked.connect(lambda: self._edit_custom(new=True))
+        self.custom_edit = QPushButton(tr("편집…"))
+        self.custom_edit.clicked.connect(lambda: self._edit_custom(new=False))
+        self.custom_remove = QPushButton(tr("삭제"))
+        self.custom_remove.clicked.connect(self._remove_custom)
+        self.custom_box.add(_row(self.custom_add, self.custom_edit, self.custom_remove))
+        self.add(self.custom_box)
+        self._library_for: int | None = None  # the project the user's library went into
+
+        self.standard_box = Section(tr("적용 기준·단위"), "material.standard")
         self.standard = QComboBox()
         for p in standards.packs().values():
             self.standard.addItem(tr_data(p.label), p.id)
@@ -1031,49 +1275,69 @@ class MaterialStep(StepPanel):
             self.units.addItem(tr(label), key)
         self.units.currentIndexChanged.connect(self._units_changed)
         form.addRow(tr("표시 단위"), with_help(self.units, "material.units"))
-        box = QWidget()
-        box.setLayout(form)
-        self.add(box)
-
-        self.add(_section(tr("부품을 고르고 재료를 지정하세요")))
-        self.parts = QListWidget()
-        self.parts.setMaximumHeight(120)
-        self.parts.currentRowChanged.connect(lambda _: self._show_part())
-        self.add(self.parts)
-
-        self.material = QComboBox()
-        self.material.setMaxVisibleItems(25)
-        self.material.activated.connect(self._material_chosen)
-        self.add(with_help(self.material, "material.choose"))
-        self.apply_all = QPushButton(tr("모든 부품에 같은 재료 적용"))
-        self.apply_all.clicked.connect(self._apply_all)
-        self.add(self.apply_all)
-        self.use_mass = QCheckBox(tr("무게 직접 입력"))
-        self.use_mass.toggled.connect(self._mass_toggled)
-        self.mass = UnitSpinBox()
-        self.mass.setRange(0.0, 1e7)
-        self.mass.setDecimals(2)
-        self.mass.editingFinished.connect(self._mass_edited)
-        self.add(with_help(_row(self.use_mass, self.mass), "part.mass"))
-        custom = QHBoxLayout()
-        self.custom_add = QPushButton(tr("사용자 재료 추가…"))
-        self.custom_add.clicked.connect(lambda: self._edit_custom(new=True))
-        self.custom_edit = QPushButton(tr("편집…"))
-        self.custom_edit.clicked.connect(lambda: self._edit_custom(new=False))
-        self.custom_remove = QPushButton(tr("삭제"))
-        self.custom_remove.clicked.connect(self._remove_custom)
-        for b in (self.custom_add, self.custom_edit, self.custom_remove):
-            custom.addWidget(b)
-        box = QWidget()
-        box.setLayout(custom)
-        self.add(with_help(box, "material.custom"))
-        self._library_loaded = False
-
-        self.props = QLabel()
-        self.props.setWordWrap(True)
-        self.props.setTextFormat(Qt.TextFormat.RichText)
-        self.add(with_help(self.props, "material.properties"))
+        self.standard_box.content.addLayout(form)
+        self.add(self.standard_box)
         self.layout_.addStretch(1)
+
+    def guide(self) -> tuple[str, str]:
+        parts = self.app.project.visible_parts()
+        missing = [p for p in parts if p.material_id is None]
+        if not missing:
+            return "done", tr("재료를 정했습니다. 다음 단계에서 붙잡힌 곳을 고르세요.")
+        if len(parts) == 1:
+            return "todo", tr("무엇으로 만들었나요? 단추를 누르거나 이름으로 찾으세요.")
+        return "todo", tr(
+            "재료를 정하지 않은 부품이 {n}개 있습니다. 다음은 '{name}'입니다.",
+            n=len(missing),
+            name=tr_data(missing[0].name),
+        )
+
+    def _part_faces(self, row: int) -> list[FaceRef]:
+        part = self.app.project.parts[row]
+        return [FaceRef(part.id, i) for i in range(len(faces_of(part.shape)))]
+
+    def _search(self, text: str) -> None:
+        self.matches.clear()
+        pack = self._pack() if self.app.project is not None else None
+        found = standards.search_materials(self.app.project, text) if pack is not None else []
+        for m in found:
+            item = QListWidgetItem(f"{tr_data(pack.material_name(m))} — {tr_data(m.name)}")
+            item.setData(Qt.ItemDataRole.UserRole, m.id)
+            self.matches.addItem(item)
+        if text.strip() and not found:
+            item = QListWidgetItem(
+                tr("찾는 재료가 없습니다. 아래 '목록에 없는 재료 만들기'를 쓰세요.")
+            )
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.matches.addItem(item)
+        _fit_list(self.matches, self.MATCHES)
+        self.common.setVisible(not text.strip())
+
+    def _match_chosen(self, item: QListWidgetItem) -> None:
+        mid = item.data(Qt.ItemDataRole.UserRole)
+        if mid is not None:
+            self.search.clear()
+            self._assign(mid)
+
+    def _take_first_match(self) -> None:
+        if self.matches.count():
+            self._match_chosen(self.matches.item(0))
+
+    def _assign(self, material_id: str) -> None:
+        """Give the current part a material; in an assembly go on to the next part that
+        still needs one."""
+        part = self._current_part()
+        if part is None:
+            return
+        part.material_id = material_id
+        self.changed.emit()
+        self.refresh()
+        parts = self.app.project.parts
+        row = parts.index(part)
+        for i in [*range(row + 1, len(parts)), *range(row)]:
+            if parts[i].material_id is None and parts[i].visible:
+                self.parts.setCurrentRow(i)
+                return
 
     def _pack(self):
         return standards.effective_pack(self.app.project)
@@ -1083,12 +1347,12 @@ class MaterialStep(StepPanel):
 
     def refresh(self) -> None:
         project = self.app.project
-        if not self._library_loaded:
+        if self._library_for != id(project):
             # materials the user defined in earlier projects are offered here too; the ones
             # actually used travel inside the .kst file
             for mid, m in load_user_library().items():
                 project.custom_materials.setdefault(mid, m)
-            self._library_loaded = True
+            self._library_for = id(project)
         self.standard.blockSignals(True)
         self.standard.setCurrentIndex(max(0, self.standard.findData(project.standard)))
         self.standard.blockSignals(False)
@@ -1106,7 +1370,17 @@ class MaterialStep(StepPanel):
             self.parts.addItem(f"{tr_data(part.name)} — {status}")
         self.parts.blockSignals(False)
         self.parts.setCurrentRow(min(row, len(project.parts) - 1))
-        self.apply_all.setVisible(len(project.parts) > 1)
+        several = len(project.parts) > 1
+        _fit_list(self.parts, 6)
+        self.parts.setVisible(several)
+        self.parts_title.setVisible(several)
+        self.apply_all.setVisible(several)
+        self.standard_box.set_status(
+            f"{tr_data(self._pack().label)} · {quantity(system_of(project), 'length').unit}"
+        )
+        self.custom_box.set_status(
+            tr("{n}개", n=len(project.custom_materials)) if project.custom_materials else ""
+        )
         self._show_part()
 
     def _fill_materials(self) -> None:
@@ -1181,21 +1455,23 @@ class MaterialStep(StepPanel):
         self.use_mass.setChecked(part.mass is not None)
         self.mass.setEnabled(part.mass is not None)
         if part.mass is not None:
-            self.mass.setValue(mass_unit.show(part.mass))
+            self.mass.show_exact(part.mass, mass_unit)
         elif m is not None:
-            self.mass.setValue(mass_unit.show(m.density * volume(part.shape) * 1e3))  # t -> kg
+            self.mass.show_exact(m.density * volume(part.shape) * 1e3, mass_unit)  # t -> kg
         else:
             self.mass.setValue(0.0)
         for w in (self.use_mass, self.mass):
             w.blockSignals(False)
+        shown = f"{self.mass.value():,.2f} {mass_unit.unit}" if self.mass.value() else ""
+        self.mass_box.set_status(
+            tr("{mass} (직접 입력)", mass=shown) if part.mass is not None else shown
+        )
 
     def _mass_toggled(self, on: bool) -> None:
         part = self._current_part()
         if part is None:
             return
-        part.mass = (
-            quantity(system_of(self.app.project), "mass").parse(self.mass.value()) if on else None
-        )
+        part.mass = self.mass.exact(quantity(system_of(self.app.project), "mass")) if on else None
         if part.mass is not None and part.mass <= 0:
             part.mass = None
         self.changed.emit()
@@ -1205,11 +1481,12 @@ class MaterialStep(StepPanel):
         part = self._current_part()
         if part is None or not self.use_mass.isChecked():
             return
-        mass = quantity(system_of(self.app.project), "mass").parse(self.mass.value())
+        mass = self.mass.exact(quantity(system_of(self.app.project), "mass"))
         new = mass if mass > 0 else None
         if new != part.mass:
             part.mass = new
             self.changed.emit()
+            self._show_mass(part)
 
     def _show_part(self) -> None:
         part = self._current_part()
@@ -1217,35 +1494,63 @@ class MaterialStep(StepPanel):
             return
         self.material.setCurrentIndex(max(0, self.material.findData(part.material_id)))
         self._show_mass(part)
+        self.common.set_current(part.material_id)
         m = self._materials().get(part.material_id)
+        self.props_box.setVisible(m is not None)
         if m is None:
             self.props.setText("")
             return
         pack = self._pack()
+        us = system_of(self.app.project)
         kind = tr("연성재 (휘다가 파손)") if m.ductile else tr("취성재 (갑자기 깨짐)")
         names = " · ".join(
             f"{k.upper()} {tr_data(v)}" for k, v in m.designations.items() if k != "iso"
         )
         if m.id in self.app.project.custom_materials:
             names = tr("사용자 정의 재료")
-        self.props.setText(
-            f"<b>{tr_data(pack.material_name(m))}</b> — {tr_data(m.name)}<br>"
-            f"<small>{names}</small><br><br>"
-            + tr("단단함(탄성계수): <b>{e:,.0f} GPa</b>", e=m.youngs_modulus / 1000)
-            + "<br>"
-            + tr("항복강도: <b>{sy:,.0f} MPa</b> (이 이상이면 영구 변형)", sy=m.yield_strength)
-            + "<br>"
-            + tr("인장강도: <b>{su:,.0f} MPa</b> (이 이상이면 파단)", su=m.tensile_strength)
-            + "<br>"
-            + tr("밀도: {rho:.2f} g/cm³", rho=m.density * 1e9)
-            + "<br>"
-            + tr("성질: {kind}", kind=kind)
-            + "<br>"
-            + tr(
-                "권장 안전율({pack}): {target:.1f} 이상",
-                pack=tr_data(pack.label),
-                target=pack.target(m),
+        # what the strength means: the weight a bar of 1 cm² (1 in²) holds
+        if us == "US":
+            meaning = tr(
+                "굵기 1 in²(엄지손가락 정도)인 막대가 약 {load:,.0f} lbf를 넘으면 늘어난 채 남음",
+                load=quantity(us, "stress").show(m.yield_strength),
             )
+        else:
+            meaning = tr(
+                "굵기 1 cm²(손가락 정도)인 막대가 약 {load:.1f}톤을 넘으면 늘어난 채 남음",
+                load=m.yield_strength * 100 / 9806.65,
+            )
+        modulus = (
+            f"{m.youngs_modulus * 145.03773773e-6:,.1f} Msi"
+            if us == "US"
+            else f"{m.youngs_modulus / 1000:,.0f} GPa"
+        )
+        rows = [
+            (tr("항복강도"), fmt(us, "stress", m.yield_strength, ",.0f"), meaning),
+            (
+                tr("인장강도"),
+                fmt(us, "stress", m.tensile_strength, ",.0f"),
+                tr("이 이상이면 끊어짐"),
+            ),
+            (tr("단단함"), modulus, tr("탄성계수: 클수록 덜 휨")),
+            (tr("밀도"), f"{m.density * 1e9:.2f} g/cm³", tr("물은 1")),
+            (
+                tr("권장 안전율"),
+                tr("{target:g} 이상", target=pack.target(m)),
+                tr_data(pack.label),
+            ),
+        ]
+        muted = theme.current().muted
+        table = "".join(
+            f"<tr><td style='padding:2px 10px 2px 0'>{name}</td>"
+            f"<td style='padding:2px 0'><b>{value}</b>"
+            f"<br><span style='color:{muted}'>{note}</span></td></tr>"
+            for name, value, note in rows
+        )
+        self.props.setText(
+            f"<b>{html.escape(tr_data(pack.material_name(m)))}</b> — "
+            f"{html.escape(tr_data(m.name))}<br>{kind}"
+            f"<br><span style='color:{muted}'>{html.escape(names)}</span>"
+            f"<table cellspacing='0'>{table}</table>"
         )
 
     def _material_chosen(self) -> None:
@@ -1253,9 +1558,7 @@ class MaterialStep(StepPanel):
         mid = self.material.currentData()
         if part is None or mid is None:
             return
-        part.material_id = mid
-        self.changed.emit()
-        self.refresh()
+        self._assign(mid)
 
     def _apply_all(self) -> None:
         mid = self.material.currentData()
@@ -1281,30 +1584,39 @@ class MaterialStep(StepPanel):
 
 
 class _FaceListStep(StepPanel):
-    """Shared layout for steps that attach things to selected faces."""
+    """Shared layout for steps that attach things to selected faces: pick faces, say
+    what happens there, and a list of what has been set (which can be edited again)."""
+
+    ADD_TEXT = ""  # caption of the main button while adding
 
     def __init__(self, app: MainWindow, title: str, key: str) -> None:
         super().__init__(app, title, key)
-        self.selection_label = _hint("")
+        self.editing: int | None = None  # list row being changed
+        self.picker = FacePicker(app)
+        self.selection_label = self.picker.label
+        self.add_btn = _primary(QPushButton())
+        self.add_btn.clicked.connect(self._add)
+        self.cancel_edit = QPushButton(tr("편집 취소"))
+        self.cancel_edit.clicked.connect(self._cancel_edit)
         self.items = QListWidget()
-        self.items.setMinimumHeight(120)
+        self.items.itemDoubleClicked.connect(lambda item: self.start_edit(self.items.row(item)))
         FaceHighlighter(app, self.items, lambda row: self.entries()[row].faces)
-        self.remove = QPushButton(tr("선택한 항목 삭제"))
+        self.edit_btn = QPushButton(tr("편집"))
+        self.edit_btn.clicked.connect(lambda: self.start_edit(self.items.currentRow()))
+        self.remove = QPushButton(tr("삭제"))
         self.remove.clicked.connect(self._remove)
+        self.items.currentRowChanged.connect(lambda _row: self._update_list_buttons())
 
     def finish_layout(self) -> None:
-        self.add(self.selection_label)
-        self.add(_section(tr("지정된 항목")))
-        self.add(self.items, 1)
-        self.add(self.remove)
+        self.add(_row(self.add_btn, self.cancel_edit))
+        self.items_title = self.add(_section(tr("지정된 항목")))
+        self.add(self.items)
+        self.items_empty = self.add(_hint(tr("아직 없습니다.")))
+        self.items_row = self.add(_row(self.edit_btn, self.remove))
+        self._show_editing()
 
     def update_selection(self, refs: list[FaceRef]) -> None:
-        if refs:
-            self.selection_label.setText(tr("선택한 면: {faces}", faces=self.describe_faces(refs)))
-        else:
-            self.selection_label.setText(
-                tr("3D 화면에서 면을 클릭하세요. Ctrl+클릭으로 여러 면 선택.")
-            )
+        self.picker.show_selection(self.describe_faces(refs) if refs else "", len(refs))
 
     def entries(self) -> list:
         raise NotImplementedError
@@ -1312,13 +1624,67 @@ class _FaceListStep(StepPanel):
     def describe(self, entry) -> str:
         raise NotImplementedError
 
+    def load_entry(self, entry) -> None:
+        """Put an entry's kind and values back into the inputs."""
+        raise NotImplementedError
+
     def refresh(self) -> None:
+        self.editing = None
+        self._show_editing()
         self.items.clear()
         for e in self.entries():
             text = self.describe(e)
             self.items.addItem(text)
             self.items.item(self.items.count() - 1).setToolTip(text)  # long ones are cut off
+        _fit_list(self.items, 6)
+        some = self.items.count() > 0
+        self.items_empty.setVisible(not some)
+        self.items_row.setVisible(some)
+        self._update_list_buttons()
         self.update_selection(self.app.viewer.selection)
+
+    def _update_list_buttons(self) -> None:
+        chosen = self.items.currentRow() >= 0
+        self.edit_btn.setEnabled(chosen)
+        self.remove.setEnabled(chosen)
+
+    def _show_editing(self) -> None:
+        on = self.editing is not None
+        self.add_btn.setText(tr("변경 저장") if on else tr(self.ADD_TEXT))
+        self.cancel_edit.setVisible(on)
+
+    def start_edit(self, row: int) -> None:
+        """Load a list entry into the inputs (its faces become the selection); the main
+        button then replaces it instead of adding another."""
+        entries = self.entries()
+        if not 0 <= row < len(entries):
+            return
+        self.editing = row
+        self.load_entry(entries[row])
+        self._show_editing()
+        self.app.viewer.set_selection(list(entries[row].faces))
+        self.app.update_guide()
+        self.app.statusBar().showMessage(tr("값이나 면을 바꾸고 '변경 저장'을 누르세요."), 8000)
+
+    def _cancel_edit(self) -> None:
+        self.app.viewer.set_selection([])
+        self.refresh()
+        self.app.update_guide()
+
+    def _add(self) -> None:
+        raise NotImplementedError
+
+    def _store(self, entry) -> None:
+        """Add a finished entry, or put it in the place of the one being edited."""
+        entries = self.entries()
+        if self.editing is not None and self.editing < len(entries):
+            entries[self.editing] = entry
+        else:
+            entries.append(entry)
+        self.app.viewer.set_selection([])
+        self.changed.emit()
+        self.refresh()
+        self.app.update_guide()
 
     def _remove(self) -> None:
         row = self.items.currentRow()
@@ -1331,37 +1697,84 @@ class _FaceListStep(StepPanel):
         self._remove()
 
 
-def _template_row(app: MainWindow) -> QWidget:
+def _template_box(app: MainWindow) -> Section:
     """Save the fixtures and loads as a template / put a template on this model."""
-    save = QPushButton(tr("조건 묶음 저장…"))
+    box = Section(tr("자주 쓰는 조건 묶음"), "fixture.template")
+    save = QPushButton(tr("저장…"))
     save.clicked.connect(app.save_template)
-    use = QPushButton(tr("조건 묶음 불러오기…"))
+    use = QPushButton(tr("불러오기…"))
     use.clicked.connect(app.choose_template)
-    return with_help(_row(save, use), "fixture.template")
+    box.add(_hint(tr("지금의 고정·하중을 이름 붙여 저장해 두고, 비슷한 모델에 한 번에 넣습니다.")))
+    box.add(_row(use, save))
+    return box
 
 
 class FixtureStep(_FaceListStep):
+    ADD_TEXT = N_("선택한 면을 고정")
+
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("3. 고정"), "step.fixture")
+        self.add(_section(tr("① 붙잡힌 면 고르기")))
+        self.add(self.picker)
+        self.add(_section(tr("② 어떻게 붙잡혀 있나요?")))
+        self.special = Section(tr("특수한 고정"))
         self.kinds = QButtonGroup(self)
         for i, (kind, (label, key)) in enumerate(FIXTURE_LABELS.items()):
             radio = QRadioButton(tr(label))
             radio.setChecked(i == 0)
             self.kinds.addButton(radio, i)
             radio.setProperty("kind", kind)
-            self.add(with_help(radio, key))
-        self.kinds.buttonToggled.connect(lambda *_: self._kind_changed())
-        self._build_value_box()
-        self.add_btn = _primary(QPushButton(tr("선택한 면을 고정")))
-        self.add_btn.clicked.connect(self._add)
-        self.add(self.add_btn)
+            row = with_help(radio, key)
+            if kind in BASIC_FIXTURES:
+                self.add(row)
+            else:
+                self.special.add(row)
         self.symmetry_btn = QPushButton(tr("선택한 평면을 대칭면으로"))
         self.symmetry_btn.clicked.connect(self._add_symmetry)
-        self.add(with_help(self.symmetry_btn, "fixture.symmetry"))
-        self.add(_template_row(app))
+        self.special.add(with_help(self.symmetry_btn, "fixture.symmetry"))
+        self.add(self.special)
+        self.kinds.buttonToggled.connect(lambda *_: self._kind_changed())
+        self._build_value_box()
         self.finish_layout()
+        self.add(_template_box(app))
         self.add(_hint(tr("볼트 체결은 1단계(모델·조립)에서 합니다.")))
+        self.layout_.addStretch(1)
         self._kind_changed()
+
+    def guide(self) -> tuple[str, str]:
+        project = self.app.project
+        if self.editing is not None:
+            return "todo", tr("값이나 면을 바꾸고 '변경 저장'을 누르세요.")
+        if self.app.viewer.selection:
+            return "todo", tr("어떻게 붙잡혀 있는지 고르고 '선택한 면을 고정'을 누르세요.")
+        if project.fixtures:
+            return "done", tr(
+                "고정 {n}개를 정했습니다. 더 붙잡힌 곳이 있으면 면을 클릭하세요.",
+                n=len(project.fixtures),
+            )
+        if planes_support(project):
+            return "done", tr(
+                "바닥이나 벽이 받치고 있어 고정 없이도 계산할 수 있습니다. 볼트나 용접으로 "
+                "붙은 곳이 있으면 그 면을 클릭하세요."
+            )
+        return "todo", tr(
+            "부품이 어디에 붙어 있나요? 3D 화면에서 볼트 구멍이나 바닥처럼 붙잡힌 면을 클릭하세요."
+        )
+
+    def load_entry(self, fx: Fixture) -> None:
+        for radio in self.kinds.buttons():
+            if radio.property("kind") == fx.kind:
+                radio.setChecked(True)
+        if fx.kind not in BASIC_FIXTURES:
+            self.special.set_open(True)
+        system = system_of(self.app.project)
+        if fx.kind == FixtureKind.DISPLACEMENT:
+            length = quantity(system, "length")
+            for (check, spin), d in zip(self.move_axes, fx.displacement, strict=True):
+                check.setChecked(d is not None)
+                spin.show_exact(d or 0.0, length)
+        elif fx.kind == FixtureKind.ELASTIC:
+            self.stiffness.show_exact(fx.stiffness, quantity(system, "stiffness"))
 
     def _add_symmetry(self) -> None:
         """A plane of symmetry: the faces may slide in their plane but not move through
@@ -1479,26 +1892,28 @@ class FixtureStep(_FaceListStep):
         if kind == FixtureKind.DISPLACEMENT:
             length = quantity(system, "length")
             fixture.displacement = tuple(
-                length.parse(spin.value()) if check.isChecked() else None
-                for check, spin in self.move_axes
+                spin.exact(length) if check.isChecked() else None for check, spin in self.move_axes
             )
             if all(d is None for d in fixture.displacement):
                 self.app.warn(tr("움직일 방향을 하나 이상 체크하세요."))
                 return
         elif kind == FixtureKind.ELASTIC:
-            fixture.stiffness = quantity(system, "stiffness").parse(self.stiffness.value())
-        self.app.project.fixtures.append(fixture)
-        self.app.viewer.set_selection([])
-        self.changed.emit()
-        self.refresh()
+            fixture.stiffness = self.stiffness.exact(quantity(system, "stiffness"))
+        if self.editing is not None and self.editing < len(self.entries()):
+            old = self.entries()[self.editing]
+            fixture.symmetry = old.symmetry and kind == FixtureKind.ROLLER
+        self._store(fixture)
 
 
 # --- 4. loads -------------------------------------------------------------------------
 
 
 class LoadStep(_FaceListStep):
+    ADD_TEXT = N_("하중 추가")
+
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("4. 하중"), "step.load")
+        self._kept_axis = None  # axis of the load being edited: (choice, faces, axis)
         self.case = QComboBox()
         self.case.currentIndexChanged.connect(self._case_chosen)
         self.case.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -1510,18 +1925,21 @@ class LoadStep(_FaceListStep):
         self.case_remove.clicked.connect(self._remove_case)
         for button in (case_add, case_rename, self.case_remove):
             button.setProperty("compact", "true")
-        self.add(
-            with_help(
-                _row(QLabel(tr("하중 케이스")), self.case, case_add, case_rename, self.case_remove),
-                "load.cases",
-            )
-        )
         self.kind = QComboBox()
-        for kind, (label, _) in LOAD_LABELS.items():
-            self.kind.addItem(tr(label), kind)
+        self.kind.setMaxVisibleItems(20)
+        for title, kinds in LOAD_GROUPS:
+            if title is not None:
+                self.kind.addItem(f"— {tr(title)} —", None)
+                self.kind.model().item(self.kind.count() - 1).setEnabled(False)
+            for kind in kinds:
+                self.kind.addItem(tr(LOAD_LABELS[kind][0]), kind)
         self.kind.currentIndexChanged.connect(lambda _index: self._kind_changed())
         self.kind_help = HelpButton("load.force")
+        self.add(_section(tr("① 어떤 하중인가요?")))
         self.add(_row(self.kind, self.kind_help))
+        self.faces_title = self.add(_section(tr("② 하중을 받는 면 고르기")))
+        self.add(self.picker)
+        self.value_title = self.add(_section(""))
 
         form = QFormLayout()
         self.value = UnitSpinBox()
@@ -1529,6 +1947,7 @@ class LoadStep(_FaceListStep):
         self.value.setDecimals(2)
         self.value.setValue(1000)
         self.value.valueChanged.connect(self._update_hint)
+        self.value.valueChanged.connect(lambda _v: self._preview())
         self.value_label = QLabel(tr("크기"))
         form.addRow(self.value_label, self.value)
         self.direction = QComboBox()
@@ -1536,20 +1955,38 @@ class LoadStep(_FaceListStep):
             self.direction.addItem(tr(label))
         self.direction_label = QLabel(tr("방향"))
         form.addRow(self.direction_label, with_help(self.direction, "load.direction"))
+        self.direction.currentIndexChanged.connect(self._direction_changed)
+        self.components = [UnitSpinBox() for _ in range(3)]
+        boxes = []
+        for axis, spin in zip("XYZ", self.components, strict=True):
+            spin.setRange(-99.99, 99.99)
+            spin.setSingleStep(0.1)
+            spin.setDecimals(2)
+            spin.setPrefix(f"{axis} ")
+            spin.valueChanged.connect(lambda _v: self._preview())
+            boxes.append(spin)
+        self.components[0].setValue(1.0)
+        self.components[2].setValue(-1.0)
+        self.components_row = _row(*boxes)
+        self.components_row.setToolTip(topic("load.direction_custom").short)
+        self.components_label = QLabel(tr("X·Y·Z 비율"))
+        form.addRow(self.components_label, with_help(self.components_row, "load.direction_custom"))
         self.axis = QComboBox()
         for label, _ in AXES:
             self.axis.addItem(tr(label))
+        self.axis.currentIndexChanged.connect(lambda _i: self._preview())
         self.axis_label = QLabel(tr("회전축"))
         form.addRow(self.axis_label, with_help(self.axis, "load.axis"))
         self.ambient = UnitSpinBox()
         self.ambient.setRange(-100, 2000)
         self.ambient.setValue(20)
-        self.ambient_label = QLabel(tr("주변 공기 온도 (°C)"))
+        self.ambient_label = QLabel(tr("주변 공기 온도"))
         form.addRow(self.ambient_label, self.ambient)
         self.offset = [UnitSpinBox() for _ in range(3)]
         for spin in self.offset:
             spin.setRange(-1e6, 1e6)
             spin.setDecimals(2)
+            spin.valueChanged.connect(lambda _v: self._preview())
         self.offset[0].setValue(100.0)
         # one row per axis: three spin boxes side by side made the panel wider than the
         # side bar and cut off its buttons
@@ -1567,22 +2004,137 @@ class LoadStep(_FaceListStep):
         self.value_hint = _hint("")
         self.add(self.value_hint)
 
-        self.add_btn = _primary(QPushButton(tr("하중 추가")))
-        self.add_btn.clicked.connect(self._add)
-        self.add(self.add_btn)
-        self.add(_template_row(app))
         self.finish_layout()
+        self.case_box = Section(tr("하중 케이스 (여러 상황 비교)"), "load.cases")
+        self.case_box.add(
+            _hint(
+                tr(
+                    "'평소'와 '최대'처럼 따로 일어나는 상황을 나눠 넣으면 모두 계산해 가장 "
+                    "불리한 것을 알려 줍니다."
+                )
+            )
+        )
+        self.case_box.add(self.case)
+        self.case_box.add(_row(case_add, case_rename, self.case_remove))
+        self.add(self.case_box)
+        self.add(_template_box(app))
+        self.layout_.addStretch(1)
         self._shown_system = None
         self._kind_changed()
 
     def _current_kind(self) -> LoadKind:
         return self.kind.currentData()
 
+    def guide(self) -> tuple[str, str]:
+        project = self.app.project
+        if self.editing is not None:
+            return "todo", tr("값이나 면을 바꾸고 '변경 저장'을 누르세요.")
+        if self.app.viewer.selection:
+            return "todo", tr("크기와 방향을 정하고 '하중 추가'를 누르세요.")
+        loads = project.loads
+        if loads and all(ld.kind == LoadKind.GRAVITY for ld in loads):
+            return "warn", tr(
+                "지금은 부품의 무게만 들어 있습니다. 누르거나 당기는 힘이 있으면 그 면을 "
+                "클릭해 추가하세요."
+            )
+        if loads:
+            return "done", tr(
+                "하중 {n}개를 정했습니다. 힘을 받는 곳이 더 있으면 면을 클릭하세요.",
+                n=len(loads),
+            )
+        if any(b.preload for b in project.bolts):
+            return "done", tr("볼트 체결력이 걸려 있습니다. 다른 힘이 있으면 면을 클릭하세요.")
+        return "todo", tr("어디에 힘이 걸리나요? 3D 화면에서 힘을 받는 면을 클릭하세요.")
+
+    def _direction_changed(self) -> None:
+        on = self.direction.isVisibleTo(self) and self.direction.currentIndex() == CUSTOM
+        for w in (self.components_row, self.components_row.parentWidget(), self.components_label):
+            w.setVisible(on)
+        self._preview()
+
+    def _direction_vector(self) -> tuple[float, float, float] | None:
+        """Unit vector of the chosen direction; None for "normal to the face" or when no
+        component has been typed."""
+        _, axis, _ = DIRECTIONS[self.direction.currentIndex()]
+        if axis != "custom":
+            return axis
+        v = np.array([spin.value() for spin in self.components])
+        norm = float(np.linalg.norm(v))
+        return tuple(float(c) for c in v / norm) if norm > 0 else None
+
+    def _show_direction(self, vector, faces: list | None = None) -> None:
+        """Set the direction inputs to a load's vector (`faces`: B-rep faces that make
+        "push / pull the face" possible)."""
+        v = np.asarray(vector, dtype=float)
+        norm = float(np.linalg.norm(v))
+        if norm == 0:
+            return
+        unit = v / norm
+        for i, (_, axis, _) in enumerate(DIRECTIONS):
+            if isinstance(axis, tuple) and float(np.dot(axis, unit)) > 1 - 1e-9:
+                self.direction.setCurrentIndex(i)
+                return
+        normals = [outward_normal(f) for f in faces or []]
+        if normals and all(n is not None for n in normals):
+            along = [float(np.dot(n, unit)) for n in normals]
+            if min(along) > 1 - 1e-9 or max(along) < -1 + 1e-9:
+                self.direction.setCurrentIndex(1 if along[0] > 0 else 0)
+                return
+        for spin, c in zip(self.components, unit / np.abs(unit).max(), strict=True):
+            spin.setDecimals(4)  # the direction comes back as it was
+            spin.setValue(float(c))
+        self.direction.setCurrentIndex(CUSTOM)
+
+    def load_entry(self, ld: Load) -> None:
+        self.kind.setCurrentIndex(self.kind.findData(ld.kind))
+        faces = self._selected_faces(ld.faces)
+        size = float(np.linalg.norm(ld.vector))
+        value = {
+            LoadKind.FORCE: size,
+            LoadKind.BEARING: size,
+            LoadKind.REMOTE: size,
+            LoadKind.MOMENT: size,
+            LoadKind.GRAVITY: size / GRAVITY,
+        }.get(ld.kind, ld.magnitude)
+        q = self._quantity(ld.kind)
+        self.value.show_exact(value, q)
+        system = system_of(self.app.project)
+        if ld.kind in (LoadKind.FORCE, LoadKind.GRAVITY) + AXIS_DIRECTION_LOADS:
+            self._show_direction(ld.vector, faces if ld.kind == LoadKind.FORCE else None)
+        if ld.kind == LoadKind.REMOTE and ld.point is not None:
+            length = quantity(system, "length")
+            offset = np.asarray(ld.point) - np.asarray(faces_centroid(faces))
+            for spin, d in zip(self.offset, offset, strict=True):
+                spin.show_exact(float(d), length)
+        if ld.kind in AXIS_LOADS and ld.point is not None:
+            choice = next(
+                (
+                    i
+                    for i, (_, axis) in enumerate(AXES)
+                    if axis is not None and float(np.dot(axis, ld.vector)) > 1 - 1e-9
+                ),
+                0,
+            )
+            self.axis.setCurrentIndex(choice)
+            # an axis picked from faces, or through a point, comes back exactly
+            self._kept_axis = (choice, list(ld.faces), (tuple(ld.point), tuple(ld.vector)))
+        if ld.kind in (LoadKind.CONVECTION, LoadKind.RADIATION):
+            self.ambient.show_exact(ld.ambient, quantity(system, "temperature"))
+
     def _kind_changed(self, reset: bool = True) -> None:
         kind = self._current_kind()
         self.kind_help.key = LOAD_LABELS[kind][1]
         self.kind_help.setToolTip(topic(self.kind_help.key).short)
-        self.selection_label.setVisible(kind in FACE_LOADS)
+        self._kept_axis = None
+        picks = kind in FACE_LOADS or kind in AXIS_LOADS
+        self.picker.setVisible(picks)
+        self.faces_title.setVisible(picks)
+        self.faces_title.setText(
+            tr("② 하중을 받는 면 고르기")
+            if kind in FACE_LOADS
+            else tr("② 회전축인 원통면 고르기 (X·Y·Z 축이면 생략)")
+        )
+        self.value_title.setText(tr("③ 크기와 방향") if picks else tr("② 크기와 방향"))
         # each control sits in a wrapper with its "?" button: hide the wrapper too, or the
         # button of a hidden row stays behind on its own
         show_direction = kind in (LoadKind.FORCE, LoadKind.GRAVITY) + AXIS_DIRECTION_LOADS
@@ -1601,10 +2153,10 @@ class LoadStep(_FaceListStep):
             for i in range(2):
                 self.direction.model().item(i).setEnabled(False)
             if self.direction.currentIndex() < 2:
-                self.direction.setCurrentIndex(len(DIRECTIONS) - 1)
+                self.direction.setCurrentIndex(DOWN)
         else:
-            for i in range(2):
-                self.direction.model().item(i).setEnabled(True)
+            for i in range(2):  # gravity has no face to be normal to
+                self.direction.model().item(i).setEnabled(kind != LoadKind.GRAVITY)
         show_ambient = kind in (LoadKind.CONVECTION, LoadKind.RADIATION)
         self.ambient.setVisible(show_ambient)
         self.ambient_label.setVisible(show_ambient)
@@ -1626,22 +2178,26 @@ class LoadStep(_FaceListStep):
         label, default = defaults[kind]
         q = self._quantity(kind)
         if q is not None:
-            label += f" ({q.unit})"
             default = round(q.show(default), 3)
         self.value_label.setText(label)
+        # the unit stands in the box, so "10 kN" or "100 kg" can be typed there
+        self.value.setSuffix(f" {q.unit}" if q is not None else "")
+        self.value.difference = kind == LoadKind.TEMPERATURE  # a change: 18 °F is 10 °C
         system = system_of(self.app.project) if self.app.project else "SI"
         if system != self._shown_system:
             reset = True  # the typed number would mean something else in the new units
         self._shown_system = system
         t = quantity(system, "temperature")
         self.ambient_label.setText(
-            f"{tr('주변 온도') if kind == LoadKind.RADIATION else tr('주변 공기 온도')} ({t.unit})"
+            tr("주변 온도") if kind == LoadKind.RADIATION else tr("주변 공기 온도")
         )
+        self.ambient.setSuffix(f" {t.unit}")
         if reset:
             self.value.setValue(default)
             self.ambient.setValue(round(t.show(20.0), 1))
-        if kind == LoadKind.GRAVITY and reset:
-            self.direction.setCurrentIndex(len(DIRECTIONS) - 1)
+        if kind == LoadKind.GRAVITY and (reset or self.direction.currentIndex() < 2):
+            self.direction.setCurrentIndex(DOWN)
+        self._direction_changed()
         self._update_hint()
         self.update_selection(self.app.viewer.selection)
 
@@ -1652,9 +2208,7 @@ class LoadStep(_FaceListStep):
         return quantity(system_of(self.app.project), name)
 
     def _internal_value(self, kind: LoadKind) -> float:
-        q = self._quantity(kind)
-        v = self.value.value()
-        return q.parse(v) if q is not None else v
+        return self.value.exact(self._quantity(kind))
 
     def refresh(self) -> None:
         project = self.app.project
@@ -1664,7 +2218,12 @@ class LoadStep(_FaceListStep):
             self.case.addItem(tr("{name} ({n}개)", name=c.name, n=len(c.loads)))
         self.case.setCurrentIndex(project.active_case)
         self.case.blockSignals(False)
-        self.case_remove.setEnabled(len(project.cases) > 1)
+        several = len(project.cases) > 1
+        self.case_remove.setEnabled(several)
+        self.case_box.set_status(tr("지금: {name}", name=project.case.name) if several else "")
+        self.items_title.setText(
+            tr("지정된 항목 — '{name}'", name=project.case.name) if several else tr("지정된 항목")
+        )
         self._kind_changed(reset=False)
         super().refresh()
 
@@ -1709,11 +2268,19 @@ class LoadStep(_FaceListStep):
         self.changed.emit()
         self.refresh()
 
+    def _mass(self, force: float) -> str:
+        """The mass (kg or lb) whose weight is `force` newtons."""
+        system = system_of(self.app.project) if self.app.project is not None else "SI"
+        return fmt(system, "mass", abs(force) / 9.80665, ",.4g" if abs(force) < 9e4 else ",.0f")
+
     def _update_hint(self) -> None:
         kind = self._current_kind()
         v = self._internal_value(kind)
         hints = {
-            LoadKind.FORCE: tr("≈ {kg:,.1f} kg의 물체를 올려놓은 무게와 같습니다.", kg=v / 9.81),
+            LoadKind.FORCE: tr(
+                "≈ {mass}의 물체를 올려놓은 무게와 같습니다. '100 kg'처럼 무게로 입력해도 됩니다.",
+                mass=self._mass(v),
+            ),
             LoadKind.PRESSURE: tr("= {bar:,.2f} bar (자동차 타이어는 약 2.4 bar)", bar=v * 10),
             LoadKind.GRAVITY: tr("1 g = 지구 중력. 충격·가속을 고려하려면 2~3 g를 입력하세요."),
             LoadKind.TEMPERATURE: tr(
@@ -1730,9 +2297,9 @@ class LoadStep(_FaceListStep):
                 "검은 도장·산화 표면 0.8~0.95, 양극산화 알루미늄 0.8, 거친 강 0.5~0.7, 광택 금속 0.05~0.2"
             ),
             LoadKind.TORQUE: tr(
-                "≈ 반지름 100 mm 끝에서 {kg:,.2f} kg 무게로 돌리는 힘. "
+                "≈ 반지름 100 mm 끝에서 {mass} 무게로 돌리는 힘. "
                 "양수는 회전축 방향으로 오른나사가 나아가는 방향(반시계)입니다.",
-                kg=v / 100 / 9.81,
+                mass=self._mass(v / 100),
             ),
             LoadKind.BEARING: tr(
                 "구멍 벽의 하중 방향 절반에 코사인 분포로 눌러 줍니다(핀·축이 미는 모양)."
@@ -1759,6 +2326,7 @@ class LoadStep(_FaceListStep):
         super().update_selection(refs)
         needs_faces = self._current_kind() in FACE_LOADS
         self.add_btn.setEnabled(bool(refs) or not needs_faces)
+        self._preview()
 
     def _selected_faces(self, refs: list[FaceRef]) -> list:
         project = self.app.project
@@ -1766,7 +2334,10 @@ class LoadStep(_FaceListStep):
 
     def _axis_for(self, kind: LoadKind, refs: list[FaceRef]):
         """(point, direction) for torque / centrifugal loads, or None with a message."""
-        _, chosen = AXES[self.axis.currentIndex()]
+        choice = self.axis.currentIndex()
+        if self._kept_axis is not None and self._kept_axis[:2] == (choice, list(refs)):
+            return self._kept_axis[2]  # editing: neither the axis nor the faces changed
+        _, chosen = AXES[choice]
         faces = self._selected_faces(refs)
         from_faces = common_axis(faces) if faces else None
         if chosen is None:
@@ -1789,97 +2360,96 @@ class LoadStep(_FaceListStep):
     def describe(self, ld: Load) -> str:
         return describe_load(self.app.project, ld, self.describe_faces)
 
-    def _add(self) -> None:
+    def _preview(self) -> None:
+        """Show the load being set up as a pale arrow in the 3D view."""
+        app = self.app
+        if app.project is None or app.stage() is not self or not hasattr(self, "items"):
+            return
+        kind = self._current_kind()
+        refs = app.viewer.selection
+        load = None
+        if refs or (kind not in FACE_LOADS and self.editing is not None):
+            load, _ = self._build(refs)
+        app.viewer.preview_load(load, load_label(app.project, load) if load else "")
+
+    def _build(self, refs: list[FaceRef]) -> tuple[Load | None, str | None]:
+        """The load the inputs describe, or None and what is wrong with them."""
         kind = self._current_kind()
         v = self._internal_value(kind)
-        refs = self.app.viewer.selection
         project = self.app.project
+        if kind in FACE_LOADS and not refs:
+            return None, tr("하중을 전달할 면을 3D 화면에서 먼저 고르세요.")
+        axis = self._direction_vector()
+        slanted = self.direction.currentIndex() == CUSTOM
+        if slanted and axis is None and self.direction.isVisibleTo(self):
+            return None, tr("방향의 X·Y·Z 가운데 하나 이상에 0이 아닌 값을 넣으세요.")
         if kind == LoadKind.FORCE:
-            _, axis, sign = DIRECTIONS[self.direction.currentIndex()]
-            if axis is None:
-                normals = [
-                    outward_normal(faces_of(project.part(r.part_id).shape)[r.face_index])
-                    for r in refs
-                ]
-                if any(n is None for n in normals) or len(set(normals)) > 1:
-                    # curved or differently oriented faces: push/pull as an equivalent pressure
-                    area = sum(
-                        face_info(faces_of(project.part(r.part_id).shape)[r.face_index]).area
-                        for r in refs
-                    )
-                    load = Load(LoadKind.PRESSURE, refs, magnitude=sign * v / area)
-                else:
-                    n = normals[0]
-                    load = Load(LoadKind.FORCE, refs, vector=tuple(-sign * v * c + 0.0 for c in n))
-            else:
-                load = Load(LoadKind.FORCE, refs, vector=tuple(v * c + 0.0 for c in axis))
-        elif kind == LoadKind.PRESSURE:
-            load = Load(LoadKind.PRESSURE, refs, magnitude=v)
-        elif kind == LoadKind.TORQUE:
-            axis = self._axis_for(kind, refs)
-            if axis is None:
-                self.app.warn(
-                    tr(
-                        "토크의 회전축을 정할 수 없습니다. 축이나 구멍의 원통면을 고르거나, "
-                        "'회전축'에서 X·Y·Z 축을 지정하세요."
-                    )
-                )
-                return
-            load = Load(LoadKind.TORQUE, refs, vector=axis[1], magnitude=v, point=axis[0])
-        elif kind == LoadKind.BEARING:
-            if common_axis(self._selected_faces(refs)) is None:
-                self.app.warn(
-                    tr(
-                        "베어링 하중은 구멍(원통면)에만 줄 수 있습니다. 구멍 안쪽 면을 선택하세요. "
-                        "여러 면을 고르면 같은 축의 구멍이어야 합니다."
-                    )
-                )
-                return
-            _, axis, _ = DIRECTIONS[self.direction.currentIndex()]
-            load = Load(LoadKind.BEARING, refs, vector=tuple(v * c + 0.0 for c in axis))
-        elif kind in (LoadKind.REMOTE, LoadKind.MOMENT):
+            if axis is not None:
+                return Load(kind, refs, vector=tuple(v * c + 0.0 for c in axis)), None
+            sign = DIRECTIONS[self.direction.currentIndex()][2]
             faces = self._selected_faces(refs)
-            if not faces:
-                self.app.warn(tr("하중을 전달할 면을 3D 화면에서 먼저 고르세요."))
-                return
-            _, axis, _ = DIRECTIONS[self.direction.currentIndex()]
-            vector = tuple(v * c + 0.0 for c in axis)
-            if kind == LoadKind.MOMENT:
-                load = Load(LoadKind.MOMENT, refs, vector=vector)
-            else:
-                length = quantity(system_of(project), "length")
-                center = np.asarray(faces_centroid(faces), dtype=float)
-                offset = np.array([length.parse(spin.value()) for spin in self.offset])
-                point = tuple(float(c) for c in center + offset)
-                load = Load(LoadKind.REMOTE, refs, vector=vector, point=point)
-        elif kind == LoadKind.CENTRIFUGAL:
-            axis = self._axis_for(kind, refs)
-            if axis is None:
-                self.app.warn(
-                    tr(
-                        "회전축을 정할 수 없습니다. 축이나 구멍의 원통면을 고르거나 '회전축'에서 "
-                        "X·Y·Z 축을 지정하세요."
-                    )
+            normals = [outward_normal(f) for f in faces]
+            if any(n is None for n in normals) or len(set(normals)) > 1:
+                # curved or differently oriented faces: push/pull as an equivalent pressure
+                area = sum(face_info(f).area for f in faces)
+                return Load(LoadKind.PRESSURE, refs, magnitude=sign * v / area), None
+            return Load(kind, refs, vector=tuple(-sign * v * c + 0.0 for c in normals[0])), None
+        if kind == LoadKind.PRESSURE:
+            return Load(kind, refs, magnitude=v), None
+        if kind == LoadKind.TORQUE:
+            line = self._axis_for(kind, refs)
+            if line is None:
+                return None, tr(
+                    "토크의 회전축을 정할 수 없습니다. 축이나 구멍의 원통면을 고르거나, "
+                    "'회전축'에서 X·Y·Z 축을 지정하세요."
                 )
-                return
-            project.loads[:] = [ld for ld in project.loads if ld.kind != LoadKind.CENTRIFUGAL]
-            load = Load(LoadKind.CENTRIFUGAL, vector=axis[1], magnitude=v, point=axis[0])
-        elif kind == LoadKind.GRAVITY:
-            _, axis, _ = DIRECTIONS[self.direction.currentIndex()]
-            axis = axis or (0, 0, -1)
-            project.loads[:] = [ld for ld in project.loads if ld.kind != LoadKind.GRAVITY]
-            load = Load(LoadKind.GRAVITY, vector=tuple(v * GRAVITY * c for c in axis))
-        elif kind == LoadKind.TEMPERATURE:
-            project.loads[:] = [ld for ld in project.loads if ld.kind != LoadKind.TEMPERATURE]
-            load = Load(LoadKind.TEMPERATURE, magnitude=v)
-        else:
-            t = quantity(system_of(project), "temperature")
-            load = Load(kind, refs, magnitude=v, ambient=t.parse(self.ambient.value()))
-        project.loads.append(load)
-        if kind in FACE_LOADS:
-            self.app.viewer.set_selection([])
-        self.changed.emit()
-        self.refresh()
+            return Load(kind, refs, vector=line[1], magnitude=v, point=line[0]), None
+        if kind == LoadKind.BEARING:
+            if common_axis(self._selected_faces(refs)) is None:
+                return None, tr(
+                    "베어링 하중은 구멍(원통면)에만 줄 수 있습니다. 구멍 안쪽 면을 선택하세요. "
+                    "여러 면을 고르면 같은 축의 구멍이어야 합니다."
+                )
+            return Load(kind, refs, vector=tuple(v * c + 0.0 for c in axis)), None
+        if kind == LoadKind.MOMENT:
+            return Load(kind, refs, vector=tuple(v * c + 0.0 for c in axis)), None
+        if kind == LoadKind.REMOTE:
+            length = quantity(system_of(project), "length")
+            center = np.asarray(faces_centroid(self._selected_faces(refs)), dtype=float)
+            offset = np.array([spin.exact(length) for spin in self.offset])
+            point = tuple(float(c) for c in center + offset)
+            return Load(kind, refs, vector=tuple(v * c + 0.0 for c in axis), point=point), None
+        if kind == LoadKind.CENTRIFUGAL:
+            line = self._axis_for(kind, refs)
+            if line is None:
+                return None, tr(
+                    "회전축을 정할 수 없습니다. 축이나 구멍의 원통면을 고르거나 '회전축'에서 "
+                    "X·Y·Z 축을 지정하세요."
+                )
+            return Load(kind, vector=line[1], magnitude=v, point=line[0]), None
+        if kind == LoadKind.GRAVITY:
+            return Load(kind, vector=tuple(v * GRAVITY * c for c in axis or (0, 0, -1))), None
+        if kind == LoadKind.TEMPERATURE:
+            return Load(kind, magnitude=v), None
+        t = quantity(system_of(project), "temperature")
+        return Load(kind, refs, magnitude=v, ambient=self.ambient.exact(t)), None
+
+    def _add(self) -> None:
+        kind = self._current_kind()
+        load, problem = self._build(self.app.viewer.selection)
+        if load is None:
+            self.app.warn(problem)
+            return
+        if kind in SINGLE_LOADS:
+            loads = self.app.project.loads
+            same = [i for i, ld in enumerate(loads) if ld.kind == kind and i != self.editing]
+            if self.editing is None and same:
+                self.editing = same.pop(0)  # it takes the old one's place
+            for i in reversed(same):
+                del loads[i]
+                if self.editing is not None and i < self.editing:
+                    self.editing -= 1
+        self._store(load)
 
 
 # --- 5. mesh --------------------------------------------------------------------------
@@ -1926,16 +2496,16 @@ class MeshStep(StepPanel):
         self.show_mesh.toggled.connect(lambda on: app.viewer.show_mesh(app.mesh if on else None))
         self.add(self.show_mesh)
 
-        box = QGroupBox(tr("특정 면만 더 세밀하게"))
-        layout = QVBoxLayout(box)
+        self.refine_box = Section(tr("특정 면만 더 세밀하게"), "mesh.refine")
+        layout = self.refine_box.content
         layout.addWidget(_hint(topic("mesh.refine").short))
         self.selection_label = _hint("")
         layout.addWidget(self.selection_label)
         form = QFormLayout()
         self.refine_size = UnitSpinBox()
-        self.refine_size.setRange(0.01, 1e4)
+        self.refine_size.setRange(1e-4, 1e4)
         self.refine_size.setDecimals(2)
-        self.refine_size.setSuffix(" mm")
+        self._sized_for = None  # what the suggested size was worked out for
         form.addRow(tr("요소 크기"), self.refine_size)
         layout.addLayout(form)
         self.refine_add = QPushButton(tr("선택한 면 세밀하게"))
@@ -1945,13 +2515,33 @@ class MeshStep(StepPanel):
         FaceHighlighter(
             app, self.refinements, lambda row: self.app.project.mesh_refinements[row].faces
         )
-        self.refinements.setMaximumHeight(90)
         layout.addWidget(self.refinements)
-        remove = QPushButton(tr("선택한 항목 삭제"))
-        remove.clicked.connect(self._remove_refinement)
-        layout.addWidget(remove)
-        self.add(with_help(box, "mesh.refine"))
+        self.refine_remove = QPushButton(tr("선택한 항목 삭제"))
+        self.refine_remove.clicked.connect(self._remove_refinement)
+        layout.addWidget(self.refine_remove)
+        self.add(self.refine_box)
         self.layout_.addStretch(1)
+
+    def guide(self) -> tuple[str, str]:
+        if self.app.mesh is not None:
+            return "done", tr("메시가 준비됐습니다. 다음 단계에서 해석하세요.")
+        return "todo", tr(
+            "계산을 위해 부품을 작은 조각으로 나눕니다. '보통'이면 충분하고, 건너뛰어도 해석할 "
+            "때 자동으로 만들어집니다."
+        )
+
+    def _length(self):
+        return quantity(system_of(self.app.project), "length")
+
+    def _suggest_size(self) -> None:
+        """A third of the preset's element size, unless the user typed something."""
+        length = self._length()
+        key = (self.app.project.mesh_quality, length.unit, id(self.app.project.parts[0].base_shape))
+        if key != self._sized_for:
+            self._sized_for = key
+            self.refine_size.setDecimals(2 if length.unit == "mm" else 3)
+            self.refine_size.setSuffix(f" {length.unit}")
+            self.refine_size.setValue(round(length.show(self._suggested_size()), 3))
 
     def _suggested_size(self) -> float:
         from kstruct.fem.mesh import MESH_PRESETS
@@ -1975,7 +2565,8 @@ class MeshStep(StepPanel):
         refs = self.app.viewer.selection
         if not refs:
             return
-        self.app.project.mesh_refinements.append(MeshRefinement(refs, self.refine_size.value()))
+        size = self._length().parse(self.refine_size.value())
+        self.app.project.mesh_refinements.append(MeshRefinement(refs, size))
         self.app.viewer.set_selection([])
         self.app.invalidate_mesh()
         self.refresh()
@@ -1995,13 +2586,20 @@ class MeshStep(StepPanel):
         self.quality.blockSignals(True)
         self.quality.setCurrentIndex(max(0, self.quality.findData(project.mesh_quality)))
         self.quality.blockSignals(False)
-        if not self.refine_size.value() or self.refine_size.value() == 0.01:
-            self.refine_size.setValue(round(self._suggested_size(), 2))
+        self._suggest_size()
         self.refinements.clear()
         for r in project.mesh_refinements:
-            self.refinements.addItem(f"{r.size:g} mm: {self.describe_faces(r.faces)}")
+            size = fmt(system_of(project), "length", r.size)
+            self.refinements.addItem(f"{size}: {self.describe_faces(r.faces)}")
+        _fit_list(self.refinements, 4)
+        some = bool(project.mesh_refinements)
+        self.refine_remove.setVisible(some)
+        self.refine_box.set_status(tr("{n}개", n=len(project.mesh_refinements)) if some else "")
         self.update_selection(self.app.viewer.selection)
         mesh = self.app.mesh
+        # the main action until there is a mesh; then "next" is
+        theme.mark(self.run, primary="true" if mesh is None else "false")
+        self.show_mesh.setEnabled(mesh is not None)
         if mesh is None:
             self.info.setText(tr("아직 메시가 없습니다. '메시 만들기'를 누르세요."))
         else:
@@ -2018,7 +2616,6 @@ class MeshStep(StepPanel):
     def _quality_changed(self) -> None:
         self.app.project.mesh_quality = self.quality.currentData()
         self.app.invalidate_mesh()
-        self.refine_size.setValue(round(self._suggested_size(), 2))
         self.refresh()
 
     def set_busy(self, busy: bool) -> None:
@@ -2125,8 +2722,11 @@ class SolveStep(StepPanel):
         hform.addRow(self.initial_label, self.initial)
         self.add(self.thermal_box)
 
-        self.static_box = QGroupBox(tr("강도 해석 설정"))
-        sform = QFormLayout(self.static_box)
+        self._build_check_card()
+        self.static_box = Section(tr("자세한 설정"))
+        sform = QFormLayout()
+        self.static_box.content.addLayout(sform)
+        self._static_form = sform
         self.cycle = QComboBox()
         for key, label in CYCLE_LABELS:
             self.cycle.addItem(tr(label), key)
@@ -2157,12 +2757,14 @@ class SolveStep(StepPanel):
         sform.addRow(self.large_box)
         self.add(self.static_box)
 
-        self.target_box = QGroupBox(tr("권장 안전율"))
-        tform = QFormLayout(self.target_box)
+        self.target_box = Section(tr("권장 안전율"), "analysis.target")
+        tform = QFormLayout()
+        self.target_box.content.addLayout(tform)
+        self._target_form = tform
         self.target_default = QCheckBox(tr("적용 기준의 값 사용 (권장)"))
         self.target_default.setChecked(True)
         self.target_default.toggled.connect(self._targets_changed)
-        tform.addRow(with_help(self.target_default, "analysis.target"))
+        tform.addRow(self.target_default)
         self.targets: dict[str, QDoubleSpinBox] = {}
         for key, label in (
             ("ductile", tr("연성재 (강·알루미늄 등)")),
@@ -2178,29 +2780,50 @@ class SolveStep(StepPanel):
             tform.addRow(label, spin)
         self.add(self.target_box)
 
+        self._build_actions()
+        self.layout_.addStretch(1)
+
+    def _build_check_card(self) -> None:
+        """What is ready and what is missing; a missing item is a link to its step."""
+        self.check_card = QFrame()
+        self.check_card.setObjectName("checkCard")
+        layout = QVBoxLayout(self.check_card)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(6)
+        layout.addWidget(_section(tr("해석 전 확인")))
         self.checklist = QLabel()
         self.checklist.setTextFormat(Qt.TextFormat.RichText)
-        self.add(self.checklist)
+        self.checklist.setWordWrap(True)
+        self.checklist.linkActivated.connect(lambda link: self.app.go(int(link)))
+        layout.addWidget(self.checklist)
         self.estimate = QLabel()
         self.estimate.setWordWrap(True)
         self.estimate.setTextFormat(Qt.TextFormat.RichText)
         self.estimate.setVisible(False)
-        self.add(with_help(self.estimate, "analysis.estimate")).setVisible(False)
+        estimate = with_help(self.estimate, "analysis.estimate")
+        estimate.setVisible(False)
+        layout.addWidget(estimate)
+        self.add(self.check_card)
+
+    def _build_actions(self) -> None:
+        """The start button and the progress of a run. They stand in the window's footer
+        (MainWindow puts them there), always in sight however long the settings are."""
         self.run = _primary(QPushButton(tr("해석 시작")))
-        self.run.setMinimumHeight(40)
-        self.run.clicked.connect(app.solve)
-        self.add(self.run)
-        self.cancel = QPushButton(tr("취소"))
-        self.cancel.setVisible(False)
-        self.cancel.clicked.connect(app.cancel_job)
-        self.add(self.cancel)
+        self.run.setToolTip(tr("단축키 F5"))
+        self.run.clicked.connect(self.app.solve)
+        self.job_row = QWidget()
+        row = QVBoxLayout(self.job_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.status = _hint("")
+        row.addWidget(self.status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setVisible(False)
-        self.add(self.progress)
-        self.status = _hint("")
-        self.add(self.status)
-        self.layout_.addStretch(1)
+        row.addWidget(self.progress)
+        self.cancel = QPushButton(tr("취소"))
+        self.cancel.setVisible(False)
+        self.cancel.clicked.connect(self.app.cancel_job)
 
     def refresh(self) -> None:
         project = self.app.project
@@ -2210,10 +2833,12 @@ class SolveStep(StepPanel):
         # a vibration response is always a reversed load: only the fatigue corrections
         harmonic = project.analysis == AnalysisKind.HARMONIC
         self.static_box.setVisible(project.analysis == AnalysisKind.STATIC or harmonic)
-        self.static_box.setTitle(tr("피로 검토 설정") if harmonic else tr("강도 해석 설정"))
+        self.static_box.setTitle(
+            tr("피로 검토 설정") if harmonic else tr("자세한 설정 (반복 하중·항복·큰 변형)")
+        )
         for w in (self.cycle_box, self.plasticity_box, self.large_box):
             w.setVisible(not harmonic)
-        self.static_box.layout().labelForField(self.cycle_box).setVisible(not harmonic)
+        self._static_form.labelForField(self.cycle_box).setVisible(not harmonic)
         self._show_thermal(project)
         self.modal_box.setTitle(
             tr("좌굴 해석 설정")
@@ -2279,20 +2904,26 @@ class SolveStep(StepPanel):
             spin.blockSignals(True)
             spin.setValue(values[key])
             spin.setEnabled(bool(project.target_overrides))
-            spin.setVisible(key != "buckling" or project.analysis == AnalysisKind.BUCKLING)
-            self.target_box.layout().labelForField(spin).setVisible(spin.isVisible())
+            shown = (key == "buckling") == (project.analysis == AnalysisKind.BUCKLING)
+            spin.setVisible(shown)
+            self._target_form.labelForField(spin).setVisible(shown)
             spin.blockSignals(False)
-        problems = self.app.readiness()
+        self._show_status(project, pack)
+        t = theme.current()
         lines = []
-        for ok, text in problems:
-            mark = (
-                f"<span style='color:{theme.current().ok}'>✔</span>"
-                if ok
-                else f"<span style='color:{theme.current().fail}'>✘</span>"
+        checks = self.app.checks()
+        for ok, text, step in checks:
+            if ok:
+                lines.append(f"<span style='color:{t.ok}'>✔</span> {html.escape(text)}")
+                continue
+            link = (
+                f" <a href='{step}' style='color:{t.accent}'>{tr('고치러 가기')}</a>"
+                if step is not None
+                else ""
             )
-            lines.append(f"{mark} {text}")
+            lines.append(f"<span style='color:{t.fail}'>✘</span> <b>{html.escape(text)}</b>{link}")
         self.checklist.setText("<br>".join(lines))
-        self.run.setEnabled(all(ok for ok, _ in problems))
+        self.run.setEnabled(all(ok for ok, _, _ in checks))
         # how big the run is, once there is a mesh to tell from
         mesh = self.app.mesh
         self.estimate.parentWidget().setVisible(mesh is not None and project is not None)
@@ -2302,9 +2933,33 @@ class SolveStep(StepPanel):
             from kstruct.fem.estimate import solve_estimate
 
             text, warning = solve_estimate(project, mesh)
-            colour = theme.current().warn if warning else theme.current().muted
+            colour = t.warn if warning else t.muted
             self.estimate.setText(f"<span style='color:{colour}'>{text}</span>")
             self.estimate.setVisible(True)
+
+    def _show_status(self, project, pack) -> None:
+        """What the folded settings are, beside their titles."""
+        words = []
+        if project.load_cycle != "none" and project.analysis == AnalysisKind.STATIC:
+            words.append(tr("반복 하중"))
+        if project.plasticity:
+            words.append(tr("항복 뒤까지"))
+        if project.large_deformation:
+            words.append(tr("큰 변형"))
+        strength = project.analysis == AnalysisKind.STATIC
+        self.static_box.set_status(" · ".join(words) if words and strength else tr("기본"))
+        if project.analysis == AnalysisKind.BUCKLING:
+            shown = f"{pack.target_buckling:g}"
+        else:
+            mats = standards.project_materials(project)
+            used = [mats[p.material_id] for p in project.parts if p.material_id in mats]
+            values = sorted({pack.target(m) for m in used} or {pack.target_ductile})
+            shown = " / ".join(f"{v:g}" for v in values)
+        self.target_box.set_status(
+            shown
+            if project.target_overrides
+            else tr("{value} ({pack})", value=shown, pack=tr_data(pack.label))
+        )
 
     def _kind_changed(self) -> None:
         self.app.project.analysis = self.kinds.checkedButton().property("kind")
@@ -2355,7 +3010,7 @@ class SolveStep(StepPanel):
             self.duration_unit.setCurrentIndex(1)
             self.duration.setValue(10)  # a sensible start: 10 minutes
         self.initial.setSuffix(f" {temperature.unit}")
-        self.initial.setValue(temperature.show(project.initial_temperature))
+        self.initial.show_exact(project.initial_temperature, temperature)
         for w in widgets:
             w.blockSignals(False)
         for w in (self.duration_label, self.duration_row, self.initial_label, self.initial):
@@ -2369,7 +3024,7 @@ class SolveStep(StepPanel):
             if self.transient.isChecked()
             else 0.0
         )
-        project.initial_temperature = temperature.parse(self.initial.value())
+        project.initial_temperature = self.initial.exact(temperature)
         self._show_thermal(project)
         self.changed.emit()
         self.refresh()
@@ -2387,6 +3042,24 @@ class SolveStep(StepPanel):
         project.operating_frequency = v / 60 if self.speed_unit.currentText() == "rpm" else v
         self.changed.emit()
 
+    def guide(self) -> tuple[str, str]:
+        if self.progress.isVisibleTo(self.job_row):
+            return "todo", tr("계산하고 있습니다. 끝나면 결과가 자동으로 열립니다.")
+        if self.app.result is not None:
+            return "done", tr("해석이 끝났습니다. '결과 보기'를 누르세요.")
+        missing = sum(not ok for ok, _, _ in self.app.checks())
+        if missing:
+            return "warn", tr(
+                "아직 채울 것이 {n}가지 있습니다. ✘ 표시 옆의 '고치러 가기'를 누르세요.",
+                n=missing,
+            )
+        return "todo", tr("준비가 끝났습니다. '해석 시작'(F5)을 누르세요.")
+
+    def show_message(self, text: str) -> None:
+        """Progress or outcome of a run, beside the start button."""
+        self.status.setText(text)
+        self.app.update_footer()
+
     def set_progress(self, frac: float | None, msg: str = "") -> None:
         busy = frac is not None
         self.progress.setVisible(busy)
@@ -2394,7 +3067,7 @@ class SolveStep(StepPanel):
         self.cancel.setVisible(busy)
         if busy:
             self.progress.setValue(int(frac * 100))
-        self.status.setText(msg)
+        self.show_message(msg)
 
 
 # --- 7. results -----------------------------------------------------------------------
@@ -2408,6 +3081,13 @@ FIELD_LABELS = [
     ("uy", N_("변형량 Y")),
     ("uz", N_("변형량 Z")),
     ("p1", N_("최대 주응력 (인장)")),
+]
+# one-click buttons above the list of everything that can be shown
+QUICK_FIELDS = [
+    ("fos", N_("안전율")),
+    ("vm", N_("응력")),
+    ("disp", N_("변형")),
+    ("temp", N_("온도")),
 ]
 SCALE_LABELS = [
     ("auto", N_("자동 확대")),
@@ -2426,16 +3106,24 @@ class ResultStep(StepPanel):
         self.card_title = QLabel()
         self.card_title.setTextFormat(Qt.TextFormat.RichText)
         self.card_title.setWordWrap(True)
+        self.gauge = SafetyGauge()
         self.card_body = QLabel()
         self.card_body.setWordWrap(True)
         card.addWidget(self.card_title)
+        card.addWidget(self.gauge)
         card.addWidget(self.card_body)
         self.add(with_help(self.card, "result.verdict"))
-        hotspot = QPushButton(tr("응력 특이점·'특이점 제외' 값이란?"))
-        hotspot.setFlat(True)
-        hotspot.clicked.connect(lambda: HelpDialog("result.hotspot", self.window()).exec())
-        self.add(hotspot)
+        # what to change (report.advice), right under the verdict
+        self.advice = QLabel()
+        self.advice.setWordWrap(True)
+        self.advice.setTextFormat(Qt.TextFormat.RichText)
+        self.add(self.advice)
 
+        self.quick_fields = Chips()
+        self.quick_fields.chosen.connect(
+            lambda key: self.field.setCurrentIndex(self.field.findData(key))
+        )
+        self.add(self.quick_fields)
         form = QFormLayout()
         self.case = QComboBox()
         self.case.currentIndexChanged.connect(app.select_case)
@@ -2522,40 +3210,56 @@ class ResultStep(StepPanel):
         self.curve_box = with_help(self.curve, "result.response")
         self.add(self.curve_box)
         self.set_frequencies(None)
-        self.more_toggle = QToolButton()
-        self.more_toggle.setText(tr("표시 설정 더 보기"))
-        self.more_toggle.setCheckable(True)
-        self.more_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.more_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.more_toggle.toggled.connect(self._more_toggled)
-        self.add(with_help(self.more_toggle, "result.display"))
-        self.more = QWidget()
-        self.more.setLayout(more)
-        self.more.setVisible(False)
-        self.add(self.more)
-
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setTextFormat(Qt.TextFormat.RichText)
-        self.add(self.summary)
         self.probe = _hint(tr("결과 위를 클릭하면 그 위치의 값을 보여줍니다."))
         self.add(self.probe)
 
+        self.summary_box = Section(tr("부품별 결과"), "result.details", opened=True)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.TextFormat.RichText)
+        self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary_box.add(self.summary)
+        self.add(self.summary_box)
+        self.notes_box = Section(tr("알아둘 점"), "result.notes", opened=True)
+        self.notes = QLabel()
+        self.notes.setWordWrap(True)
+        self.notes.setTextFormat(Qt.TextFormat.RichText)
+        self.notes_box.add(self.notes)
+        self.hotspot = QPushButton(tr("응력 특이점·'특이점 제외' 값이란?"))
+        self.hotspot.setFlat(True)
+        self.hotspot.clicked.connect(lambda: HelpDialog("result.hotspot", self.window()).exec())
+        self.notes_box.add(self.hotspot)
+        self.add(self.notes_box)
+
+        display = Section(tr("표시 설정 더 보기"), "result.display")
+        self.more_toggle, self.more = display.header, display.body
+        display.content.addLayout(more)
+        self.add(display)
+
         # is the mesh fine enough? (solve once more on the next finer one and compare)
-        self.mesh_check = QPushButton(tr("메시 확인 (한 단계 세밀하게 다시 풀어 비교)"))
+        self.mesh_check_box = Section(tr("이 결과를 믿어도 될까? (메시 확인)"), "result.mesh_check")
+        self.mesh_check_box.add(
+            _hint(
+                tr(
+                    "한 단계 세밀한 메시로 다시 풀어, 안전율과 변형이 거의 같은지 비교합니다. "
+                    "거의 같으면 메시는 충분합니다."
+                )
+            )
+        )
+        self.mesh_check = QPushButton(tr("다시 풀어 비교하기"))
         self.mesh_check.clicked.connect(app.check_mesh)
-        self.mesh_check_box = with_help(self.mesh_check, "result.mesh_check")
-        self.add(self.mesh_check_box)
+        self.mesh_check_box.add(self.mesh_check)
         self.mesh_check_text = _hint("")
         self.mesh_check_text.setTextFormat(Qt.TextFormat.RichText)
-        self.add(self.mesh_check_text)
+        self.mesh_check_box.add(self.mesh_check_text)
+        self.add(self.mesh_check_box)
 
         # compare with a result kept as the reference (before / after a design change)
-        self.compare_box = QGroupBox(tr("결과 비교"))
-        compare = QVBoxLayout(self.compare_box)
+        self.compare_box = Section(tr("바꾸기 전과 비교"), "result.compare")
+        compare = self.compare_box.content
         self.pin = QPushButton(tr("이 결과를 비교 기준으로"))
         self.pin.clicked.connect(app.pin_reference)
-        compare.addWidget(with_help(self.pin, "result.compare"))
+        compare.addWidget(self.pin)
         self.compare_text = QLabel()
         self.compare_text.setWordWrap(True)
         self.compare_text.setTextFormat(Qt.TextFormat.RichText)
@@ -2569,10 +3273,10 @@ class ResultStep(StepPanel):
         self.add(self.compare_box)
 
         # what if the part were made of another material (no new analysis when exact)
-        self.trial_box = QGroupBox(tr("재료 바꿔 보기"))
-        trial = QVBoxLayout(self.trial_box)
+        self.trial_box = Section(tr("다른 재료라면?"), "result.material_trial")
+        trial = self.trial_box.content
         self.trial_material = QComboBox()
-        trial.addWidget(with_help(self.trial_material, "result.material_trial"))
+        trial.addWidget(self.trial_material)
         self.trial_run = QPushButton(tr("이 재료로 판정해 보기"))
         self.trial_run.clicked.connect(lambda: app.try_material(self.trial_material.currentData()))
         self.trial_keep = QPushButton(tr("이 재료로 확정"))
@@ -2580,18 +3284,13 @@ class ResultStep(StepPanel):
         trial.addWidget(_row(self.trial_run, self.trial_keep))
         self.add(self.trial_box)
 
-        buttons = QHBoxLayout()
-        report = _primary(QPushButton(tr("보고서 저장 (PDF)")))
-        report.clicked.connect(app.save_report)
-        buttons.addWidget(report)
-        buttons.addWidget(HelpButton("result.report"))
-        export = QPushButton(tr("결과 내보내기…"))
+        # (the report button stands in the window's footer, MainWindow._build_side)
+        self.report = _primary(QPushButton(tr("보고서 저장 (PDF)")))
+        self.report.setToolTip(topic("result.report").short)
+        self.report.clicked.connect(app.save_report)
+        export = QPushButton(tr("표·ParaView로 내보내기…"))
         export.clicked.connect(app.export_result)
-        buttons.addWidget(export)
-        buttons.addWidget(HelpButton("result.export"))
-        b = QWidget()
-        b.setLayout(buttons)
-        self.add(b)
+        self.add(with_help(export, "result.export"))
         self.layout_.addStretch(1)
         disclaimer = _hint(topic("result.disclaimer").short)
         disclaimer.setProperty("role", "disclaimer")
@@ -2606,6 +3305,10 @@ class ResultStep(StepPanel):
             self.field.addItem(tr_data(label), key)  # N_ texts, or already translated
         self.field.setCurrentIndex(max(0, self.field.findData(current)))
         self.field.blockSignals(False)
+        keys = [key for key, _ in fields]
+        self.quick_fields.set_options([(tr(t), k) for k, t in QUICK_FIELDS if k in keys])
+        self.quick_fields.setVisible(len(keys) > 1 and any(k in keys for k, _ in QUICK_FIELDS))
+        self.quick_fields.set_current(self.field.currentData())
 
     def set_cases(self, labels: list[str] | None, current: int = 0) -> None:
         visible = bool(labels) and len(labels) > 1
@@ -2659,11 +3362,8 @@ class ResultStep(StepPanel):
         self.mode.setCurrentIndex(min(current, len(frequencies) - 1))
         self.mode.blockSignals(False)
 
-    def _more_toggled(self, on: bool) -> None:
-        self.more.setVisible(on)
-        self.more_toggle.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
-
     def _field_changed(self) -> None:
+        self.quick_fields.set_current(self.field.currentData())
         # a typed colour range belongs to the field it was typed for
         if self.range_manual.isChecked():
             self.range_manual.blockSignals(True)
@@ -2696,6 +3396,23 @@ class ResultStep(StepPanel):
             return None
         lo, hi = self.range_min.value(), self.range_max.value()
         return (lo, hi) if hi > lo else None
+
+    def guide(self) -> tuple[str, str]:
+        verdict = getattr(self.app.summary, "verdict", None)
+        if verdict in (standards.Verdict.WARN, standards.Verdict.FAIL):
+            return "warn", tr(
+                "빨간 곳이 가장 약합니다. '개선 방법'을 보고 앞 단계로 돌아가 바꾼 뒤 다시 "
+                "해석해 보세요."
+            )
+        return "done", tr("결과를 확인하고, 필요하면 아래 단추로 보고서를 저장하세요.")
+
+    def show_notes(self, notes: list[str], singular: bool) -> None:
+        """What to know when reading the result; `singular`: offer the explanation of
+        stress singularities, which one of the notes is about."""
+        self.notes.setText("<br>".join(f"• {html.escape(n)}" for n in notes))
+        self.notes_box.set_status(tr("{n}개", n=len(notes)))
+        self.hotspot.setVisible(singular)
+        self.notes_box.setVisible(bool(notes))
 
     def show_range(self, lo: float, hi: float) -> None:
         """Put the automatic colour range into the boxes (as the starting point)."""

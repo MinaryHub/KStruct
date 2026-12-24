@@ -114,10 +114,12 @@ TANGENT_ANGLE = 0.02  # rad (≈1°): faces meeting smoother than this continue 
 def similar_faces(shape, index: int) -> list[int]:
     """Faces of the same kind and size as face `index` (faces_of order, itself included):
     for a cylinder every cylinder of the same radius (all the bolt holes, both halves of
-    a split hole), otherwise faces of the same surface type and area (repeated bosses)."""
+    a split hole, but not corners rounded with that radius), otherwise faces of the same
+    surface type and area (repeated bosses)."""
     from kstruct.geometry.tessellate import faces_of
 
     faces = faces_of(shape)
+    holes = set(hole_faces(shape))
 
     def key(face):
         surface = BRepAdaptor_Surface(face)
@@ -134,6 +136,8 @@ def similar_faces(shape, index: int) -> list[int]:
     kind, size, normal = key(faces[index])
     found = []
     for i, face in enumerate(faces):
+        if (i in holes) != (index in holes):
+            continue
         k, s, n = key(face)
         if k != kind or abs(s - size) > SIMILAR_TOLERANCE * max(abs(size), 1e-9):
             continue
@@ -183,6 +187,61 @@ def tangent_faces(shape, index: int) -> list[int]:
                 seen.add(j)
                 todo.append(j)
     return sorted(seen)
+
+
+FLAT_LEVEL = 1e-3  # planes within this share of the part's height count as one level
+
+
+def end_faces(shape, axis: int, side: int) -> list[int]:
+    """The flat faces a part ends with along an axis (0-2): with axis 2 and side -1 its
+    bottom faces, side +1 its top faces. Faces at the outermost level that look that way
+    (several feet of one part count together); [] when nothing flat looks that way."""
+    from kstruct.geometry.tessellate import faces_of
+
+    levels: list[tuple[float, int]] = []
+    for i, face in enumerate(faces_of(shape)):
+        normal = outward_normal(face)
+        if normal is None or normal[axis] * side < 0.999:
+            continue
+        level = float(faces_centroid([face])[axis]) * side
+        levels.append((level, i))
+    if not levels:
+        return []
+    outermost = max(level for level, _ in levels)
+    span = max(outermost - min(level for level, _ in levels), 1.0)
+    return [i for level, i in levels if outermost - level <= FLAT_LEVEL * span]
+
+
+def hole_faces(shape) -> list[int]:
+    """The walls of round holes: cylinders seen from inside that go (nearly) all the way
+    round, alone or as the halves CAD programs split them into (not fillets)."""
+    import numpy as np
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    from kstruct.geometry.tessellate import faces_of
+
+    walls: list[tuple[int, np.ndarray, np.ndarray, float, float]] = []
+    for i, face in enumerate(faces_of(shape)):
+        surface = BRepAdaptor_Surface(face)
+        if surface.GetType() != GeomAbs_Cylinder or face.Orientation() != TopAbs_REVERSED:
+            continue
+        cylinder = surface.Cylinder()
+        point = np.array(cylinder.Axis().Location().Coord())
+        direction = np.array(cylinder.Axis().Direction().Coord())
+        angle = abs(surface.LastUParameter() - surface.FirstUParameter())
+        walls.append((i, point, direction, cylinder.Radius(), angle))
+    out = []
+    for i, point, direction, radius, _ in walls:
+        around = 0.0
+        for _, q, d, r, angle in walls:
+            offset = q - point
+            apart = np.linalg.norm(offset - (offset @ direction) * direction)
+            if abs(r - radius) < 1e-3 * radius and abs(abs(d @ direction) - 1) < 1e-6:
+                if apart < 1e-3 * radius:
+                    around += angle
+        if around > 1.9 * np.pi:
+            out.append(i)
+    return out
 
 
 class IndexedEdges:

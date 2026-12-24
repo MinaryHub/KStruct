@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -13,8 +14,16 @@ from kstruct.fem.fatigue import (
     LoadCycle,
     fatigue_check,
 )
-from kstruct.fem.singularity import CONCAVE_EDGE, KIND_NAMES, NONE, find_singularities
-from kstruct.fem.static import StaticResult
+from kstruct.fem.singularity import (
+    CONCAVE_EDGE,
+    JOINT_EDGE,
+    KIND_NAMES,
+    NONE,
+    find_singularities,
+)
+from kstruct.fem.static import FOS_CAP, StaticResult
+from kstruct.geometry.face_info import face_info
+from kstruct.geometry.tessellate import faces_of
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import (
     THERMAL_LOADS,
@@ -47,6 +56,17 @@ _RANK = {Verdict.OK: 0, Verdict.WARN: 1, Verdict.FAIL: 2}
 # bolts are tightened to ~70 % of proof load on purpose, so their margin is judged against
 # proof strength with a small reserve rather than the 1.5 used for parts
 BOLT_TARGET = 1.1
+PLENTY = 10.0  # safety factor beyond which remarks on how a peak was judged are noise
+
+
+def factor_text(value: float) -> str:
+    """A safety factor for display. Rounded down: 1.497 must not read "1.50" next to
+    "below the recommended 1.5"."""
+    if value >= FOS_CAP:
+        return tr("{cap:.0f} 이상", cap=FOS_CAP)
+    if 0 <= value < 0.01:
+        return tr("0.01 미만")  # "0.00" reads like a missing value
+    return f"{math.floor(value * 100 + 1e-6) / 100:.2f}"
 
 
 @dataclass
@@ -109,12 +129,29 @@ class Summary:
     fatigue: object | None = None  # fem.fatigue.FatigueResult
     bolts: list = field(default_factory=list)  # fem.bolts.BoltResult
     governing_fos: float = 0.0  # the number in the headline
+    governing_target: float = 1.5  # the recommended value it is judged against
     advice: list[str] = field(default_factory=list)  # what to change (report/advice.py)
     floor_reaction: np.ndarray | None = None  # (3,) N the floor pushes the parts with
     wall_reactions: list | None = None  # per wall, (3,) N or None (fem.static.StaticResult)
 
 
-def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
+def net_load(project: Project, result: StaticResult) -> float:
+    """Size (N) of the sum of the applied forces; 0 when they (nearly) cancel, as for a
+    strip squeezed from both ends: "buckles at 0 N" says nothing."""
+    applied = float(np.linalg.norm(result.applied_load))
+    shapes = {p.id: p.shape for p in project.parts}
+    sizes = 0.0
+    for ld in project.loads:
+        if ld.kind == LoadKind.PRESSURE:
+            area = sum(face_info(faces_of(shapes[r.part_id])[r.face_index]).area for r in ld.faces)
+            sizes += abs(ld.magnitude) * area
+        elif ld.kind in (LoadKind.FORCE, LoadKind.BEARING, LoadKind.REMOTE):
+            sizes += float(np.linalg.norm(ld.vector))
+    return applied if applied > 0.01 * sizes else 0.0
+
+
+def _judge_parts(project: Project, result: StaticResult, pack: StandardPack):
+    """(the static verdict of every part, the stress singularities of the mesh)."""
     mesh = result.mesh
     vm = result.von_mises
     p1 = result.principal[:, 0]
@@ -172,6 +209,13 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                 part.hotspot_verdict = verdict(hot_fos, target)
                 part.verdict = verdict(part.governing_fos, target)
         parts.append(part)
+    return parts, singular
+
+
+def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
+    mesh = result.mesh
+    disp = result.displacement_magnitude
+    parts, singular = _judge_parts(project, result, pack)
 
     fatigue = None
     cycle = LoadCycle(project.load_cycle)
@@ -203,102 +247,38 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             s.fatigue_life = float(fatigue.life[nodes].min())
             s.fatigue_verdict = verdict(s.fatigue_fos, s.target)
 
-    worst = max(parts, key=lambda s: (_RANK[s.verdict], -s.governing_fos))
-    worst_fos = worst.governing_fos
-    if worst.verdict == Verdict.OK:
-        explanation = tr(
-            "가장 약한 곳({name})도 재료가 견딜 수 있는 힘의 {fos:.1f}배 "
-            "여유가 있습니다. 권장 안전율 {target:.1f} 이상을 만족합니다.",
-            name=tr_data(worst.name),
-            fos=worst_fos,
-            target=worst.target,
-        )
-    elif worst.verdict == Verdict.WARN:
-        explanation = tr(
-            "부품은 견디지만 여유가 부족합니다(안전율 {fos:.2f}, 권장 {target:.1f} "
-            "이상). 두께를 늘리거나, 모서리를 둥글게 하거나, 더 강한 재료를 검토하세요.",
-            fos=worst_fos,
-            target=worst.target,
-        )
-    elif worst.ductile:
-        explanation = tr(
-            "하중을 견디지 못하고 영구적으로 휘어질 수 있습니다(안전율 {fos:.2f} < 1). "
-            "형상이나 재료를 바꿔야 합니다.",
-            fos=worst_fos,
-        )
-    else:
-        explanation = tr(
-            "하중을 견디지 못하고 깨질 수 있습니다(안전율 {fos:.2f} < 1). "
-            "형상이나 재료를 바꿔야 합니다.",
-            fos=worst_fos,
-        )
-
-    if fatigue is not None:
-        weak = max(parts, key=lambda s: (_RANK[s.fatigue_verdict], -s.fatigue_fos))
-        life = (
-            tr("무한 수명(피로 한도 이하)")
-            if weak.fatigue_life >= INFINITE_LIFE
-            else tr("약 {n:,.0f}회", n=weak.fatigue_life)
-        )
-        kind = tr("한 방향") if cycle == LoadCycle.PULSATING else tr("양방향")
-        fatigue_text = tr(
-            " 반복 하중({kind}) 피로 안전율은 {fos:.2f}, 예상 수명은 {life}입니다.",
-            kind=kind,
-            fos=weak.fatigue_fos,
-            life=life,
-        )
-        if _RANK[weak.fatigue_verdict] > _RANK[worst.verdict]:
-            worst_verdict, worst_fos = weak.fatigue_verdict, weak.fatigue_fos
-            if weak.fatigue_verdict == Verdict.FAIL:
-                explanation = tr(
-                    "한 번의 하중은 견디지만, 반복되면 피로로 균열이 생길 수 있습니다"
-                    "(예상 수명 {life}).",
-                    life=life,
-                )
-            else:
-                explanation = tr(
-                    "한 번의 하중은 충분히 견디지만 반복 하중에 대한 여유가 부족합니다."
-                )
-        else:
-            worst_verdict = worst.verdict
-        explanation += fatigue_text
-    else:
-        worst_verdict = worst.verdict
-
-    for b in result.bolts or []:
-        bv = verdict(b.safety_factor, BOLT_TARGET)
-        if _RANK[bv] > _RANK[worst_verdict]:
-            worst_verdict, worst_fos = bv, b.safety_factor
-            explanation = tr(
-                "부품은 견디지만 {name}({size} {grade})에 걸리는 힘이 볼트 강도에 비해 큽니다"
-                "(안전율 {fos:.2f}). 더 굵거나 등급이 높은 볼트, 또는 볼트 추가를 검토하세요.",
-                name=tr_data(b.name),
-                size=b.size,
-                grade=b.grade,
-                fos=b.safety_factor,
-            )
+    bolts = list(result.bolts or [])
+    governing = _govern(parts, bolts, cycle if fatigue is not None else None)
 
     notes = []
     us = system_of(project)
     if fatigue is not None and fatigue.factors:
         surface = tr(SURFACE_FACTORS[project.fatigue_surface][0])
-        parts_text = ", ".join(
-            f"{tr_data(project.part(pid).name)} {f['total']:.2f}"
-            for pid, f in fatigue.factors.items()
-        )
-        any_f = next(iter(fatigue.factors.values()))
+        totals = sorted({f"{f['total']:.2f}" for f in fatigue.factors.values()})
         notes.append(
             tr(
-                "피로 한도 보정: 표면 '{surface}', 크기 계수 {kb:.2f}, "
-                "신뢰도 {reliability}%(계수 {kc:.2f}) → 재료 피로 한도의 "
-                "{factors}배를 사용했습니다. 노치·용접부는 따로 고려하지 않았습니다.",
+                "피로 계산에는 시험값을 실제 부품에 맞게 낮춘 강도를 썼습니다({factors}배: 표면 "
+                "'{surface}', 신뢰도 {reliability}%). 용접부와 날카로운 홈은 따로 고려하지 "
+                "않았습니다.",
                 surface=surface,
-                kb=any_f["kb"],
                 reliability=project.fatigue_reliability,
-                kc=any_f["kc"],
-                factors=parts_text,
+                factors="~".join([totals[0], totals[-1]][: len(totals)]),
             )
         )
+    # every overloaded bolt is named: the headline shows one number only
+    for b in bolts:
+        if b is not governing.item and verdict(b.safety_factor, BOLT_TARGET) != Verdict.OK:
+            notes.append(
+                tr(
+                    "{name}({size} {grade})도 힘이 큽니다(안전율 {fos}, 권장 {target:g} 이상). 더 "
+                    "굵거나 등급이 높은 볼트, 또는 볼트 추가를 검토하세요.",
+                    name=tr_data(b.name),
+                    size=b.size,
+                    grade=b.grade,
+                    fos=factor_text(b.safety_factor),
+                    target=BOLT_TARGET,
+                )
+            )
     for s in parts:
         if s.crushing:
             assumed = (
@@ -327,43 +307,52 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             )
         )
     for s in parts:
-        if s.singular_kind is not None:
-            r = singular.radius[s.part_id]
-            advice = (
-                tr("모서리에 필렛(둥글림)을 주면 실제 응력이 크게 낮아집니다.")
-                if s.singular_kind == KIND_NAMES[CONCAVE_EDGE]
-                else tr("실제로는 고정부가 조금 탄성을 가지므로 이보다 낮은 경우가 많습니다.")
+        if s.singular_kind is None or s.min_fos >= PLENTY:
+            continue
+        values = dict(
+            name=tr_data(s.name),
+            stress=fmt(us, "stress", s.max_stress, ",.1f"),
+            kind=tr(s.singular_kind),
+            distance=fmt(us, "length", singular.radius[s.part_id], ".2g"),
+            hotspot=fmt(us, "stress", s.hotspot_stress, ",.1f"),
+            fos=factor_text(s.hotspot_fos),
+        )
+        if s.ductile:
+            note = tr(
+                "{name}: 계산된 최대 응력 {stress}은 {kind} 한 점의 값입니다. 이런 곳은 메시를 "
+                "잘게 할수록 숫자가 계속 커져(응력 특이점) 믿기 어렵습니다. 그래서 {distance} "
+                "떨어진 곳의 응력 {hotspot}(안전율 {fos})으로 판정했습니다.",
+                **values,
             )
-            basis = (
-                tr("연성재이므로 판정은 특이점을 제외한 값을 기준으로 했습니다.")
-                if s.ductile
-                else tr("취성재는 날카로운 모서리에서 실제로 깨질 수 있어 최대값으로 판정했습니다.")
+        else:
+            note = tr(
+                "{name}: 계산된 최대 응력 {stress}은 {kind} 한 점의 값입니다. 이런 곳은 메시를 "
+                "잘게 할수록 숫자가 계속 커지지만(응력 특이점), 취성재는 그런 모서리에서 실제로 "
+                "깨질 수 있어 최대값으로 판정했습니다. {distance} 떨어진 곳의 응력은 "
+                "{hotspot}(안전율 {fos})입니다.",
+                **values,
             )
-            notes.append(
-                tr(
-                    "{name}: 최대 응력 {stress}가 {kind}에 있습니다. "
-                    "이런 곳은 메시를 세밀하게 할수록 계산값이 한없이 커지는 '응력 특이점'이라 "
-                    "그 숫자를 그대로 믿기 어렵습니다. 특이점에서 {distance} 떨어진 곳 기준으로는 "
-                    "응력 {hotspot}, 안전율 {fos:.2f}입니다. {basis} {advice}",
-                    name=tr_data(s.name),
-                    stress=fmt(us, "stress", s.max_stress, ",.1f"),
-                    kind=tr(s.singular_kind),
-                    distance=fmt(us, "length", r, ".3g"),
-                    hotspot=fmt(us, "stress", s.hotspot_stress, ",.1f"),
-                    fos=s.hotspot_fos,
-                    basis=basis,
-                    advice=advice,
-                )
+        if s.singular_kind == KIND_NAMES[CONCAVE_EDGE]:
+            note += tr(" 모서리에 필렛(둥글림)을 주면 실제 응력이 낮아집니다.")
+        elif s.singular_kind == KIND_NAMES[JOINT_EDGE]:
+            note += tr(
+                " 용접이라면 용접 살(비드)이 이 모서리를 둥글게 메웁니다. 용접부 자체의 강도는 "
+                "여기서 판정하지 않으니 따로 확인하세요."
             )
-        elif s.at_fixture:
-            notes.append(
-                tr(
-                    "{name}: 최대 응력이 고정한 면 위에 있습니다. 완전 고정의 경계에서는 응력이 "
-                    "실제보다 크게 계산되는 경우가 많습니다(응력 특이점). 고정면에서 조금 떨어진 곳의 "
-                    "값도 확인하세요.",
-                    name=tr_data(s.name),
-                )
+        notes.append(note)
+    clamped = [
+        tr_data(s.name)
+        for s in parts
+        if s.singular_kind is None and s.at_fixture and s.min_fos < PLENTY
+    ]
+    if clamped:
+        notes.append(
+            tr(
+                "{names}: 최대 응력이 고정한 면에 있습니다. 실제 고정은 조금 움직이므로 실제 "
+                "응력은 이보다 작은 경우가 많습니다.",
+                names=", ".join(clamped),
             )
+        )
     bolt_nodes = result.bolt_nodes if result.bolt_nodes is not None else np.zeros(0, int)
     if len(bolt_nodes):
         # within about one element of a head / nut bearing area
@@ -386,25 +375,30 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                 "두고 비교하거나 메시 품질을 바꿔 결과가 비슷한지 확인하세요."
             ),
         )
+    links = [c for c in project.connections if c.kind == ConnectionKind.CONTACT]
     for i, (closed, total, slipping) in enumerate(result.contact or []):
+        between = _between(project, links[i]) if i < len(links) else tr("접촉 {n}", n=i + 1)
         if closed == 0:
             notes.append(
-                tr("접촉 {n}: 맞닿은 면이 모두 떨어졌습니다(힘을 전달하지 않음).", n=i + 1)
+                tr(
+                    "{between}: 맞닿은 면이 모두 떨어져 힘을 전달하지 않습니다.",
+                    between=between,
+                )
             )
         elif closed < total:
             notes.append(
                 tr(
-                    "접촉 {n}: 맞닿은 면의 약 {share:.0f}%만 눌려 있고 나머지는 살짝 벌어졌습니다.",
-                    n=i + 1,
+                    "{between}: 맞닿은 면의 약 {share:.0f}%만 눌려 있고 나머지는 살짝 벌어졌습니다.",
+                    between=between,
                     share=closed / total * 100,
                 )
             )
         if slipping:
             notes.append(
                 tr(
-                    "접촉 {n}: 눌려 있는 면의 약 {share:.0f}%(누르는 힘 기준)가 마찰 한계를 넘어 "
-                    "미끄러집니다. 미끄러지면 안 되는 자리라면 체결력을 높이거나 핀·키를 검토하세요.",
-                    n=i + 1,
+                    "{between}: 누르는 힘의 약 {share:.0f}%를 받는 부분이 미끄러집니다. 미끄러지면 "
+                    "안 되면 볼트를 더 세게 조이거나 핀으로 막으세요.",
+                    between=between,
                     share=slipping / closed * 100,
                 )
             )
@@ -446,26 +440,19 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
     if harmonic is not None:
         notes[:0] = _harmonic_notes(project, result)
 
-    title = VERDICT_STYLE[worst_verdict][0]
-    label = tr("최소 안전율")
-    if fatigue is not None and worst_fos == min(s.fatigue_fos for s in parts):
-        label = tr("피로 안전율")
-    elif any(b.safety_factor == worst_fos for b in result.bolts or []):
-        label = tr("볼트 안전율")
-    elif worst.hotspot_fos is not None and worst_fos == worst.hotspot_fos:
-        label = tr("최소 안전율 {fos:.2f}, 특이점 제외", fos=worst.min_fos)
     summary = Summary(
         parts=parts,
-        verdict=worst_verdict,
-        headline=f"{title} — {label} {worst_fos:.2f}",
-        explanation=explanation,
+        verdict=governing.verdict,
+        headline=governing.headline,
+        explanation=governing.explanation,
         notes=notes,
         max_disp=float(disp[max_node]),
         max_disp_at=mesh.nodes[max_node],
         reactions=result.reactions,
         fatigue=fatigue,
-        bolts=list(result.bolts or []),
-        governing_fos=float(worst_fos),
+        bolts=bolts,
+        governing_fos=float(governing.fos),
+        governing_target=governing.target,
         floor_reaction=getattr(result, "floor_reaction", None),
         wall_reactions=getattr(result, "wall_reactions", None),
     )
@@ -475,7 +462,145 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
         from kstruct.report.advice import design_advice
 
         summary.advice = design_advice(project, result, summary)
+        if governing.hint and not summary.advice:
+            summary.explanation += " " + governing.hint
     return summary
+
+
+def _between(project: Project, connection) -> str:
+    """The two parts of a connection, by name."""
+    names = [
+        ", ".join(dict.fromkeys(tr_data(project.part(r.part_id).name) for r in side))
+        for side in (connection.faces_a, connection.faces_b)
+    ]
+    return tr("{a}와(과) {b} 사이", a=names[0], b=names[1])
+
+
+@dataclass
+class _Governing:
+    """What decides the verdict: one part (static or fatigue) or one bolt."""
+
+    verdict: Verdict
+    fos: float
+    target: float
+    label: str  # of the number in the headline
+    explanation: str
+    item: object = None  # PartSummary or BoltResult
+    hint: str = ""  # what to do, for when the design advice has nothing to say
+
+    @property
+    def headline(self) -> str:
+        return tr(
+            "{title} — {label} {fos} (권장 {target:g} 이상)",
+            title=VERDICT_STYLE[self.verdict][0],
+            label=self.label,
+            fos=factor_text(self.fos),
+            target=self.target,
+        )
+
+
+def life_text(cycles: float) -> str:
+    """Predicted life as a clause ("…, {life}."); two digits, more would be made up."""
+    if cycles >= INFINITE_LIFE:
+        return tr("계산상 반복 횟수에 제한이 없습니다")
+    digits = 1 - math.floor(math.log10(max(cycles, 1.0)))
+    return tr("약 {n:,.0f}회 뒤 균열이 생길 수 있습니다", n=round(cycles, digits))
+
+
+def _govern(parts: list[PartSummary], bolts: list, cycle: LoadCycle | None) -> _Governing:
+    """The part, fatigue check or bolt the verdict is based on. Parts with different
+    recommended values compare by how far each is from its own."""
+    worst = max(parts, key=lambda s: (_RANK[s.verdict], -s.governing_fos / s.target))
+    values = dict(
+        name=tr_data(worst.name), fos=factor_text(worst.governing_fos), target=worst.target
+    )
+    if worst.verdict == Verdict.OK:
+        explanation = tr(
+            "가장 약한 곳({name})의 응력은 재료가 버티는 한계의 {pct:.0f}%입니다. 권장 안전율 "
+            "{target:g}을 만족합니다.",
+            pct=math.ceil(100 / worst.governing_fos),
+            **values,
+        )
+    elif worst.verdict == Verdict.WARN and worst.governing_fos >= 1:
+        explanation = tr(
+            "{name}: 하중은 견디지만 여유가 부족합니다(안전율 {fos}, 권장 {target:g} 이상).",
+            **values,
+        )
+    elif worst.verdict == Verdict.WARN:  # only in a run that computed the yielding
+        explanation = tr(
+            "{name}: 표면 응력이 항복강도에 닿았지만 계산에서는 항복하지 않았습니다. 5단계에서 "
+            "메시를 세밀하게 해 확인하세요.",
+            **values,
+        )
+    elif worst.ductile:
+        explanation = tr(
+            "{name}: 하중을 견디지 못하고 영구적으로 휘어질 수 있습니다(안전율 {fos}, 1보다 "
+            "작음). 형상이나 재료를 바꿔야 합니다.",
+            **values,
+        )
+    else:
+        explanation = tr(
+            "{name}: 하중을 견디지 못하고 깨질 수 있습니다(안전율 {fos}, 1보다 작음). "
+            "형상이나 재료를 바꿔야 합니다.",
+            **values,
+        )
+    governing = _Governing(
+        worst.verdict, worst.governing_fos, worst.target, tr("안전율"), explanation, worst
+    )
+    if worst.verdict != Verdict.OK and worst.governing_fos >= 1:
+        governing.hint = tr("두께를 늘리거나, 모서리를 둥글게 하거나, 더 강한 재료를 검토하세요.")
+    if cycle is not None:
+        weak = max(parts, key=lambda s: (_RANK[s.fatigue_verdict], -s.fatigue_fos / s.target))
+        repeated = tr(
+            "하중이 반복될 때({kind})의 안전율은 {fos}이고, {life}.",
+            kind=tr("한 방향") if cycle == LoadCycle.PULSATING else tr("양방향"),
+            fos=factor_text(weak.fatigue_fos),
+            life=life_text(weak.fatigue_life),
+        )
+        if _RANK[weak.fatigue_verdict] > _RANK[worst.verdict]:
+            name = tr_data(weak.name)
+            once = (
+                tr(
+                    "{name}: 한 번의 하중은 견디지만, 반복되면 피로로 균열이 생길 수 있습니다.",
+                    name=name,
+                )
+                if weak.fatigue_verdict == Verdict.FAIL
+                else tr(
+                    "{name}: 한 번의 하중은 견디지만, 반복 하중에 대한 여유가 부족합니다.",
+                    name=name,
+                )
+            )
+            governing = _Governing(
+                weak.fatigue_verdict,
+                weak.fatigue_fos,
+                weak.target,
+                tr("피로 안전율"),
+                once,
+                weak,
+            )
+        governing.explanation += " " + repeated
+    if bolts:
+        b = min(bolts, key=lambda b: b.safety_factor)
+        v = verdict(b.safety_factor, BOLT_TARGET)
+        if _RANK[v] > _RANK[governing.verdict]:
+            governing = _Governing(
+                v,
+                b.safety_factor,
+                BOLT_TARGET,
+                tr("볼트 안전율"),
+                tr(
+                    "{name}({size} {grade})에 걸리는 힘이 볼트 강도에 비해 큽니다(안전율 {fos}, "
+                    "권장 {target:g} 이상). 더 굵거나 등급이 높은 볼트, 또는 볼트 추가를 "
+                    "검토하세요.",
+                    name=tr_data(b.name),
+                    size=b.size,
+                    grade=b.grade,
+                    fos=factor_text(b.safety_factor),
+                    target=BOLT_TARGET,
+                ),
+                b,
+            )
+    return governing
 
 
 def _harmonic_notes(project: Project, result) -> list[str]:
@@ -499,9 +624,10 @@ def _harmonic_notes(project: Project, result) -> list[str]:
         i = near[0]
         notes.append(
             tr(
-                "{i}차 고유진동수 {fn:,.1f} Hz의 공진입니다. 공진 응답은 감쇠비(가정 {z:.1f}%)에 "
-                "반비례해 실제 감쇠가 작으면 더 커집니다. 가진 진동수가 이 값의 ±20 % 밖에 "
-                "있게 하거나 두께·리브로 고유진동수를 옮기면 응답이 크게 줄어듭니다.",
+                "하중의 진동수가 부품이 잘 흔들리는 진동수({i}차, {fn:,.1f} Hz)와 겹쳐 크게 "
+                "흔들립니다(공진). 진동이 잦아드는 정도(감쇠비)를 {z:g}%로 가정했으며, 실제로 더 "
+                "작으면 더 크게 흔들립니다. 운전 진동수를 이 값에서 20% 넘게 떼거나, 두께·리브로 "
+                "부품의 진동수를 바꾸세요.",
                 i=i + 1,
                 fn=float(h.natural[i]),
                 z=h.damping * 100,
@@ -514,6 +640,8 @@ def _harmonic_notes(project: Project, result) -> list[str]:
         left_out.append(tr("강제 변위(움직이지 않는 지지로 봄)"))
     if any(b.preload for b in project.bolts):
         left_out.append(tr("볼트 예압"))
+    if any(ld.kind == LoadKind.GRAVITY for ld in project.loads):
+        left_out.append(tr("자중(일정한 힘)"))
     if left_out:
         notes.append(
             tr(
@@ -551,11 +679,15 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
             if part.ductile and governing > 0:
                 # judged on how far it yielded, not on the (sub-1) elastic safety factor
                 part.verdict = Verdict.WARN if governing <= LOCAL_YIELD_STRAIN else Verdict.FAIL
+            elif part.ductile and part.verdict == Verdict.FAIL:
+                # no point yielded; only the values carried out to the surface reach the
+                # yield strength
+                part.verdict = Verdict.WARN
         if not nl.completed:
             part.verdict = Verdict.FAIL
         if governing >= worst_strain:
             worst_part, worst_strain, raw_strain = part, governing, part_raw
-    applied = np.linalg.norm(result.applied_load)
+    applied = net_load(project, result)
     permanent = (
         float(np.linalg.norm(nl.permanent, axis=1).max()) if nl.permanent is not None else 0.0
     )
@@ -567,33 +699,22 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
         if permanent > 0
         else ""
     )
-    kind = []
+    lines = [tr("비선형 해석으로 하중을 {n}단계로 나눠 걸며 계산했습니다.", n=nl.increments)]
     if nl.plasticity:
-        kind.append(tr("항복"))
-    if nl.large_deformation:
-        kind.append(tr("큰 변형"))
-    summary.notes.insert(
-        0,
-        tr(
-            "비선형 해석({kinds} 고려): 하중을 {n}단계로 나눠 걸며 계산했습니다",
-            kinds="·".join(kind),
-            n=nl.increments,
-        )
-        + (
+        lines.append(
             tr(
-                ". 재료는 항복강도까지 탄성, 인장강도까지 직선으로 단단해지고 그 뒤로는 거의 "
-                "늘어나기만 한다고 가정했습니다."
+                "재료가 영구 변형되기 시작한 뒤까지 계산했습니다. 인장강도를 넘은 곳은 더 버티지 "
+                "못하고 늘어나기만 한다고 보았습니다."
             )
-            if nl.plasticity
-            else "."
         )
-        + (tr(" 하중 방향은 변형 뒤에도 처음 그대로입니다.") if nl.large_deformation else ""),
-    )
+    if nl.large_deformation:
+        lines.append(tr("크게 휘면서 모양이 바뀌는 효과까지 계산했습니다."))
+    summary.notes.insert(0, " ".join(lines))
     if worst_strain > 0 and raw_strain > worst_strain * 1.5:
         summary.notes.append(
             tr(
-                "날카로운 모서리 바로 옆의 소성 변형률({strain:.2g}%)은 메시에 따라 "
-                "계속 커지므로 판정은 그 주변을 제외한 값으로 했습니다.",
+                "날카로운 모서리 바로 옆은 {strain:.2g}%까지 영구 변형된 것으로 나오지만, 메시를 "
+                "잘게 할수록 커지는 숫자라 판정에서 뺐습니다.",
                 strain=raw_strain * 100,
             )
         )
@@ -606,7 +727,7 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
             summary.explanation = (
                 tr(
                     "부품이 하중을 끝까지 버티지 못합니다. 약 {p:.0f}%({carried})에서 재료가 "
-                    "넓게 항복해 변형이 걷잡을 수 없이 커집니다(소성 붕괴). "
+                    "늘어나기 시작해 변형이 걷잡을 수 없이 커집니다(소성 붕괴). "
                     "단면을 키우거나 더 강한 재료를 쓰세요.",
                     p=reached,
                     carried=carried,
@@ -614,7 +735,7 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
                 if carried
                 else tr(
                     "부품이 하중을 끝까지 버티지 못합니다. 약 {p:.0f}%에서 재료가 "
-                    "넓게 항복해 변형이 걷잡을 수 없이 커집니다(소성 붕괴). "
+                    "늘어나기 시작해 변형이 걷잡을 수 없이 커집니다(소성 붕괴). "
                     "단면을 키우거나 더 강한 재료를 쓰세요.",
                     p=reached,
                 )
@@ -626,37 +747,58 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
                 "버티지 못합니다. 좌굴 해석으로 확인하고, 두께를 늘리거나 받침을 더하세요.",
                 p=reached,
             )
-        summary.governing_fos = nl.load_factor
+        summary.governing_fos, summary.governing_target = nl.load_factor, 1.0
         return
-    if worst_part is None or worst_strain <= 0:
+    # yielded parts are judged on their plastic strain here, not on the linear safety
+    # factor (below 1 wherever the material yielded); the others and the bolts keep theirs
+    yielded = [p for p in summary.parts if p.ductile and (p.plastic_strain or 0) > 0]
+    whole = [p for p in summary.parts if p not in yielded]
+    other = _govern(whole or yielded, summary.bolts, None)
+    if not whole and not (summary.bolts and other.item in summary.bolts):
+        other = None
+    if not yielded:
+        summary.verdict, summary.headline = other.verdict, other.headline
+        summary.explanation = " ".join(filter(None, (other.explanation, other.hint)))
+        summary.governing_fos, summary.governing_target = float(other.fos), other.target
         if nl.plasticity:
-            summary.notes.append(tr("어느 곳도 항복하지 않았습니다(재료가 탄성 범위 안에 있음)."))
+            summary.notes.append(tr("어느 곳도 영구 변형되지 않았습니다."))
         return
     name = tr_data(worst_part.name)
-    # ductile parts are judged on their plastic strain here, not on the linear safety
-    # factor (which is below 1 wherever the material yielded); brittle parts keep theirs
-    brittle = [p.verdict for p in summary.parts if not p.ductile]
-    floor = max(brittle, key=lambda v: _RANK[v]) if brittle else Verdict.OK
+    if other is not None and other.verdict == Verdict.FAIL:
+        # something breaks: that comes first, the yielding is told next to it
+        summary.verdict, summary.headline = other.verdict, other.headline
+        summary.explanation = " ".join(filter(None, (other.explanation, other.hint)))
+        summary.governing_fos, summary.governing_target = float(other.fos), other.target
+        summary.notes.insert(
+            0,
+            tr(
+                "{name}: 재료 일부가 영구 변형됩니다(가장 심한 곳 {strain:.2g}%).{permanent}",
+                name=name,
+                strain=worst_strain * 100,
+                permanent=perm_text,
+            ),
+        )
+        return
     if worst_strain <= LOCAL_YIELD_STRAIN:
-        summary.verdict = max(floor, Verdict.WARN, key=lambda v: _RANK[v])
+        summary.verdict = Verdict.WARN
         summary.headline = tr(
-            "{title} — 국부 항복 (소성 변형률 {strain:.2g}%)",
+            "{title} — 일부가 영구 변형됨 (가장 심한 곳 {strain:.2g}%)",
             title=VERDICT_STYLE[summary.verdict][0],
             strain=worst_strain * 100,
         )
         summary.explanation = tr(
-            "하중은 모두 견디지만 {name}의 일부가 항복합니다. 항복한 범위가 작아 영구 변형은 "
-            "작습니다.{permanent} 반복해서 걸리는 하중이라면 항복하지 않도록 보강하세요.",
+            "하중은 견디지만 {name}의 일부가 영구 변형됩니다. 범위가 작아 남는 변형도 "
+            "작습니다.{permanent} 반복해서 걸리는 하중이라면 영구 변형되지 않도록 보강하세요.",
             name=name,
             permanent=perm_text,
         )
     else:
         summary.verdict = Verdict.FAIL
         summary.headline = tr(
-            "❌ 위험 — 영구 변형 (소성 변형률 {strain:.2g}%)", strain=worst_strain * 100
+            "❌ 위험 — 영구적으로 휘어짐 (가장 심한 곳 {strain:.2g}%)", strain=worst_strain * 100
         )
         summary.explanation = tr(
-            "하중은 견디지만 {name}이(가) 크게 항복해 영구적으로 휘어집니다.{permanent} "
+            "무너지지는 않지만 {name}이(가) 영구적으로 휘어집니다.{permanent} "
             "두께를 늘리거나, 모서리를 둥글게 하거나, 더 강한 재료를 검토하세요.",
             name=name,
             permanent=perm_text,
@@ -681,16 +823,12 @@ class CaseOverview:
 
 
 def compare_cases(names: list[str], summaries: list[Summary]) -> CaseOverview:
-    def fos(s: Summary) -> float:
-        # the headline number: the governing safety factor of the case
-        return min(
-            [p.governing_fos for p in s.parts]
-            + [p.fatigue_fos for p in s.parts if p.fatigue_fos is not None]
-            + [b.safety_factor for b in s.bolts]
-        )
+    def margin(s: Summary) -> float:
+        # what the headline is based on, relative to what is recommended there
+        return s.governing_fos / s.governing_target
 
     worst = max(
-        range(len(summaries)), key=lambda i: (_RANK[summaries[i].verdict], -fos(summaries[i]))
+        range(len(summaries)), key=lambda i: (_RANK[summaries[i].verdict], -margin(summaries[i]))
     )
     return CaseOverview(list(names), list(summaries), worst)
 
@@ -827,7 +965,8 @@ def summarize_modal(project: Project, result) -> ModalSummary:
         notes.append(
             tr(
                 "고정이 없어 부품이 공중에 떠 있는 상태로 계산했습니다(자유 진동). "
-                "0 Hz에 해당하는 움직임 6개는 제외했습니다."
+                "0 Hz에 해당하는 움직임 {n}개는 제외했습니다.",
+                n=result.rigid_modes,
             )
         )
     if f_op <= 0:
@@ -844,7 +983,18 @@ def summarize_modal(project: Project, result) -> ModalSummary:
     gaps = np.abs(freqs - f_op) / f_op
     closest = int(np.argmin(gaps))
     gap = float(gaps[closest])
-    if gap <= RESONANCE_FAIL:
+    beyond = f_op > freqs[-1] * (1 + RESONANCE_WARN)
+    if beyond:
+        # the frequencies near the operating one were not computed at all: not "safe"
+        verdict = Verdict.WARN
+        text = tr(
+            "운전 진동수 {op:,.1f} Hz까지 계산하지 못해 판정할 수 없습니다(계산한 {n}개 중 가장 "
+            "높은 것이 {f:,.1f} Hz). 6단계에서 '구할 진동수 개수'를 늘려 다시 해석하세요.",
+            op=f_op,
+            n=len(freqs),
+            f=freqs[-1],
+        )
+    elif gap <= RESONANCE_FAIL:
         verdict = Verdict.FAIL
         text = tr(
             "{mode}차 고유진동수 {f:,.1f} Hz가 운전 진동수 {op:,.1f} Hz와 "
@@ -873,14 +1023,6 @@ def summarize_modal(project: Project, result) -> ModalSummary:
             op=f_op,
             mode=closest + 1,
             f=freqs[closest],
-        )
-    if f_op > freqs[-1] * (1 + RESONANCE_WARN):
-        notes.append(
-            tr(
-                "운전 진동수가 계산한 {n}개 진동수보다 높습니다. 더 높은 차수의 진동수는 "
-                "확인하지 않았습니다.",
-                n=len(freqs),
-            )
         )
     title = VERDICT_STYLE[verdict][0]
     headline = tr(
@@ -1021,14 +1163,14 @@ def summarize_buckling(project: Project, result, pack: StandardPack) -> Buckling
     if v == Verdict.OK:
         text = tr(
             "지금 하중의 {lam:,.1f}배가 되어야 좌굴(갑자기 옆으로 휘며 무너짐)이 일어납니다. "
-            "권장 여유 {target:.1f}배 이상을 만족합니다.",
+            "권장 여유 {target:g}배 이상을 만족합니다.",
             lam=lam,
             target=target,
         )
     elif v == Verdict.WARN:
         text = tr(
             "지금 하중의 {lam:,.2f}배에서 좌굴이 일어납니다. 견디기는 하지만 권장 여유 "
-            "{target:.1f}배에 못 미칩니다. 두께를 늘리거나 리브·지지를 추가하세요.",
+            "{target:g}배에 못 미칩니다. 두께를 늘리거나 리브·지지를 추가하세요.",
             lam=lam,
             target=target,
         )
@@ -1040,20 +1182,34 @@ def summarize_buckling(project: Project, result, pack: StandardPack) -> Buckling
         )
     notes = _contact_note(project) + [
         tr(
-            "선형 좌굴 해석은 완벽한 형상을 가정하므로 실제 좌굴 하중은 이보다 낮을 수 있습니다"
-            "(제작 오차·편심). 그래서 일반 강도보다 큰 여유(보통 3배 이상)를 권장합니다."
+            "실제 부품은 조금 휘어 있고 하중도 정확히 가운데 걸리지 않아, 이 계산보다 작은 "
+            "하중에서 무너질 수 있습니다. 그래서 {target:g}배 이상의 여유를 권장합니다.",
+            target=target,
         )
     ]
-    static_fos = float(result.static.safety_factor.min())
-    if static_fos < lam:
+    weak = min(_judge_parts(project, result.static, pack)[0], key=lambda p: p.governing_fos)
+    static_fos = weak.governing_fos
+    if static_fos < min(lam, weak.target):
         notes.append(
             tr(
-                "참고: 이 하중에서 강도 안전율은 {fos:.2f}입니다. 좌굴보다 재료 항복이 먼저 "
-                "일어날 수 있으니 '강도' 해석도 확인하세요.",
-                fos=static_fos,
+                "이 하중에서 강도 안전율은 {fos}로 권장값 {target:g}보다 작습니다. 좌굴보다 재료가 "
+                "먼저 버티지 못할 수 있으니 6단계에서 '강도' 해석도 하세요.",
+                fos=factor_text(static_fos),
+                target=weak.target,
             )
         )
-    title = VERDICT_STYLE[v][0]
-    return BucklingSummary(
-        v, tr("{title} — 좌굴 하중 배수 {lam:,.2f}", title=title, lam=lam), text, notes
+    headline = tr(
+        "{title} — 좌굴 하중 배수 {lam} (권장 {target:g} 이상)",
+        title=VERDICT_STYLE[v][0],
+        lam=f"{math.floor(lam * 100 + 1e-6) / 100:,.2f}",
+        target=target,
     )
+    if v == Verdict.OK and static_fos < 1:
+        # it does not buckle, but it does not hold either
+        v = Verdict.WARN
+        headline = tr(
+            "⚠ 좌굴보다 재료가 먼저 버티지 못할 수 있음 (좌굴 배수 {lam:,.1f}, 강도 안전율 {fos})",
+            lam=lam,
+            fos=factor_text(static_fos),
+        )
+    return BucklingSummary(v, headline, text, notes)

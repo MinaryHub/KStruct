@@ -1,0 +1,224 @@
+{
+ "_comment": "How people look for materials (standards.search_materials): everyday names and older or shop-floor designations per material, and the materials offered as one-click choices. Labels are Korean; English in i18n/en/data.json.",
+ "common": [
+  {
+   "id": "s235",
+   "label": "일반 강철"
+  },
+  {
+   "id": "c45",
+   "label": "축·기어용 강"
+  },
+  {
+   "id": "sus304",
+   "label": "스테인리스"
+  },
+  {
+   "id": "al6061t6",
+   "label": "알루미늄"
+  },
+  {
+   "id": "abs",
+   "label": "ABS 플라스틱"
+  },
+  {
+   "id": "fc250",
+   "label": "주철"
+  }
+ ],
+ "words": {
+  "s235": [
+   "철",
+   "쇠",
+   "철판",
+   "강철",
+   "연강",
+   "형강",
+   "각관",
+   "앵글",
+   "SS41",
+   "SPHC",
+   "SPCC",
+   "steel",
+   "mild steel"
+  ],
+  "s355": [
+   "철",
+   "철판",
+   "고장력강",
+   "SM490A",
+   "SM50",
+   "STEEL"
+  ],
+  "c45": [
+   "철",
+   "축",
+   "샤프트",
+   "기어",
+   "S45C",
+   "SM45C",
+   "45C",
+   "carbon steel",
+   "shaft"
+  ],
+  "42crmo4": [
+   "철",
+   "크로몰리",
+   "SCM440",
+   "SCM4",
+   "볼트",
+   "합금강",
+   "alloy steel"
+  ],
+  "sus304": [
+   "스텐",
+   "스뎅",
+   "서스",
+   "스테인레스",
+   "SUS",
+   "STS",
+   "304",
+   "27종",
+   "stainless"
+  ],
+  "sus316": [
+   "스텐",
+   "스뎅",
+   "서스",
+   "스테인레스",
+   "SUS",
+   "STS",
+   "316",
+   "316L",
+   "32종",
+   "stainless"
+  ],
+  "sus630": [
+   "스텐",
+   "서스",
+   "스테인레스",
+   "SUS",
+   "STS",
+   "630",
+   "17-4PH",
+   "stainless"
+  ],
+  "al6061t6": [
+   "알미늄",
+   "AL",
+   "61",
+   "AL6061",
+   "aluminum",
+   "aluminium"
+  ],
+  "al6063t5": [
+   "알미늄",
+   "프로파일",
+   "알루미늄 프로파일",
+   "AL",
+   "AL6063",
+   "aluminum",
+   "aluminium",
+   "extrusion"
+  ],
+  "al5052h32": [
+   "알미늄",
+   "판금",
+   "알루미늄판",
+   "AL",
+   "AL5052",
+   "aluminum",
+   "aluminium",
+   "sheet"
+  ],
+  "al7075t6": [
+   "알미늄",
+   "두랄루민",
+   "초두랄루민",
+   "AL",
+   "AL7075",
+   "aluminum",
+   "aluminium"
+  ],
+  "adc12": [
+   "알미늄",
+   "다이캐스팅",
+   "다이캐스트",
+   "주물",
+   "AL",
+   "ALDC12",
+   "die casting"
+  ],
+  "fc250": [
+   "주물",
+   "쇳물",
+   "FC25",
+   "GC250",
+   "cast iron",
+   "grey iron"
+  ],
+  "fcd500": [
+   "주물",
+   "덕타일",
+   "FCD50",
+   "GCD500",
+   "ductile iron",
+   "cast iron"
+  ],
+  "ti64": [
+   "티탄",
+   "티타늄",
+   "Ti",
+   "6-4",
+   "titanium"
+  ],
+  "c3604": [
+   "황동",
+   "신주",
+   "놋쇠",
+   "brass"
+  ],
+  "c1100": [
+   "동",
+   "구리",
+   "전기동",
+   "copper"
+  ],
+  "pom": [
+   "아세탈",
+   "델린",
+   "듀라콘",
+   "플라스틱",
+   "acetal",
+   "delrin",
+   "plastic"
+  ],
+  "pa66": [
+   "나일론",
+   "MC나일론",
+   "폴리아미드",
+   "플라스틱",
+   "nylon",
+   "plastic"
+  ],
+  "abs": [
+   "플라스틱",
+   "3D프린터",
+   "3D 프린팅",
+   "사출",
+   "plastic",
+   "3d print"
+  ],
+  "pc": [
+   "플라스틱",
+   "렉산",
+   "투명",
+   "polycarbonate",
+   "plastic"
+  ],
+  "peek": [
+   "플라스틱",
+   "plastic"
+  ]
+ }
+}

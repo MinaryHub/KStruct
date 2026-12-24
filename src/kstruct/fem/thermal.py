@@ -182,10 +182,6 @@ class _Conduction:
         return sp.csr_matrix((data, (self.rows, self.cols)), shape=(self.n, self.n))
 
 
-def _conductivity_matrix(mesh: FEMesh, k: np.ndarray) -> sp.csr_matrix:
-    return _Conduction(mesh).matrix(k)
-
-
 def _surface_matrices(mesh: FEMesh, tris: np.ndarray, h):
     """Convection: H = ∫ h N Nᵀ dA (S,6,6) and ∫ N dA (S,6) on flat TRI6 faces; h may be
     a scalar or one value per triangle."""
@@ -197,6 +193,41 @@ def _surface_matrices(mesh: FEMesh, tris: np.ndarray, h):
         H += np.einsum("s,ij->sij", h * area * w, np.outer(N, N))
         integral_n += np.outer(area * w, N)
     return H, integral_n
+
+
+def _check_inputs(project: Project, mesh: FEMesh, loads, materials: dict[int, Material]) -> None:
+    """Values that have no physical meaning: they used to end in a temperature of 3.5e15 °C
+    or in 'a part is not held', which names the wrong cause."""
+    for ld in loads:
+        if ld.kind == LoadKind.CONVECTION and not ld.magnitude > 0:
+            raise SolverError(
+                tr(
+                    "대류 냉각의 세기(열전달 계수)가 0입니다. 4단계에서 0보다 큰 값을 넣으세요. "
+                    "바람이 없는 실내 공기는 5~10 W/m²K입니다."
+                )
+            )
+        if ld.kind == LoadKind.RADIATION and not 0 < ld.magnitude <= 1:
+            raise SolverError(
+                tr(
+                    "방사율은 0보다 크고 1 이하인 값입니다(지금 {value:g}). 4단계에서 고치세요. "
+                    "도장한 면은 약 0.9, 광택 금속은 약 0.1입니다.",
+                    value=ld.magnitude,
+                )
+            )
+        coldest = ld.magnitude if ld.kind == LoadKind.FACE_TEMPERATURE else ld.ambient
+        if coldest < -KELVIN:
+            raise SolverError(
+                tr("온도 {value:g} °C는 절대 영도(−273.15 °C)보다 낮습니다.", value=coldest)
+            )
+    for pid in np.unique(mesh.tet_part):
+        material = materials[int(pid)]
+        if not material.conductivity_table and not material.thermal_conductivity > 0:
+            raise SolverError(
+                tr(
+                    "재료 '{name}'에 열전도율이 없어 온도를 계산할 수 없습니다. 2단계에서 넣으세요.",
+                    name=tr_data(material.name),
+                )
+            )
 
 
 def solve_thermal(
@@ -226,6 +257,7 @@ def solve_thermal(
                 "지정하세요."
             )
         )
+    _check_inputs(project, mesh, loads, materials)
     # every group of connected parts needs its own temperature reference: without one its
     # conduction matrix is singular and the solve used to return 0 °C for it, silently
     referenced = {r.part_id for ld in loads if ld.kind in TEMPERATURE_REFERENCES for r in ld.faces}
@@ -319,13 +351,12 @@ def solve_thermal(
             assemble, capacity_matrix(mesh, materials), project, duration, nonlinear, report
         )
         iterations = TRANSIENT_STEPS
-        nonlinear = False  # already handled step by step
     else:
         report(0.5, tr("온도 계산 중"))
         T, fixed, films = solve_once(None)
         times = history = None
         iterations = 1
-    if nonlinear:
+    if nonlinear and not transient:
         for iterations in range(2, MAX_ITERATIONS + 1):
             report(
                 0.5 + 0.3 * iterations / MAX_ITERATIONS, tr("온도 계산 중 (반복 {n})", n=iterations)
@@ -344,11 +375,17 @@ def solve_thermal(
     # Heat entering and leaving are summed separately: netting them made a bar between a
     # hot and a cold face report "0 W in, 0 W out" while 4 W flowed through it.
     flows = [ld.magnitude * WATT for ld in loads if ld.kind == LoadKind.HEAT_FLOW]
-    # fixed-temperature faces: the conduction "reaction" is the heat each one supplies
-    supplied = _conductivity_matrix(mesh, k) @ T
+    # Fixed-temperature faces: each supplies what its nodes need to stay in balance. The
+    # nodes along the edge of a cooled face also lose heat to the air (4-24 % of the total
+    # was missing without that), and a node on two such faces counts for one of them.
+    Kp, f, _, _, films = assemble(T if nonlinear else None)
+    balance = Kp @ T - f
+    counted = np.zeros(n, dtype=bool)
     for ld in loads:
         if ld.kind == LoadKind.FACE_TEMPERATURE:
-            flows.append(float(supplied[mesh.face_nodes(ld.faces)].sum()))
+            nodes = np.unique(mesh.face_nodes(ld.faces))
+            flows.append(float(balance[nodes[~counted[nodes]]].sum()))
+            counted[nodes] = True
     for tris, h, ambient, integral_n in films:
         per_face = (integral_n * T[tris]).sum(axis=1) - ambient * integral_n.sum(axis=1)
         flows.append(-float((h * per_face).sum()))

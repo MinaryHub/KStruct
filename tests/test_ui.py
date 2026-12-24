@@ -422,7 +422,7 @@ def test_rotating_loads_from_the_panel(qtbot):
     loads._add()
     assert window.project.loads[-1].kind == LoadKind.BEARING
     assert window.project.loads[-1].vector == pytest.approx((500, 0, 0))
-    assert "베어링 하중 500.0 N" in loads.items.item(0).text()
+    assert "베어링 하중 500 N" in loads.items.item(0).text()
 
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.TORQUE))
     assert "N·m" in loads.value_label.text()

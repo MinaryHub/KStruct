@@ -196,7 +196,16 @@ def _explain(error: Exception, tok: str | None) -> UpdateError:
                 tr("GitHub 요청 한도에 걸렸거나 접근이 거부되었습니다. 잠시 뒤 다시 시도하세요.")
             )
         return UpdateError(tr("업데이트 서버 오류 (HTTP {code}).", code=error.code))
-    if isinstance(error, (urllib.error.URLError, TimeoutError, OSError)):
+    if isinstance(error, OSError) and not isinstance(
+        error, (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError)
+    ):  # writing the download failed, not the network
+        return UpdateError(
+            tr(
+                "받은 파일을 저장하지 못했습니다. 디스크의 빈 공간과 폴더 권한을 확인하세요.\n{error}",
+                error=error,
+            )
+        )
+    if isinstance(error, OSError):
         return UpdateError(
             tr("업데이트 서버에 연결할 수 없습니다. 인터넷(또는 사내 프록시) 연결을 확인하세요.")
         )
