@@ -24,6 +24,7 @@ CATEGORY_NAMES = {
     "titanium": N_("티타늄"),
     "copper": N_("구리 합금"),
     "plastic": N_("플라스틱"),
+    "wood": N_("나무"),
 }
 
 
@@ -130,6 +131,44 @@ def project_materials(project: Project | None) -> dict[str, Material]:
         out.update(_grades(pack(project.standard).names))
         out.update(project.custom_materials)
     return out
+
+
+def common_materials() -> list[tuple[str, str]]:
+    """(material id, everyday name) of the materials offered as one-click choices."""
+    return [(m["id"], m["label"]) for m in _read("material_search.json")["common"]]
+
+
+def _plain(text: str) -> str:
+    """Letters and digits only, in lower case: "SS 400", "ss-400" and "SS400" agree."""
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+def search_materials(project: Project | None, text: str) -> list[Material]:
+    """Materials whose names match what was typed: any country's designation, the plain
+    name (in either language) or an everyday word (material_search.json). Every typed
+    word has to match; names that begin with the text come first."""
+    from kstruct.i18n import tr_data
+
+    words = [w for w in (_plain(w) for w in text.split()) if w]
+    if not words:
+        return []
+    whole = _plain(text)
+    everyday = _read("material_search.json")["words"]
+    scored = []
+    for order, m in enumerate(project_materials(project).values()):
+        category = CATEGORY_NAMES.get(m.category, "")
+        names = [*m.designations.values(), *everyday.get(m.id, ()), m.name, tr_data(m.name)]
+        plain = [_plain(n) for n in (*names, category, tr_data(category))]
+        if whole in plain:
+            score = 0
+        elif any(n.startswith(whole) for n in plain):
+            score = 1
+        elif all(any(w in n for n in plain) for w in words) or any(whole in n for n in plain):
+            score = 2
+        else:
+            continue
+        scored.append((score, order, m))
+    return [m for _, _, m in sorted(scored, key=lambda t: t[:2])]
 
 
 def part_materials(project: Project) -> dict[int, Material]:

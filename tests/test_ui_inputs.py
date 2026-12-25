@@ -127,7 +127,8 @@ def test_load_cases_have_names_of_their_own(window, monkeypatch):
     window._go(mw.STEP_LOAD)
     panel = window.panels[mw.STEP_LOAD]
     # the button itself: Qt hands its slot a `checked` argument, which became the name
-    add = next(b for b in panel.findChildren(QPushButton) if b.text() == "추가" and b.isVisible())
+    panel.case_box.set_open(True)
+    add = next(b for b in panel.case_box.findChildren(QPushButton) if b.text() == "추가")
     add.click()
     add.click()
     assert [c.name for c in project.cases] == [f"하중 케이스 {n}" for n in (1, 2, 3)]

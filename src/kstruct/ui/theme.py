@@ -56,6 +56,9 @@ class Theme:
     viewer_bottom: str
     viewer_top: str
     viewer_text: str  # scalar bar, edges in the 3D view
+    shelf_stock: str = "#9FB4CC"  # pictures of the shelf (step 1): steel stock,
+    shelf_wood: str = "#D8B88A"  # wood
+    shelf_thing: str = "#A3AFDC"  # and things that are only a load
 
     def verdict(self, verdict: Verdict | None) -> tuple[str, str]:
         """(foreground, soft background) of a verdict card; None: informational."""
@@ -168,6 +171,10 @@ def current() -> Theme:
     return _current
 
 
+def text_scale() -> float:
+    return _scale
+
+
 def _check_image(t: Theme) -> str:
     """Path of the tick drawn inside a checked box (style sheets take images by file)."""
     from kstruct.paths import data_dir
@@ -193,6 +200,7 @@ def _check_image(t: Theme) -> str:
 
 def _stylesheet(t: Theme) -> str:
     check = _check_image(t)
+
     return f"""
 QMainWindow, QDialog {{ background: {t.window}; }}
 QToolTip {{
@@ -238,7 +246,32 @@ QLabel[role="disclaimer"] {{ color: {t.warn}; font-size: {pt(9)}pt; }}
 QScrollArea {{ background: transparent; border: 0; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 
+/* what to do now, under the step navigator */
+QFrame#stepGuide {{ border: 0; border-bottom: 1px solid {t.border}; }}
+QFrame#stepGuide[state="todo"] {{ background: {t.accent_soft}; }}
+QFrame#stepGuide[state="done"] {{ background: {t.ok_soft}; }}
+QFrame#stepGuide[state="warn"] {{ background: {t.warn_soft}; }}
+QLabel#guideMark {{ font-weight: 700; }}
+QLabel#guideMark[state="todo"] {{ color: {t.accent}; }}
+QLabel#guideMark[state="done"] {{ color: {t.ok}; }}
+QLabel#guideMark[state="warn"] {{ color: {t.warn}; }}
+
+/* boxes that stand out in a panel: the faces picked, the checklist before a run */
+QFrame#facePicker, QFrame#checkCard {{
+    background: {t.window}; border: 1px solid {t.border}; border-radius: 8px;
+}}
+QFrame#facePicker[picked="true"] {{ background: {t.accent_soft}; border-color: {t.accent}; }}
+
+/* foldable sections */
+QFrame#sectionHead {{ border: 0; border-top: 1px solid {t.border}; }}
+QToolButton#sectionButton {{
+    background: transparent; border: 0; border-radius: 4px; color: {t.text};
+    font-weight: 700; padding: 8px 4px 8px 0;
+}}
+QToolButton#sectionButton:hover {{ color: {t.accent}; }}
+
 /* buttons */
+QDialogButtonBox {{ dialogbuttonbox-buttons-have-icons: 0; }}
 QPushButton {{
     background: {t.surface}; color: {t.text}; border: 1px solid {t.border};
     border-radius: 6px; padding: 6px 14px; min-height: 20px;
@@ -255,6 +288,10 @@ QPushButton[primary="true"]:disabled {{
     background: {t.raised}; color: {t.muted}; border-color: {t.border};
 }}
 QPushButton[compact="true"] {{ padding: 4px 8px; }}
+QPushButton[chip="true"] {{ padding: 4px 8px; border-radius: 13px; }}
+QPushButton[chip="true"]:checked {{
+    background: {t.accent_soft}; color: {t.accent}; border-color: {t.accent}; font-weight: 700;
+}}
 QPushButton:flat {{
     border: 0; background: transparent; color: {t.accent}; text-align: left; padding: 4px 2px;
 }}
@@ -444,6 +481,7 @@ def _paths() -> dict[str, list]:
             [(6, 17), (6, 11.5), (14, 11.5), (14, 17)],
         ],
         "recent": [("circle", 10, 10, 7.2), [(10, 5.8), (10, 10), (13, 12)]],
+        "play": [[(6, 4), (15.5, 10), (6, 16), (6, 4)]],
         "undo": [
             [(7.5, 4.5), (3.5, 8.5), (7.5, 12.5)],
             [
@@ -543,6 +581,8 @@ def _paths() -> dict[str, list]:
             [(6.2, 8.6), (10, 12.4), (13.8, 8.6)],
             [(3.5, 12.5), (3.5, 16.5), (16.5, 16.5), (16.5, 12.5)],
         ],
+        "chevron_right": [[(7, 4), (13, 10), (7, 16)]],
+        "chevron_down": [[(4, 7), (10, 13), (16, 7)]],
         "theme": [
             ("circle", 10, 10, 3.6),
             [(10, 2), (10, 4)],

@@ -218,6 +218,26 @@ def touches_floor(project: Project, mesh: FEMesh) -> bool:
     return any(len(plane_nodes(project, mesh, p).touching) for p in planes(project))
 
 
+def tipping_margin(points: np.ndarray, push: np.ndarray) -> float | None:
+    """How far inside its footprint a structure presses on the floor: distance of the
+    centre of pressure from the nearest edge of the convex hull of the contact points,
+    relative to the footprint's width across that edge (0.5: in the middle, 0: about to
+    topple over the edge). points (n, 2) mm, push (n,) N upward; None: no footprint."""
+    from scipy.spatial import ConvexHull, QhullError
+
+    total = push.sum()
+    if total <= 0 or len(points) < 3:
+        return None
+    try:
+        hull = ConvexHull(points)
+    except QhullError:  # the points lie on one line
+        return None
+    centre = push @ points / total
+    normals, offsets = hull.equations[:, :2], hull.equations[:, 2]  # n·x + c <= 0 inside
+    width = -(points @ normals.T + offsets).min(axis=0)
+    return float((-(normals @ centre + offsets) / np.maximum(width, 1e-12)).min())
+
+
 def describe_plane(project: Project, plane: Plane) -> str:
     """Short name of a plane for messages: 바닥 / 벽 1 …"""
     if plane.wall is None:

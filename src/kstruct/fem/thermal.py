@@ -160,7 +160,11 @@ def capacity(mesh: FEMesh, materials: dict[int, Material]) -> np.ndarray:
 def _check_inputs(loads, materials: dict[int, Material]) -> None:
     """Refuse values no surface can have: they used to give nonsense that looked like a
     result (h = 0: -2·10¹⁵ °C, judged safe)."""
-    bad = [m.name for m in materials.values() if not m.thermal_conductivity > 0]
+    bad = [
+        m.name
+        for m in materials.values()
+        if not m.conductivity_table and not m.thermal_conductivity > 0
+    ]
     if bad:
         raise SolverError(
             tr(
@@ -209,10 +213,6 @@ class _Conduction:
         return self.pattern.scalar(values)
 
 
-def _conductivity_matrix(mesh: FEMesh, k: np.ndarray) -> sp.csr_matrix:
-    return _Conduction(mesh).matrix(k)
-
-
 def _surface_matrices(mesh: FEMesh, tris: np.ndarray, h):
     """Convection: H = ∫ h N Nᵀ dA (S,6,6) and ∫ N dA (S,6) on the (curved) TRI6 faces; h
     may be a scalar or one value per triangle."""
@@ -230,6 +230,9 @@ def solve_thermal(
     materials: dict[int, Material],
     progress: Progress | None = None,
 ) -> ThermalResult:
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n = mesh.n_nodes
     loads = [ld for ld in project.loads if ld.kind in THERMAL_LOADS]

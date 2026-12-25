@@ -83,26 +83,24 @@ class MaterialDialog(QDialog):
             self.category.setCurrentIndex(max(0, self.category.findData(base.category)))
         form.addRow(tr("종류"), self.category)
 
-        def spin(value, lo, hi, decimals, suffix):
+        def spin(value, lo, hi, decimals, suffix, q=None):
             box = UnitSpinBox()
             box.setRange(lo, hi)
             box.setDecimals(decimals)
             box.setSuffix(f" {suffix}")
-            box.setValue(value)
+            box.show_exact(value, q)
             return box
 
         b = base
         self.E = spin((b.youngs_modulus if b else 200_000) / 1000, 0.01, 2000, 1, "GPa")
         self.nu = spin(b.poisson_ratio if b else 0.3, 0.0, 0.499, 3, "")
         self.density = spin(b.density * 1e12 if b else 7850, 1, 30000, 0, "kg/m³")
-        self.yield_ = spin(stress.show(b.yield_strength if b else 250), 0.1, 1e7, 1, stress.unit)
-        self.uts = spin(stress.show(b.tensile_strength if b else 400), 0.1, 1e7, 1, stress.unit)
+        self.yield_ = spin(b.yield_strength if b else 250, 0.1, 1e7, 1, stress.unit, stress)
+        self.uts = spin(b.tensile_strength if b else 400, 0.1, 1e7, 1, stress.unit, stress)
         self.alpha = spin((b.thermal_expansion if b else 12e-6) * 1e6, 0, 1000, 2, "×10⁻⁶/K")
         self.k = spin(b.thermal_conductivity if b else 50, 0, 2000, 2, "W/(m·K)")
         self.cp = spin((b.specific_heat * 1e-6) if b else 460, 0, 20000, 0, "J/(kg·K)")
-        self.fatigue = spin(
-            stress.show(b.fatigue_limit) if b and b.fatigue_limit else 0, 0, 1e7, 1, stress.unit
-        )
+        self.fatigue = spin((b.fatigue_limit or 0) if b else 0, 0, 1e7, 1, stress.unit, stress)
         self.tmax = spin(
             temp.show(b.max_service_temperature) if b and b.max_service_temperature else 0,
             -300,
@@ -158,8 +156,8 @@ class MaterialDialog(QDialog):
     def material(self) -> Material:
         s, t = self._stress, self._temp
         old = self._base
-        uts, k = s.parse(self.uts.value()), self.k.value()
-        yield_ = s.parse(self.yield_.value())
+        uts, k = self.uts.exact(s), self.k.exact()
+        yield_ = self.yield_.exact(s)
         # what the form does not show comes from the material it started from, as far as
         # the numbers it belongs to are still the same
         same = old is not None and np.allclose(
@@ -175,18 +173,18 @@ class MaterialDialog(QDialog):
             id=self._id,
             name=self.name.text().strip(),
             category=self.category.currentData(),
-            youngs_modulus=self.E.value() * 1000,
-            poisson_ratio=self.nu.value(),
-            density=self.density.value() * 1e-12,
+            youngs_modulus=self.E.exact() * 1000,
+            poisson_ratio=self.nu.exact(),
+            density=self.density.exact() * 1e-12,
             yield_strength=yield_,
             tensile_strength=uts,
             compressive_strength=ucs,
             tangent_modulus=old.tangent_modulus if same else None,
-            thermal_expansion=self.alpha.value() * 1e-6,
+            thermal_expansion=self.alpha.exact() * 1e-6,
             thermal_conductivity=k,
             conductivity_table=table,
-            specific_heat=self.cp.value() * 1e6,
-            fatigue_limit=s.parse(self.fatigue.value()) if self.fatigue.value() > 0 else None,
+            specific_heat=self.cp.exact() * 1e6,
+            fatigue_limit=self.fatigue.exact(s) if self.fatigue.value() > 0 else None,
             max_service_temperature=t.parse(self.tmax.value()) if self.tmax.value() != 0 else None,
             ductile=self.ductile.isChecked(),
             designations={},

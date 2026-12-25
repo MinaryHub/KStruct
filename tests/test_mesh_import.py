@@ -188,6 +188,15 @@ def test_garbage_fbx(tmp_path):
         load_cad(path)
 
 
+def test_fbx_offset_pointing_backwards_is_refused(tmp_path):
+    """The reader went round the first node for ever."""
+    path = tmp_path / "loop.fbx"
+    node = struct.pack("<QQQ", 27, 0, 0) + bytes([1]) + b"A"  # ends where it starts
+    path.write_bytes(BINARY_MAGIC + b"\x1a\x00" + struct.pack("<I", 7500) + node + bytes(60))
+    with pytest.raises(GeometryImportError):
+        load_cad(path)
+
+
 def _cube(origin, size, inward=False):
     v = CUBE_V * size + np.asarray(origin, dtype=float)
     t = np.array([t for q in CUBE_Q for t in ((q[0], q[1], q[2]), (q[0], q[2], q[3]))])
@@ -357,6 +366,17 @@ Connections:  {"""
     assert copy.vertices.min(axis=0) == pytest.approx([-20, -20, 90], abs=1e-9)  # up by 9 cm
     project = load_cad(path)
     assert [volume(p.shape) for p in project.parts] == pytest.approx([8000, 8000], rel=1e-6)
+
+
+@pytest.mark.parametrize("sign, height", [(1, (50, 70)), (-1, (-70, -50))])
+def test_fbx_x_up(tmp_path, sign, height):
+    path = tmp_path / "x.fbx"
+    up = f'P: "UpAxis", "int", "Integer", "",0\nP: "UpAxisSign", "int", "Integer", "",{sign}'
+    path.write_text(_fbx_with("", "", up))
+    (block,) = read_fbx(path)  # 20 mm cube moved 50 mm along x
+    v = block.vertices
+    assert (v[:, 2].min(), v[:, 2].max()) == pytest.approx(height)
+    assert volume(load_cad(path).parts[0].shape) == pytest.approx(8000, rel=1e-6)
 
 
 def _block(at, size=(10, 10, 10)):

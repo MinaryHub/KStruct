@@ -78,6 +78,11 @@ def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material])
             add_bonded(c, mesh, conn)
     K, T, unknowns, Kf = constrained_stiffness(project, mesh, materials, c)
     M = mass_matrix(mesh, materials)
+    if project.carried:  # what stands on it swings with it
+        from kstruct.fem.carried import carried_mass
+
+        extra = carried_mass(project, mesh)
+        M = M if extra is None else (M + extra).tocsr()
     return ModalSystem(K, M, T, unknowns, Kf, _reduced(M, T, unknowns), c)
 
 
@@ -101,14 +106,19 @@ def _reduced(A, T, unknowns):
 
 
 def eigenmodes(
-    system: ModalSystem, mesh: FEMesh, k: int, multiplicity: int = 1
+    system: ModalSystem, mesh: FEMesh, k: int, multiplicity: int = 1, loose: bool = False
 ) -> tuple[np.ndarray, np.ndarray]:
     """The k lowest eigenpairs (ω², φ over the unknowns), ascending. `multiplicity`: how
-    many of them may share one value (zero, for bodies that float free)."""
+    many of them may share one value (zero, for bodies that float free). loose: nothing
+    holds the parts, so the lowest ones are rigid motions."""
     n = len(system.unknowns)
     k = min(k, n - 2)
     # shift slightly below zero so rigid-body (zero) modes don't make K - σM singular
     sigma = -1.0 * (2 * np.pi) ** 2
+    if loose:
+        # 1 Hz is next to nothing on a part of a few millimetres (first real mode 50 kHz):
+        # the rigid motions then drown the others and a made-up mode appeared at 2 kHz
+        sigma = min(sigma, -1e-10 * _stiffest(system))
     Kf, Mf = system.Kf, system.Mf
     # K - σM = K + |σ|M is positive definite even for a free-floating part
     if system.solve is None:
@@ -126,6 +136,36 @@ def eigenmodes(
     return 1.0 / theta + sigma, phi
 
 
+def _stiffest(system: ModalSystem) -> float:
+    """Scale of the highest ω² of the mesh (its stiffest, lightest node)."""
+    return float((system.Kf.diagonal() / system.Mf.diagonal()).max())
+
+
+def rigid_modes(
+    system: ModalSystem, mesh: FEMesh, omega2: np.ndarray, phi: np.ndarray
+) -> np.ndarray:
+    """(m,) bool: which modes are a part moving as a whole with nothing to push it back.
+    Their computed frequency is round-off, and round-off grows with the stiffest element:
+    0.01-0.3 Hz on a part of a few millimetres, where a fixed limit let them pass as
+    'natural frequencies of 0.0 Hz'. So a frequency within reach of round-off counts as
+    rigid when the shape is one: every part moves without deforming."""
+    rigid = omega2 < (2 * np.pi * RIGID_HZ) ** 2
+    round_off = 1e-12 * _stiffest(system)
+    doubtful = np.flatnonzero(~rigid & (omega2 < round_off))
+    if len(doubtful) == 0:
+        return rigid
+    shape = system.T @ phi[:, doubtful]
+    left_over = np.zeros(len(doubtful))
+    for pid in np.unique(mesh.tet_part):
+        nodes = mesh.part_nodes(int(pid))
+        rows = (nodes[:, None] * 3 + np.arange(3)).ravel()
+        B = rigid_body_modes(mesh.nodes[nodes])
+        fit = B @ np.linalg.lstsq(B, shape[rows], rcond=None)[0]
+        left_over += ((shape[rows] - fit) ** 2).sum(axis=0)
+    rigid[doubtful] = left_over < 1e-6 * (shape**2).sum(axis=0)
+    return rigid
+
+
 def solve_modal(
     project: Project,
     mesh: FEMesh,
@@ -133,6 +173,9 @@ def solve_modal(
     n_modes: int = 6,
     progress: Progress | None = None,
 ) -> ModalResult:
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n_dof = mesh.n_nodes * 3
     report(0.05, tr("경계조건 준비 중"))
@@ -141,17 +184,21 @@ def solve_modal(
     M = system.M
 
     report(0.4, tr("고유진동수 계산 중"))
-    extra = 0 if project.fixtures else 6 * system.groups
+    loose = not project.fixtures
+    extra = 6 * system.groups if loose else 0
     # far enough to say whether the machine's own frequency meets a mode
     beyond = RESONANCE_MARGIN * project.operating_frequency
     wanted = n_modes
     while True:
-        omega2, phi = eigenmodes(system, mesh, wanted + extra, extra)
+        omega2, phi = eigenmodes(system, mesh, wanted + extra, max(extra, 1), loose)
         freq = np.sqrt(np.clip(omega2, 0, None)) / (2 * np.pi)
-        keep = freq > RIGID_HZ
+        keep = ~rigid_modes(system, mesh, omega2, phi)
         rigid = int((~keep).sum())
-        if project.fixtures and rigid:
+        if not loose and rigid:
             raise SolverError("unstable")
+        if rigid > extra and len(freq) >= wanted + extra:
+            extra = rigid  # more mechanisms than expected: ask for as many modes again
+            continue
         freq, phi = freq[keep][:wanted], phi[:, keep][:, :wanted]
         if len(freq) < wanted or freq[-1] > beyond or wanted >= MAX_MODES:
             break

@@ -23,6 +23,7 @@ from kstruct.geometry.face_info import common_axis, faces_centroid, outward_norm
 from kstruct.geometry.tessellate import faces_of
 from kstruct.model import (
     IDENTITY_PLACEMENT,
+    ConnectionKind,
     FaceRef,
     Floor,
     LoadKind,
@@ -113,6 +114,9 @@ def move_part(part: Part, m: np.ndarray) -> None:
     set_placement(part, placement_of(m @ matrix(part.placement)))
 
 
+RESTING_FRICTION = 0.3  # between a thing and what it stands on, until the user says
+
+
 def move_conditions(project: Project, part_id: int, m: np.ndarray) -> None:
     """Take the points and axes stored with loads along when `part_id` has been moved by m
     (call it after moving the part). Faces are referred to by number and follow by
@@ -165,6 +169,16 @@ def volume(shape: TopoDS_Shape) -> float:
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape, props)
     return abs(float(props.Mass()))
+
+
+def centre_of_volume(shape: TopoDS_Shape) -> np.ndarray:
+    """Centre of mass of a solid of one material (mm)."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return np.array(props.CentreOfMass().Coord())
 
 
 def lowest_point(project: Project) -> float:
@@ -323,9 +337,8 @@ def _holes(project: Project, part: Part):
         d /= np.linalg.norm(d)
         if not _concave(face, point, d):  # a pin or boss, not a hole
             continue
-        # the second parameter of a cylinder is the length along its axis (a bounding box
-        # is much longer than the hole when the hole is not square to the axes)
-        out.append((i, point, d, cyl.Radius(), (surf.FirstVParameter(), surf.LastVParameter())))
+        s = cylinder_extent(face, point, d)
+        out.append((i, point, d, cyl.Radius(), (float(s.min()), float(s.max()))))
     merged = []
     for h in out:
         if any(
@@ -337,6 +350,17 @@ def _holes(project: Project, part: Part):
             continue
         merged.append(h)
     return merged
+
+
+def cylinder_extent(face, point: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """Where a cylindrical face starts and ends along the axis (point, d). (The corners
+    of its bounding box reach too far on a slanted axis: holes that do not meet paired.)"""
+    surf = BRepAdaptor_Surface(face)
+    axis = surf.Cylinder().Axis()
+    origin = np.array(axis.Location().Coord())
+    along = np.array(axis.Direction().Coord())
+    ends = [origin + v * along for v in (surf.FirstVParameter(), surf.LastVParameter())]
+    return (np.array(ends) - point) @ d
 
 
 def _along(hole, other) -> tuple[float, float]:
@@ -486,3 +510,48 @@ def keep_connection_kinds(old: list, new: list) -> list:
         if before is not None:
             c.kind, c.friction = before.kind, before.friction
     return new
+
+
+def reconnect(project: Project, moved: set[int] | None = None) -> list:
+    """The project's connections with the touching faces of the `moved` parts (None: of
+    every part) found again. The others stay as the user left them: one that was deleted
+    does not come back because another part moved, and a hidden part keeps its own."""
+    from kstruct.geometry.contacts import find_touching_faces
+    from kstruct.model import active_project
+
+    hidden = {p.id for p in project.parts if not p.visible}
+
+    def again(c) -> bool:
+        ids = {r.part_id for r in (*c.faces_a, *c.faces_b)}
+        return not ids & hidden and (moved is None or bool(ids & moved))
+
+    kept = [c for c in project.connections if not again(c)]
+    found = find_touching_faces(active_project(project), only=moved)
+    loads = {p.id for p in project.parts if p.weight_only}
+    for c in found:  # a thing put on something rests there, it is not glued on
+        if any(r.part_id in loads for r in (*c.faces_a, *c.faces_b)):
+            c.kind, c.friction = ConnectionKind.CONTACT, RESTING_FRICTION
+    return kept + keep_connection_kinds(project.connections, found)
+
+
+def quick_faces(project: Project, what: str) -> list[FaceRef]:
+    """The faces people pick most, over the visible parts: "bottom" / "top" are the flat
+    faces the whole model ends with (parts that end higher up are left out), "holes" the
+    walls of every round hole."""
+    from kstruct.geometry.face_info import end_faces, faces_centroid, hole_faces
+
+    parts = project.structural_parts()
+    if what == "holes":
+        return [FaceRef(p.id, i) for p in parts for i in hole_faces(p.shape)]
+    side = {"bottom": -1, "top": 1}[what]
+    found = []
+    for p in parts:
+        faces = faces_of(p.shape)
+        for i in end_faces(p.shape, 2, side):
+            found.append((float(faces_centroid([faces[i]])[2]) * side, FaceRef(p.id, i)))
+    if not found:
+        return []
+    outermost = max(level for level, _ in found)
+    lo, hi = bounds([p.shape for p in parts])
+    tol = 1e-3 * max(float(hi[2] - lo[2]), 1.0)
+    return [ref for level, ref in found if outermost - level <= tol]

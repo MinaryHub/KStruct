@@ -69,8 +69,12 @@ def fmt(system: str, kind: str, value: float, digits: str | None = None) -> str:
     notation for ordinary magnitudes (",.4g" printed 14,500 psi as "1.45e+04 psi")."""
     q = quantity(system, kind)
     shown = q.show(value)
-    if digits is not None:
-        return f"{shown:{digits}} {q.unit}"
-    if abs(shown) >= 1000:
-        return f"{shown:,.0f} {q.unit}"
-    return f"{shown:,.4g} {q.unit}"
+    if digits is None:
+        size = abs(shown)
+        # (a displacement of 2e-07 mm is nothing, 0.00003 mm is not "3e-05")
+        digits = ",.0f" if size >= 1000 else ",.4g" if size >= 1e-4 or size < 5e-7 else ".6f"
+        shown = 0.0 if size < 5e-7 else shown
+    text = f"{shown:{digits}}"
+    if not any(c in "123456789" for c in text):  # rounding noise: "-0.0", "+0.0"
+        text = text.lstrip("+-")
+    return f"{text} {q.unit}"

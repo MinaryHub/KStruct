@@ -14,18 +14,24 @@ from pyvistaqt import QtInteractor
 from scipy.spatial import cKDTree
 from vtkmodules.vtkCommonCore import VTK_FONT_FILE
 from vtkmodules.vtkCommonDataModel import vtkDataObject, vtkSelectionNode
-from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkHardwareSelector
+from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkHardwareSelector, vtkTextActor
 
 from kstruct.fem.mesh import FEMesh
 from kstruct.geometry import tessellate
+from kstruct.geometry.assembly import bounds
 from kstruct.geometry.face_info import similar_faces, tangent_faces
 from kstruct.geometry.tessellate import bounding_diagonal
-from kstruct.i18n import N_, tr
+from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
+from kstruct.report.describe import fixture_label, load_label
+from kstruct.standards import project_materials
+from kstruct.ui import theme
 
+WOOD_COLORS = ["#d8b88a", "#cda976", "#e0c59c"]
 PART_COLORS = ["#9fb4c7", "#c7b29f", "#a8c79f", "#c79fbf", "#9fc7c3", "#c7c39f"]
 SELECT_COLOR = "#ffd23f"
 HIGHLIGHT_COLOR = "#38c6f4"  # faces of the list entry under the mouse
+THING_COLOR = "#9aa8d8"  # parts that are only a load (people, boxes)
 PROBLEM_COLOR = "#e5484d"  # parts / faces an error message is about
 TRANSLUCENT_OPACITY = 0.3
 FIXTURE_COLORS = {
@@ -36,9 +42,15 @@ FIXTURE_COLORS = {
     FixtureKind.ELASTIC: "#8bb04a",
 }
 LOAD_COLOR = "#e8743b"
+# tags beside loads and fixtures: white text, so darker than the colours they belong to
+LOAD_TAG = "#b0451a"
+FIXTURE_TAG = "#1d7343"
+MARKER_TAG = "#22272e"  # values written on a result
+PREVIEW_OPACITY = 0.45  # arrow of a load that has not been added yet
 BOLT_COLOR = "#4a4f57"
 CLICK_TOLERANCE_PX = 4  # press/release further apart than this is a rotate, not a click
 SNAP_PX = 12  # a dragged part snaps to faces / holes / planes within this many pixels
+BAR_LEFT = 0.88  # left edge of the colour bar, as a share of the view
 GIZMO_PX = 90  # length of the move gizmo's arrows on screen
 GIZMO_COLORS = ("#e5484d", "#30a46c", "#3e63dd")  # X, Y, Z (the usual red, green, blue)
 RING_RADIUS = 0.72  # turn rings of the gizmo, as a share of the arrow length
@@ -116,8 +128,6 @@ class ModelViewer(QWidget):
         layout.addWidget(self._build_strip())
         layout.addWidget(self.plotter, 1)
 
-        from kstruct.ui import theme
-
         self._theme = theme.current()
         self.plotter.set_background(self._theme.viewer_bottom, top=self._theme.viewer_top)
         self._axes = self.plotter.add_axes()
@@ -147,10 +157,12 @@ class ModelViewer(QWidget):
         self._measure_points: list[np.ndarray] = []
         self._measure_actors: list = []
         self.measure_message = ""  # what the last measuring click found
-        self._overlay: list = []  # arrows etc.
+        self._overlay: list = []  # arrows, tags etc. of the loads and fixtures
+        self._preview: list = []  # the load being set up
         self._mesh_actor = None
         self._result_actor = None
         self._result_extras: list = []
+        self._riders: list = []  # (actor, displacement) of the things standing on the result
         self._result_points: np.ndarray | None = None
         self._result_tree: cKDTree | None = None
         self._result_field: ResultField | None = None
@@ -160,8 +172,10 @@ class ModelViewer(QWidget):
         self._selection_enabled = True
         self._pick_mode = "face"  # "part": clicks pick whole parts and drag them (step 1)
         self._part_selection: list[int] = []
+        self._looks: tuple[set[int], set[int]] = (set(), set())
         self.snapping = True  # a dragged part snaps to faces, holes, the floor and walls
         self.collisions = True  # a moved part stops where it touches another
+        self.landing = True  # a part dragged over another one is put on top of it
         self._bodies: dict[int, tuple] = {}  # part id -> (shape, collide.Body)
         self._gizmo_centre: np.ndarray | None = None
         self._drag: dict | None = None
@@ -256,6 +270,7 @@ class ModelViewer(QWidget):
         self.clear_action = act(
             tr("선택 해제"), self.clear_selection, "view.clear_selection", "Esc"
         )
+        self._part_tools: list[tuple] = []
         self._select_actions = [
             self.box_action,
             self.similar_action,
@@ -299,8 +314,29 @@ class ModelViewer(QWidget):
             shown = on if a is self.clear_action else faces
             a.setVisible(shown)
             a.setEnabled(shown)
+        self._update_part_tools()
         if not faces and self._box_mode:
             self.set_box_mode(False)
+
+    def add_part_tools(self, tools: list[tuple]) -> None:
+        """Commands for the picked part (MainWindow's), in the bar right above the model:
+        [(action or button, fits(part) or None)], shown while one part is picked."""
+        for tool, fits in tools:
+            if isinstance(tool, QAction):
+                self.strip.insertAction(self.clear_action, tool)
+            else:
+                tool = self.strip.insertWidget(self.clear_action, tool)
+            self._part_tools.append((tool, fits))
+        self._update_part_tools()
+
+    def _update_part_tools(self) -> None:
+        on = self._selection_enabled and self._pick_mode == "part"
+        on = on and len(self._part_selection) == 1
+        part = None
+        if on and self._project is not None:
+            part = next((p for p in self._project.parts if p.id == self._part_selection[0]), None)
+        for a, fits in self._part_tools:
+            a.setVisible(part is not None and (fits is None or fits(part)))
 
     @property
     def pick_mode(self) -> str:
@@ -331,6 +367,22 @@ class ModelViewer(QWidget):
         self._update_gizmo()
         self._repaint()
         self.parts_selected.emit(list(ids))
+
+    def reveal(self, ids: list[int]) -> None:
+        """Show everything when some of these parts lie outside the picture."""
+        w, h = self.plotter.render_window.GetSize()
+        renderer = self.plotter.renderer
+        for i in ids:
+            if i not in self._actors:
+                continue
+            (x0, y0, z0), (x1, y1, z1) = bounds([self._project.part(i).shape])
+            for corner in ((x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)):
+                renderer.SetWorldPoint(*corner, 1.0)
+                renderer.WorldToDisplay()
+                x, y, _ = renderer.GetDisplayPoint()
+                if not (0 <= x <= w and 0 <= y <= h):
+                    self.fit()
+                    return
 
     def set_view(self, name: str) -> None:
         p = self.plotter
@@ -442,6 +494,7 @@ class ModelViewer(QWidget):
         self._problem_parts.clear()
         self._problem_faces.clear()
         self._overlay.clear()
+        self._preview.clear()
         self._result_extras.clear()
         self._mesh_actor = self._result_actor = self._probe_actor = None
         self._floor_actors = []
@@ -702,7 +755,7 @@ class ModelViewer(QWidget):
         )
 
     def annotate(self, fixtures: list[Fixture], loads: list[Load], bolts=()) -> None:
-        """Color fixture/load/bolt faces and draw load arrows."""
+        """Color fixture/load/bolt faces, draw load arrows and say what each one is."""
         self._face_colors.clear()
         for b in bolts:
             self._face_colors[b.hole_a] = BOLT_COLOR
@@ -716,10 +769,57 @@ class ModelViewer(QWidget):
         for actor in self._overlay:
             self.plotter.remove_actor(actor)
         self._overlay.clear()
+        self.preview_load(None)
         if self._project is not None:
+            labels = []
             for ld in loads:
-                self._draw_load_arrow(ld)
+                actors, where = self._load_arrow(ld)
+                self._overlay += actors
+                if where is not None:
+                    labels.append((where, load_label(self._project, ld)))
+            self._overlay += self._labels(labels, LOAD_TAG)
+            labels = []
+            for fx in fixtures:
+                if fx.faces:  # one word per fixture, on its first face
+                    where, _ = self._face_center_normal(fx.faces[:1])
+                    labels.append((where, fixture_label(fx)))
+            self._overlay += self._labels(labels, FIXTURE_TAG)
         self._repaint()
+
+    def preview_load(self, load: Load | None, label: str = "") -> None:
+        """A pale arrow for the load being set up in step 4 (None: nothing)."""
+        had = bool(self._preview)
+        for actor in self._preview:
+            self.plotter.remove_actor(actor)
+        self._preview.clear()
+        if load is not None and self._project is not None and self._meshes:
+            actors, where = self._load_arrow(load, opacity=PREVIEW_OPACITY)
+            self._preview += actors
+            if where is not None and label:
+                self._preview += self._labels([(where, label)], LOAD_TAG)
+        if had or self._preview:
+            self.plotter.render()
+
+    def _labels(self, items: list[tuple[np.ndarray, str]], colour: str) -> list:
+        """Text tags beside points of the model; returns their actors."""
+        items = [(where, text) for where, text in items if text]
+        if not items:
+            return []
+        actor = self.plotter.add_point_labels(
+            np.array([where for where, _ in items], dtype=float),
+            [text for _, text in items],
+            font_size=round(13 * theme.text_scale()),
+            text_color="white",
+            shape_color=colour,
+            shape_opacity=0.9,
+            margin=4,
+            show_points=False,
+            always_visible=True,
+            pickable=False,
+            reset_camera=False,
+        )
+        _label_font(actor)
+        return [actor]
 
     def _face_center_normal(self, refs: list[FaceRef]) -> tuple[np.ndarray, np.ndarray]:
         centers, normals, areas = [], [], []
@@ -737,37 +837,47 @@ class ModelViewer(QWidget):
         n = np.sum(normals, axis=0)
         return c, n / (np.linalg.norm(n) or 1.0)
 
-    def _draw_load_arrow(self, load: Load) -> None:
+    def _load_arrow(self, load: Load, opacity: float = 1.0) -> tuple[list, np.ndarray | None]:
+        """Draw a load: (its actors, the point its label belongs to or None)."""
         diag = max(bounding_diagonal(p.shape) for p in self._project.parts)
         length = 0.15 * diag
+        actors: list = []
+
+        def draw(mesh, **options) -> None:
+            actors.append(
+                self.plotter.add_mesh(
+                    mesh, color=LOAD_COLOR, opacity=opacity, pickable=False, **options
+                )
+            )
+
         if load.kind == LoadKind.GRAVITY:
-            center = np.mean([m.center for m in self._meshes.values()], axis=0)
+            # above the middle of what is there, clear of the model
+            boxes = np.array([m.bounds for m in self._meshes.values()])
+            lo, hi = boxes[:, ::2].min(axis=0), boxes[:, 1::2].max(axis=0)
+            center = 0.5 * (lo + hi)
             direction = np.asarray(load.vector, dtype=float)
+            norm = np.linalg.norm(direction)
+            if norm > 0:
+                reach = 0.5 * float(np.abs(direction / norm) @ (hi - lo))
+                center = center - direction / norm * (reach + 0.3 * length)
         elif load.kind == LoadKind.REMOTE and load.faces and load.point is not None:
             # the arrow at the point the force acts on, and a line to the faces
             face_center, _ = self._face_center_normal(load.faces)
             center = np.asarray(load.point, dtype=float)
             direction = np.asarray(load.vector, dtype=float)
-            link = pv.Line(face_center, center)
-            self._overlay.append(
-                self.plotter.add_mesh(link, color=LOAD_COLOR, line_width=2, pickable=False)
-            )
+            draw(pv.Line(face_center, center), line_width=2)
         elif load.kind == LoadKind.MOMENT and load.faces:
             # moment vector as a double-headed arrow (engineering convention)
             center, _ = self._face_center_normal(load.faces)
             direction = np.asarray(load.vector, dtype=float)
             norm = np.linalg.norm(direction)
             if norm == 0:
-                return
+                return actors, None
             direction = direction / norm
             for back in (0.0, 0.25):
-                tip = pv.Arrow(
-                    start=center + direction * length * back,
-                    direction=direction,
-                    scale=0.75 * length,
-                )
-                self._overlay.append(self.plotter.add_mesh(tip, color=LOAD_COLOR, pickable=False))
-            return
+                start = center + direction * length * back
+                draw(pv.Arrow(start=start, direction=direction, scale=0.75 * length))
+            return actors, center + direction * 1.05 * length
         elif load.kind in (LoadKind.FORCE, LoadKind.PRESSURE, LoadKind.BEARING) and load.faces:
             center, normal = self._face_center_normal(load.faces)
             if load.kind == LoadKind.PRESSURE:
@@ -780,29 +890,46 @@ class ModelViewer(QWidget):
             direction = np.asarray(load.vector, dtype=float) * np.sign(load.magnitude or 1)
             norm = np.linalg.norm(direction)
             if norm == 0:
-                return
+                return actors, None
             direction = direction / norm
-            line = pv.Line(center - direction * length, center + direction * length)
-            self._overlay.append(
-                self.plotter.add_mesh(line, color=LOAD_COLOR, line_width=3, pickable=False)
-            )
+            draw(pv.Line(center - direction * length, center + direction * length), line_width=3)
+        elif load.faces:  # heat conditions: no direction, only the label on the face
+            return actors, self._face_center_normal(load.faces[:1])[0]
         else:
-            return
+            return actors, None
         norm = np.linalg.norm(direction)
         if norm == 0:
-            return
+            return actors, None
         direction = direction / norm
-        arrow = pv.Arrow(start=center - direction * length, direction=direction, scale=length)
-        self._overlay.append(self.plotter.add_mesh(arrow, color=LOAD_COLOR, pickable=False))
+        draw(pv.Arrow(start=center - direction * length, direction=direction, scale=length))
+        return actors, center - direction * 1.05 * length
+
+    def _part_looks(self) -> tuple[set[int], set[int]]:
+        """(ids of the parts that are only a load, ids of the wooden parts)."""
+        if self._project is None:
+            return set(), set()
+        table = project_materials(self._project)
+        parts = self._project.parts
+        wood = {i for i, m in table.items() if m.category == "wood"}
+        wooden = {p.id for p in parts if p.material_id in wood}
+        return {p.id for p in parts if p.weight_only}, wooden
+
+    def update_looks(self) -> None:
+        """After an edit: the colours of the parts follow their material."""
+        if self._looks != self._part_looks():
+            self._repaint()
 
     def _repaint(self) -> None:
         selected = set(self._selection)
+        things, wooden = self._looks = self._part_looks()
         for part_id, mesh in self._meshes.items():
             rgb = mesh.cell_data["rgb"]
             base = PROBLEM_COLOR if part_id in self._problem_parts else None
             if base is None and part_id in self._part_selection:
                 base = SELECT_COLOR
-            rgb[:] = pv.Color(base or PART_COLORS[part_id % len(PART_COLORS)]).int_rgb
+            palette = WOOD_COLORS if part_id in wooden else PART_COLORS
+            own = THING_COLOR if part_id in things else palette[part_id % len(palette)]
+            rgb[:] = pv.Color(base or own).int_rgb
             face_id = mesh.cell_data["face_id"]
             support = {} if self._support_hidden else self._support
             layers = [
@@ -849,10 +976,13 @@ class ModelViewer(QWidget):
         symmetric: bool = False,
         clip: tuple | None = None,
         markers: bool = True,
+        riders: list = (),
     ):
         """clip: (normal, origin) keeps the half of the model on the normal's side and
         shows the interior values on the cut face (no deformation animation).
-        markers: label where the field is largest / smallest (field.extreme)."""
+        markers: label where the field is largest / smallest (field.extreme).
+        riders: [(part ids, (3,) displacement)] things standing on the model, shown see-through
+        and moved along with what they stand on."""
         self.clear_result(render=False)
         points = mesh.nodes + scale * displacement
         if clip is not None:
@@ -882,7 +1012,7 @@ class ModelViewer(QWidget):
             scalar_bar_args={
                 "title": field.title,
                 "vertical": True,
-                "position_x": 0.88,
+                "position_x": BAR_LEFT,
                 "position_y": 0.15,
                 "height": 0.7,
                 "fmt": "%.3g",
@@ -890,6 +1020,8 @@ class ModelViewer(QWidget):
             },
         )
         _use_korean_font(self.plotter.scalar_bars[field.title])
+        self._place_bar()
+        self._keep_in_view(mesh.nodes, points, 2 * mesh.nodes - points if symmetric else points)
         # undeformed outline for reference
         outline = (
             _surface_grid(mesh, mesh.nodes)
@@ -909,12 +1041,65 @@ class ModelViewer(QWidget):
             else:  # nodal values (the subdivided surface can overshoot them)
                 where, values = points[boundary], field.values[boundary]
             self._add_extremes(where, values, field)
+        self._riders = []
+        for ids, moved in riders if clip is None else ():
+            for part_id in ids:
+                if part_id not in self._meshes:
+                    continue
+                actor = self.plotter.add_mesh(
+                    self._meshes[part_id].copy(),
+                    color=THING_COLOR,
+                    opacity=0.45,
+                    pickable=False,
+                    reset_camera=False,
+                )
+                actor.SetPosition(*(scale * np.asarray(moved)))
+                self._riders.append((actor, scale * np.asarray(moved)))
+                self._result_extras.append(actor)
         self._apply_visibility()
         for actor in self._overlay:
             actor.SetVisibility(False)
         if self._animated and self._anim_surface is not None:
             self._anim_timer.start()
         self.plotter.render()
+
+    def _place_bar(self) -> None:
+        """The colour bar at the right edge, further in when its title needs the room: the
+        title is centred over it, and "Plastic strain (%)" ran out of the view."""
+        renderer = self.plotter.renderer
+        width = max(renderer.GetSize()[0], 1)
+        for title, bar in self.plotter.scalar_bars.items():
+            text = vtkTextActor()
+            text.SetInput(title)
+            text.GetTextProperty().ShallowCopy(bar.GetTitleTextProperty())
+            size = [0, 0]
+            text.GetSize(renderer, size)
+            half = (0.5 * size[0] + 8) / width
+            _, bottom = bar.GetPosition()
+            bar.SetPosition(max(min(BAR_LEFT, 1.0 - half - 0.5 * bar.GetWidth()), 0.0), bottom)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        if self._result_actor is not None:
+            QTimer.singleShot(0, self, self._place_bar)
+
+    def _in_view(self, points: np.ndarray) -> bool:
+        renderer = self.plotter.renderer
+        m = renderer.GetActiveCamera().GetCompositeProjectionTransformMatrix(
+            renderer.GetTiledAspectRatio(), -1.0, 1.0
+        )
+        m = np.array([[m.GetElement(i, j) for j in range(4)] for i in range(4)])
+        p = np.column_stack([points, np.ones(len(points))]) @ m.T
+        ahead = p[:, 3] > 0
+        return bool(ahead.all() and (np.abs(p[:, :2]) <= p[:, 3:]).all())
+
+    def _keep_in_view(self, shape: np.ndarray, *reached: np.ndarray) -> None:
+        """Step back when the (magnified) movement leaves a view that shows the whole
+        model. A view closer than that is the user's: it stays."""
+        if self._in_view(shape) and not all(self._in_view(p) for p in reached):
+            every = np.vstack([shape, *reached])
+            lo, hi = every.min(axis=0), every.max(axis=0)
+            self.plotter.renderer.ResetCamera(*np.column_stack([lo, hi]).ravel())
 
     def extremes(self, where: np.ndarray, values: np.ndarray, field: ResultField) -> list:
         """[(label, position, value)] of the marked ends of the field."""
@@ -939,8 +1124,11 @@ class ModelViewer(QWidget):
             [f"{label} {value:.4g} {field.unit}".rstrip() for label, _, value in marks],
             point_size=14,
             point_color=self._theme.viewer_text,
-            font_size=13,
-            shape_opacity=0.8,
+            font_size=round(14 * theme.text_scale()),
+            text_color="white",
+            shape_color=MARKER_TAG,
+            shape_opacity=0.9,
+            margin=4,
             always_visible=True,
             pickable=False,
         )
@@ -965,6 +1153,8 @@ class ModelViewer(QWidget):
             self._anim_timer.stop()
             if self._anim_surface is not None:
                 self._anim_surface.points = self._anim_base + self._anim_delta
+                for actor, moved in self._riders:
+                    actor.SetPosition(*moved)
                 self.plotter.render()
 
     def _anim_step(self) -> None:
@@ -976,6 +1166,8 @@ class ModelViewer(QWidget):
         else:
             factor = 0.5 * (1 - np.cos(self._anim_phase))
         self._anim_surface.points = self._anim_base + factor * self._anim_delta
+        for actor, moved in self._riders:
+            actor.SetPosition(*(factor * moved))
         self.plotter.render()
 
     def clear_result(self, render: bool = True) -> None:
@@ -988,6 +1180,7 @@ class ModelViewer(QWidget):
         for actor in self._result_extras:
             self.plotter.remove_actor(actor)
         self._result_extras.clear()
+        self._riders = []
         if self._probe_actor is not None:
             self.plotter.remove_actor(self._probe_actor)
             self._probe_actor = None
@@ -1017,11 +1210,15 @@ class ModelViewer(QWidget):
             [f"{value:.4g} {self._result_field.unit}"],
             point_size=12,
             point_color="#e8743b",
-            font_size=14,
-            shape_opacity=0.85,
+            font_size=round(14 * theme.text_scale()),
+            text_color="white",
+            shape_color=MARKER_TAG,
+            shape_opacity=0.9,
+            margin=4,
             always_visible=True,
             pickable=False,
         )
+        _label_font(self._probe_actor)
         self.probed.emit(f"{self._result_field.title}: {value:.4g} {self._result_field.unit}")
         self.plotter.render()
 
@@ -1318,6 +1515,7 @@ class ModelViewer(QWidget):
         return self._gizmo_centre is not None
 
     def _update_gizmo(self) -> None:
+        self._update_part_tools()
         part = None
         if (
             self._pick_mode == "part"
@@ -1331,8 +1529,6 @@ class ModelViewer(QWidget):
         if part is None:
             self._gizmo_centre = None
         else:
-            from kstruct.geometry.assembly import bounds
-
             lo, hi = bounds([part.shape])
             self._gizmo_centre = 0.5 * (lo + hi)
         for actor in self._gizmo.values():
@@ -1395,6 +1591,13 @@ class ModelViewer(QWidget):
         ren.DisplayToWorld()
         w = np.array(ren.GetWorldPoint())
         return w[:3] / w[3]
+
+    def _world_to_display(self, point) -> np.ndarray:
+        """(x, y) in display pixels."""
+        ren = self.plotter.renderer
+        ren.SetWorldPoint(*np.asarray(point, dtype=float), 1.0)
+        ren.WorldToDisplay()
+        return np.array(ren.GetDisplayPoint()[:2])
 
     def _ray(self, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:
         a = self._display_to_world(x, y, 0.0)
@@ -1483,8 +1686,14 @@ class ModelViewer(QWidget):
             normal = normal / np.linalg.norm(normal) if np.linalg.norm(normal) > 1e-9 else -d
         else:
             normal = np.array([0.0, 0.0, 1.0])
+        lo, hi = bounds([self._project.part(part_id).shape])
+        base = np.array([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), lo[2]])
         self._drag = {
             "part": part_id,
+            # its underside follows the cursor over what it can stand on: `reach` is where
+            # the middle of the underside shows, seen from the cursor (in pixels)
+            "base": base,
+            "reach": self._world_to_display(base) - np.array([x, y], dtype=float),
             "start": (x, y),
             "point": point,
             "normal": normal,
@@ -1532,6 +1741,8 @@ class ModelViewer(QWidget):
             delta = hit - p0
             if drag["vertical_only"]:
                 delta = np.array([0.0, 0.0, delta[2]])
+            elif self.landing and self._land(drag, x, y):
+                return
         snaps = []
         if self.snapping and drag.get("features") is not None:
             from kstruct.geometry.snap import snap
@@ -1547,10 +1758,78 @@ class ModelViewer(QWidget):
                 drag["body"], drag["obstacles"], drag["delta"], wanted, drag["gap"], drag["planes"]
             )
             drag["blocked"] = bool(np.linalg.norm(delta - wanted) > drag["gap"] * 10)
-        drag["delta"], drag["snaps"] = delta, snaps
+        drag["delta"], drag["snaps"], drag["on"] = delta, snaps, None
         for actor in self._actors.get(drag["part"], []):
             actor.SetPosition(*delta)
         self.plotter.render()
+
+    def _land(self, drag: dict, x: float, y: float) -> bool:
+        """The part is dragged over something it can stand on: show it there. False when
+        it is not (it then moves along at its height). A thing (a box, a person) also comes
+        down to the floor; a part of the structure stays up where it was."""
+        from kstruct.geometry.collide import intersects
+        from kstruct.geometry.landing import UP, land, sight
+        from kstruct.geometry.snap import snap
+
+        project = self._project
+        part = project.part(drag["part"])
+        a, d = self._ray(x + drag["reach"][0], y + drag["reach"][1])
+        seen = sight(a, d, drag["obstacles"])
+        moving, others = drag["body"], drag["obstacles"]
+        if seen is not None:
+            point, normal, k = seen
+            if normal[2] < UP:
+                return False  # the side of something: it stops there or goes behind
+            on = drag["other_parts"][k]
+        elif part.weight_only and project.floor is not None and d[2] < 0:
+            point, on = a + (project.floor.height - a[2]) / d[2] * d, None
+        else:
+            return False
+        # the grabbed point stays under the cursor, at the height it has up (or down) there
+        up = point[2] - drag["base"][2]
+        a, d = self._ray(x, y)
+        if abs(d[2]) > 1e-9:
+            grabbed = drag["point"]
+            at = a + (grabbed[2] + up - a[2]) / d[2] * d
+            point = drag["base"] + [at[0] - grabbed[0], at[1] - grabbed[1], up]
+        delta = land(moving, others, drag["base"], point, drag["gap"])
+        if delta is None:
+            return False
+        snaps = []
+        if self.snapping:  # in line with edges and holes, at the height it stands
+            level = [np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])]
+            nudged, snaps = snap(
+                drag["features"], drag["targets"], drag["planes"], delta, drag["tol"], level
+            )
+            here = moving.moved(nudged)
+            if any(intersects(here, b, drag["gap"]) for b in others):
+                snaps = []
+            else:
+                delta = nudged
+        drag["delta"], drag["snaps"], drag["on"] = delta, snaps, on
+        drag["blocked"] = False
+        for actor in self._actors.get(drag["part"], []):
+            actor.SetPosition(*delta)
+        self.plotter.render()
+        return True
+
+    def standing_point(self, x: float, y: float):
+        """What is under widget position (x, y) (Qt, logical pixels) to put something on:
+        (point, id of the part or None for the floor); None when there is nothing."""
+        from kstruct.geometry.landing import UP, sight
+
+        project = self._project
+        if project is None:
+            return None
+        ratio = self.plotter.devicePixelRatioF()
+        a, d = self._ray(x * ratio, (self.plotter.height() - y) * ratio)
+        parts = [p for p in project.parts if p.visible and p.id not in self._view_hidden]
+        seen = sight(a, d, [self._part_body(p) for p in parts])
+        if seen is not None and seen[1][2] >= UP:
+            return seen[0], parts[seen[2]].id
+        if project.floor is not None and d[2] < 0:
+            return a + (project.floor.height - a[2]) / d[2] * d, None
+        return None
 
     def _prepare_snap(self, drag: dict) -> None:
         from kstruct.geometry.snap import support_planes
@@ -1565,11 +1844,11 @@ class ModelViewer(QWidget):
         drag["targets"] = [self._part_features(p) for p in others]
         drag["planes"] = support_planes(project)
         drag["tol"] = SNAP_PX * self.world_per_pixel(drag["point"])
-        if self.collisions:
-            moving = self._part_body(project.part(drag["part"]))
-            drag["body"] = moving
-            drag["obstacles"] = [self._part_body(p) for p in others]
-            drag["gap"] = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
+        moving = self._part_body(project.part(drag["part"]))
+        drag["body"] = moving
+        drag["obstacles"] = [self._part_body(p) for p in others]
+        drag["other_parts"] = [p.id for p in others]
+        drag["gap"] = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
 
     def _part_body(self, part):
         from kstruct.geometry.collide import body
@@ -1601,7 +1880,10 @@ class ModelViewer(QWidget):
         delta = drag["delta"]
         if np.linalg.norm(delta) > 0:
             kinds = {s.kind for s in drag["snaps"]}
-            if drag["blocked"]:
+            if drag.get("on") is not None:
+                name = tr_data(self._project.part(drag["on"]).name)
+                self.notice.emit(tr("'{name}' 위에 올려놓았습니다.", name=name))
+            elif drag["blocked"]:
                 self.notice.emit(
                     tr("다른 부품이나 바닥·벽에 닿아 그 앞에서 멈췄습니다 (서로 겹칠 수 없음).")
                 )

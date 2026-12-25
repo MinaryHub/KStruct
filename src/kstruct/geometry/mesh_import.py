@@ -2,7 +2,8 @@
 
 The triangles are turned into a B-rep solid with shared vertices and edges (no sewing
 needed), then coplanar triangles are merged into single planar faces so the user can
-click a whole flat side. Curved regions stay faceted.
+click a whole flat side. Curved regions stay faceted. Separate bodies in one file
+become separate parts; a body inside another is a cavity of it.
 """
 
 from __future__ import annotations
@@ -11,14 +12,12 @@ from pathlib import Path
 
 import numpy as np
 from OCP.BRep import BRep_Builder
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeSolid,
 )
-from OCP.gp import gp_Pnt
-from OCP.ShapeFix import ShapeFix_Solid
+from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopoDS import TopoDS, TopoDS_Shape, TopoDS_Shell, TopoDS_Vertex, TopoDS_Wire
 
@@ -28,8 +27,12 @@ from kstruct.model import Part, Project
 
 MESH_SUFFIXES = {".stl", ".obj", ".gltf", ".glb", ".3mf", ".fbx", ".ply", ".off"}
 MAX_TRIANGLES = 40_000
-# formats whose coordinates are metres by specification
+# formats whose coordinates are metres, with Y up, by specification
 _METRE_FORMATS = {".gltf", ".glb"}
+# formats that do not say their unit
+UNITLESS_FORMATS = {".stl", ".obj", ".ply", ".off"}
+# millimetres are assumed for those; a model smaller or larger than this is suspicious
+ORDINARY_SIZE = (1.0, 20_000.0)
 
 
 def _read_triangles(path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
@@ -41,6 +44,8 @@ def _read_triangles(path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
             return [(m.name, m.vertices, m.triangles) for m in read_fbx(path)]
         except FbxError as e:
             raise GeometryImportError(str(e)) from e
+        except OSError as e:
+            raise GeometryImportError(tr("파일을 읽을 수 없습니다: {name}", name=path.name)) from e
 
     if suffix == ".obj":
         from kstruct.geometry.obj import ObjError, read_obj
@@ -256,7 +261,11 @@ def _contains(shell, point: np.ndarray) -> bool:
     return abs(2 * np.arctan2(det, div).sum()) > 2 * np.pi
 
 
-def mesh_to_solid(vertices: np.ndarray, triangles: np.ndarray) -> TopoDS_Shape:
+def mesh_to_solid(
+    vertices: np.ndarray, triangles: np.ndarray, cavities: list[np.ndarray] = ()
+) -> TopoDS_Shape:
+    """A solid from a closed triangle surface wound outward, with `cavities` (closed
+    surfaces inside it, triangles over the same vertices, wound outward too)."""
     builder = BRep_Builder()
     vtx = [_vertex(builder, p) for p in vertices]
     edges: dict[tuple[int, int], object] = {}
@@ -268,20 +277,30 @@ def mesh_to_solid(vertices: np.ndarray, triangles: np.ndarray) -> TopoDS_Shape:
         e = edges[key]
         return e if a == key[0] else TopoDS.Edge(e.Reversed())
 
-    shell = TopoDS_Shell()
-    builder.MakeShell(shell)
-    for a, b, c in triangles:
-        wire = TopoDS_Wire()
-        builder.MakeWire(wire)
-        for e in (edge(a, b), edge(b, c), edge(c, a)):
-            builder.Add(wire, e)
-        face = BRepBuilderAPI_MakeFace(wire, True)
-        if face.IsDone():
-            builder.Add(shell, face.Face())
-    solid = BRepBuilderAPI_MakeSolid(shell).Solid()
-    fix = ShapeFix_Solid(solid)
-    fix.Perform()
-    unify = ShapeUpgrade_UnifySameDomain(fix.Solid(), True, True, False)
+    def shell_of(faces: np.ndarray) -> TopoDS_Shell:
+        shell = TopoDS_Shell()
+        builder.MakeShell(shell)
+        corners = vertices[faces]
+        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        for (a, b, c), normal in zip(faces, normals, strict=True):
+            wire = TopoDS_Wire()
+            builder.MakeWire(wire)
+            for e in (edge(a, b), edge(b, c), edge(c, a)):
+                builder.Add(wire, e)
+            wire.Closed(True)
+            # the plane is known: letting OCC search for it, and repair the finished
+            # solid, took four times as long
+            plane = gp_Pln(gp_Pnt(*map(float, vertices[a])), gp_Dir(*map(float, normal)))
+            face = BRepBuilderAPI_MakeFace(plane, wire, True)
+            if face.IsDone():
+                builder.Add(shell, face.Face())
+        shell.Closed(True)
+        return shell
+
+    make = BRepBuilderAPI_MakeSolid(shell_of(np.asarray(triangles)))
+    for cavity in cavities:
+        make.Add(shell_of(np.asarray(cavity)[:, ::-1]))  # facing into the hollow
+    unify = ShapeUpgrade_UnifySameDomain(make.Solid(), True, True, False)
     unify.Build()
     return unify.Shape()
 
@@ -292,14 +311,29 @@ def _vertex(builder: BRep_Builder, p: np.ndarray) -> TopoDS_Vertex:
     return v
 
 
-def load_mesh(path: str | Path) -> Project:
+def suspicious_size(project: Project) -> float | None:
+    """The largest dimension (mm) of a model from a format without units when it is
+    hardly in millimetres (a part of 0.02 mm was drawn in metres), else None."""
+    from kstruct.geometry.assembly import bounds
+
+    path = project.source_path
+    if path is None or Path(path).suffix.lower() not in UNITLESS_FORMATS or not project.parts:
+        return None
+    lo, hi = bounds([p.shape for p in project.parts])
+    size = float(np.max(hi - lo))
+    return None if ORDINARY_SIZE[0] <= size <= ORDINARY_SIZE[1] else size
+
+
+def load_mesh(path: str | Path, scale: float = 1.0) -> Project:
+    """The parts of a mesh file; `scale` multiplies its coordinates (many formats do not
+    say their unit)."""
     path = Path(path)
     if path.suffix.lower() not in MESH_SUFFIXES:
         raise GeometryImportError(tr("지원하지 않는 파일 형식입니다: {suffix}", suffix=path.suffix))
     project = Project(source_path=path)
     bodies = []
     for name, vertices, triangles in _read_triangles(path):
-        found = _bodies(_clean(vertices, triangles))
+        found = _bodies(_clean(np.asarray(vertices, dtype=float) * scale, triangles))
         name = name or path.stem
         for k, (outer, cavities) in enumerate(found):
             bodies.append((name if len(found) == 1 else f"{name} - {k + 1}", outer, cavities))
@@ -324,9 +358,11 @@ def load_mesh(path: str | Path) -> Project:
                     name=name,
                 )
             )
-        shape = mesh_to_solid(mesh.vertices, mesh.faces)
-        for cavity in cavities:
-            shape = BRepAlgoAPI_Cut(shape, mesh_to_solid(cavity.vertices, cavity.faces)).Shape()
+        shells = [mesh, *cavities]
+        start = np.cumsum([0] + [len(s.vertices) for s in shells])
+        surfaces = [np.asarray(s.faces) + k for s, k in zip(shells, start[:-1], strict=True)]
+        points = np.concatenate([np.asarray(s.vertices) for s in shells])
+        shape = mesh_to_solid(points, surfaces[0], surfaces[1:])
         project.parts.append(Part(id=i, name=name, shape=shape))
     if not project.parts:
         raise GeometryImportError(tr("파일에 형상이 없습니다."))

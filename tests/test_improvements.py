@@ -221,7 +221,9 @@ def test_hotspot_verdict_is_mesh_independent():
     assert fine.max_stress > coarse.max_stress  # the singular peak keeps rising
     assert fine.hotspot_fos == pytest.approx(coarse.hotspot_fos, rel=0.08)
     assert coarse.verdict == fine.verdict == Verdict.OK
-    assert summaries[0].headline.startswith("✅") and "특이점 제외" in summaries[0].headline
+    # the headline has one number, the one the verdict is based on
+    fos = int(coarse.hotspot_fos * 100) / 100
+    assert summaries[0].headline == f"✅ 안전 — 안전율 {fos:.2f} (권장 1.5 이상)"
     assert any("응력 특이점" in n for n in summaries[0].notes)
 
 
@@ -290,9 +292,9 @@ def test_describe_load_covers_every_kind():
             project, Load(LoadKind.CONVECTION, face, magnitude=10.0, ambient=25.0)
         ),
     }
-    assert texts[LoadKind.FORCE].startswith("힘 10.0 N")
+    assert texts[LoadKind.FORCE].startswith("힘 10 N")
     assert texts[LoadKind.PRESSURE].startswith("압력 2 MPa")
-    assert texts[LoadKind.GRAVITY] == "자중 1 g"
+    assert texts[LoadKind.GRAVITY].startswith("자중 1 g")
     assert texts[LoadKind.TEMPERATURE].startswith("온도 변화 +30.0 °C")
     assert texts[LoadKind.FACE_TEMPERATURE].startswith("고정 온도 80.0 °C")
     assert texts[LoadKind.HEAT_FLOW].startswith("열 입력 5 W")

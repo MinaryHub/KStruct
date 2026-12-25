@@ -27,7 +27,7 @@ import numpy as np
 
 from kstruct.fem.assembly import SolverError, make_solver, rigid_body_modes
 from kstruct.fem.mesh import FEMesh
-from kstruct.fem.modal import RIGID_HZ, eigenmodes, modal_system
+from kstruct.fem.modal import eigenmodes, modal_system, rigid_modes
 from kstruct.fem.static import StaticResult, StressRecovery, _load_vector
 from kstruct.i18n import tr
 from kstruct.model import LoadKind, Material, Project
@@ -170,6 +170,9 @@ def solve_harmonic(
     progress: Progress | None = None,
 ) -> StaticResult:
     """The worst state over the sweep; the whole response is in `result.harmonic`."""
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     from kstruct.fem.floor import touches_floor
 
@@ -184,7 +187,12 @@ def solve_harmonic(
     shaking = [ld for ld in project.loads if ld.kind != LoadKind.GRAVITY]
     f = _load_vector(project, mesh, materials, shaking)
     if not np.any(f):
-        raise SolverError(tr("진동시킬 하중이 없습니다. 4단계에서 하중을 넣어 주세요."))
+        raise SolverError(
+            tr(
+                "진동시킬 하중이 없습니다. 4단계에서 흔들리는 하중을 넣어 주세요(자중은 일정한 "
+                "힘이라 흔들지 않습니다)."
+            )
+        )
 
     report(0.15, tr("정적 변형 계산 중"))
     T = system.T
@@ -200,7 +208,7 @@ def solve_harmonic(
     while True:
         omega2, phi = eigenmodes(system, mesh, k)
         natural = np.sqrt(np.clip(omega2, 0, None)) / (2 * np.pi)
-        if np.any(natural <= RIGID_HZ):
+        if np.any(rigid_modes(system, mesh, omega2, phi)):
             raise SolverError("unstable")
         top = f_hi if f_hi > 0 else AUTO_MARGIN * natural[min(project.n_modes, len(natural)) - 1]
         if natural[-1] >= MODE_MARGIN * top or k >= MAX_MODES or len(natural) < k:

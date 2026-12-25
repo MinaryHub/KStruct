@@ -1,6 +1,7 @@
 """Number box that also takes arithmetic and units: "10 kN" into a box in N, "2 in" into
 one in mm, "=1500*9.81" anywhere (kstruct/unitparse.py). Anything it cannot read, a unit
-of another kind or a number out of range leaves the previous value, and says so.
+of another kind or a number out of range leaves the value from before the editing, and
+says so.
 
 The box keeps the exact value and only shows a rounded one: a QDoubleSpinBox reads its own
 text back whenever the editing ends, so that "4 kPa" in a box in MPa became 0.00, and a
@@ -33,7 +34,12 @@ class UnitSpinBox(QDoubleSpinBox):
         super().__init__(parent)
         super().setDecimals(EXACT_DECIMALS)
         self._unit: str | None = None  # None: the unit is the suffix
-        self._difference = False
+        self.difference = False  # the box holds a temperature change (18 °F = 10 °C)
+        # the box follows every key typed, so "10 parsec" passes through 10: what cannot
+        # be read must return to the value from before, not to the digits typed so far
+        self._kept = QDoubleSpinBox.value(self)
+        self._exact: tuple[float, float] | None = None  # see show_exact
+        self.editingFinished.connect(self._keep)
         # the same digits on every PC ("1.5", never "1,5" as a German Windows writes it)
         self.setLocale(QLocale.c())
         self.setToolTip(tr("단위나 수식도 입력할 수 있습니다 (예: 10 kN, 2 in, =1500*9.81)"))
@@ -42,8 +48,43 @@ class UnitSpinBox(QDoubleSpinBox):
         """The unit of the number. `shown=False` when it stands beside the box (a combo
         box); `difference` for a temperature change, which converts without the offset."""
         self._unit = unit
-        self._difference = difference
+        self.difference = difference
         self.setSuffix(f" {unit}" if shown and unit else "")
+
+    def show_exact(self, value: float, q=None) -> None:
+        """Show an internal value (as `units.Quantity` q) and remember it: a height of
+        3.175 mm must not become 3.1749999 because the friction beside it changed."""
+        self.setValue(q.show(value) if q is not None else value)
+        self._exact = (float(value), QDoubleSpinBox.value(self))
+
+    def exact(self, q=None) -> float:
+        """The internal value: the remembered one while the box still shows it."""
+        shown = self.value()
+        if self._exact is not None and shown == self._exact[1]:
+            return self._exact[0]
+        return q.parse(shown) if q is not None else shown
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        self._kept = QDoubleSpinBox.value(self)
+        super().focusInEvent(event)
+
+    def interpretText(self) -> None:  # noqa: N802 (Qt override)
+        super().interpretText()
+        self._keep()
+
+    def _keep(self) -> None:
+        self._kept = self.value()
+
+    def value(self) -> float:
+        """The value; the one from before the editing while what is typed is no value."""
+        return QDoubleSpinBox.value(self) if self._acceptable() else self._kept
+
+    def _acceptable(self) -> bool:
+        try:
+            value = self._read(self.lineEdit().text())
+        except ValueError:
+            return False
+        return self.minimum() <= value <= self.maximum()
 
     def unit(self) -> str:
         return self.suffix().strip() if self._unit is None else self._unit
@@ -86,6 +127,8 @@ class UnitSpinBox(QDoubleSpinBox):
         if self.hasFocus() and same(value, self.value()):
             return
         super().setValue(value)
+        self._exact = None
+        self._kept = QDoubleSpinBox.value(self)
 
     def _body(self, text: str) -> str:
         prefix, suffix = self.prefix(), self.suffix()
@@ -99,9 +142,10 @@ class UnitSpinBox(QDoubleSpinBox):
         special = self.specialValueText()
         if special and text.strip() == special:
             return self.minimum()
-        if self._body(text) == self.textFromValue(self.value()):
-            return self.value()  # not typed over: the exact value, not the rounded text
-        return parse(self._body(text), self.unit(), self._difference)
+        value = QDoubleSpinBox.value(self)
+        if self._body(text) == self.textFromValue(value):
+            return value  # not typed over: the exact value, not the rounded text
+        return parse(self._body(text), self.unit(), self.difference)
 
     def validate(self, text: str, pos: int):  # noqa: D102 (Qt override)
         try:
@@ -116,7 +160,7 @@ class UnitSpinBox(QDoubleSpinBox):
         try:
             return self._read(text)
         except ValueError:
-            return self.value()
+            return self._kept
 
     def rejection(self, text: str) -> str | None:
         """Why what was typed is not taken over, or None when it is."""
@@ -137,6 +181,9 @@ class UnitSpinBox(QDoubleSpinBox):
 
     def fixup(self, text: str) -> str:  # noqa: D102 (Qt override: editing ended on this)
         reason = self.rejection(text)
-        if reason is not None and self.isVisible():
+        if reason is None:
+            return super().fixup(text)
+        if self.isVisible():
             QToolTip.showText(self.mapToGlobal(QPoint(0, self.height())), reason, self)
-        return super().fixup(text)
+        # (Qt itself would go back to the digits typed so far: 5 after "5 kN" in a box in mm)
+        return f"{self.prefix()}{self.textFromValue(self._kept)}{self.suffix()}"

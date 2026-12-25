@@ -498,7 +498,9 @@ def solve_nonlinear(
         bolt_stiffness_and_preload,
         build_bolts,
         evaluate,
+        thermal_pulls,
     )
+    from kstruct.fem.carried import analysis_project
     from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact, soften
     from kstruct.fem.static import (
         NO_EXPANSION,
@@ -509,6 +511,7 @@ def solve_nonlinear(
     )
     from kstruct.fem.thermal import has_thermal_loads, solve_thermal
 
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     reason = unsupported(project)
     if reason:
@@ -578,6 +581,9 @@ def solve_nonlinear(
     )
     space = _Space(c, mesh, K0.diagonal(), K_bolts, contacts, stab)
     preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
+    warm_pulls = thermal_pulls(connectors, dT)  # the bolts expand as well, with the load
+    if np.any(warm_pulls):
+        f_mech = f_mech + bolt_stiffness_and_preload(connectors, n_dof, warm_pulls)[1]
     if preload.any():
         joined = {
             frozenset((x.faces_a[0].part_id, x.faces_b[0].part_id)) for x in project.connections
@@ -803,7 +809,7 @@ def solve_nonlinear(
     report(0.88, tr("응력 계산 중"))
     loaded_u = u.copy()
     contact_state = contacts.stats() if contacts is not None else []
-    bolt_results = evaluate(connectors, loaded_u, pulls) if connectors else []
+    bolt_results = evaluate(connectors, loaded_u, pulls + lam * warm_pulls) if connectors else []
     points = _cauchy(stress_points, el, mesh, u) if large else stress_points.copy()
     # in elements that yielded the stress is capped by the flow stress: a linear
     # extrapolation to the corners overshoots it (676 MPa shown for a 360 MPa material),

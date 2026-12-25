@@ -38,13 +38,48 @@ def test_nothing_to_say_when_the_margin_is_right():
     assert summary.parts[0].verdict.name == "OK" and summary.advice == []
 
 
-def test_generous_bracket_gets_fillet_and_thinner_wall():
+def test_generous_bracket_gets_a_thinner_wall_only():
+    """A part that is strong enough is not told to strengthen its corners as well."""
     _, summary = _run(_bracket(200.0))
-    fillet, thinner = summary.advice
-    assert "필렛 없는 오목 모서리" in fillet
+    (thinner,) = summary.advice
     p = summary.parts[0]
     t = 8.0 * math.sqrt(p.target / p.governing_fos)  # bending: σ ∝ 1/t²
-    assert "두께 8 mm" in thinner and f"{t:.3g} mm" in thinner
+    assert "벽(8 mm)" in thinner and f"{t:.3g} mm" in thinner
+
+
+def test_next_to_no_load_gets_no_thickness():
+    """At the cap the safety factor is not known, so no thickness follows from it."""
+    _, summary = _run(_bracket(1.0))
+    (line,) = summary.advice
+    assert "하중을 빠뜨리지 않았는지" in line and "mm" not in line
+
+
+def test_load_factor_covers_every_part():
+    """Two bars side by side, the brittle one with the larger recommended value: the load
+    has to come down for the part that is furthest below its own."""
+    steel, iron = _box(0, 0, 0, 100, 10, 10), _box(0, 50, 0, 100, 10, 10)
+    project = Project(parts=[Part(0, "강철", steel, "s235"), Part(1, "주철", iron, "fc250")])
+    project.fixtures = [
+        Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(steel, (0, 5, 5)))]),
+        Fixture(FixtureKind.FIXED, [FaceRef(1, face_at(iron, (0, 55, 5)))]),
+    ]
+    ends = [FaceRef(0, face_at(steel, (100, 5, 5)))], [FaceRef(1, face_at(iron, (100, 55, 5)))]
+
+    def loads(k):
+        return [
+            Load(LoadKind.FORCE, ends[0], vector=(0, 0, -500.0 * k)),
+            Load(LoadKind.FORCE, ends[1], vector=(0, 0, -300.0 * k)),
+        ]
+
+    project.loads = loads(1.0)
+    _, summary = _run(project)
+    k = min(p.governing_fos / p.target for p in summary.parts)
+    line = next(a for a in summary.advice if "하중을 지금의" in a)
+    shown = float(line.split("지금의 ")[1].split("배")[0])
+    assert 0 <= k - shown < 0.01
+    project.loads = loads(shown)
+    _, scaled = _run(project)
+    assert scaled.verdict.name == "OK"
 
 
 def test_plate_with_a_hole_in_tension():
@@ -79,8 +114,8 @@ def test_thin_cantilever_gets_a_thickness_range_and_materials():
     r = p.target / p.governing_fos
     assert r > 1
     load, thickness, material = summary.advice
-    assert "두께는 4 mm" in thickness
-    assert f"×{math.sqrt(r):.2f}" in thickness and f"×{r:.2f}" in thickness
+    assert "벽(4 mm)" in thickness
+    assert f"{4 * math.sqrt(r):.3g} mm" in thickness and f"{4 * r:.3g} mm" in thickness
     # stronger steels with the same Poisson's ratio: an exact swap, named
     assert "후보:" in material
 
@@ -136,7 +171,7 @@ def test_load_factor_covers_every_part_and_the_repeated_load():
 
 def test_candidate_for_a_crushed_brittle_part_is_strong_enough_both_ways():
     """Grey iron squeezed: judged by its compressive strength, and so is what replaces it."""
-    from kstruct.report.advice import _capacity
+    from kstruct.report.advice import _strength
 
     shape = _box(0, 0, 0, 20, 20, 20)
     project = Project(parts=[Part(0, "블록", shape, "fc250")])
@@ -147,9 +182,9 @@ def test_candidate_for_a_crushed_brittle_part_is_strong_enough_both_ways():
     _, summary = _run(project, "coarse")
     (part,) = summary.parts
     assert part.crushing and part.governing_fos == pytest.approx(840 / 500, rel=1e-6)
-    assert "압축강도" in summary.advice[-1]
+    assert "압축 강도" in summary.advice[-1]
     for m in standards.materials().values():
-        if not m.ductile and _capacity(m, True) < part.target * 500:
+        if not m.ductile and _strength(m, True) < part.target * 500:
             assert m.name not in summary.advice[-1]
 
 
@@ -170,7 +205,7 @@ def test_a_wall_is_not_thinned_below_what_the_repeated_load_needs():
     part = summary.parts[0]
     (thinner,) = [line for line in summary.advice if "줄여도" in line]
     t = 4.0 * math.sqrt(part.target / part.fatigue_fos)
-    assert "피로 안전율" in thinner and f"{t:.3g} mm" in thinner
+    assert f"{t:.3g} mm" in thinner
 
 
 def test_a_swap_that_changes_the_stresses_is_not_called_missing():

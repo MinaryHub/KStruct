@@ -5,6 +5,10 @@ elastic stress of a linear model grows without bound as the mesh is refined. Rep
 the raw peak there makes the verdict depend on the mesh. This module marks those nodes
 and a small geometric zone around them, so the summary can also report a "hot-spot"
 value taken just outside the zone (as weld/notch assessment methods do).
+
+Two parts bonded together make the same corner as one piece of that shape: the edge of the
+joint counts when the other part goes on past it (a rib standing on a plate), not where
+both end flush.
 """
 
 from __future__ import annotations
@@ -19,10 +23,11 @@ from kstruct.fem.mesh import FEMesh
 from kstruct.i18n import N_
 from kstruct.model import Project
 
-NONE, FIXTURE_EDGE, CONCAVE_EDGE = 0, 1, 2
+NONE, FIXTURE_EDGE, CONCAVE_EDGE, JOINT_EDGE = 0, 1, 2, 3
 KIND_NAMES = {
     FIXTURE_EDGE: N_("완전 고정면 가장자리"),
     CONCAVE_EDGE: N_("오목 모서리(필렛 없음)"),
+    JOINT_EDGE: N_("접합부 가장자리(용접 살 없음)"),
 }
 MIN_BEND = np.cos(np.radians(15.0))  # faces meeting at less than 15° are smooth, not a corner
 ZONE_FRACTION = 0.03  # exclusion radius as a fraction of the part's bounding diagonal
@@ -59,6 +64,7 @@ class Singularities:
 def find_singularities(project: Project, mesh: FEMesh) -> Singularities:
     kind = np.zeros(mesh.n_nodes, dtype=int)
     _mark_concave_edges(mesh, kind)
+    _mark_joint_edges(project, mesh, kind)
     _mark_fixture_edges(project, mesh, kind)
     radius = {}
     for part in project.parts:
@@ -113,6 +119,65 @@ def _mark_concave_edges(mesh: FEMesh, kind: np.ndarray) -> None:
         kind[nodes] = CONCAVE_EDGE
 
 
+def _distance(points: np.ndarray, corners: np.ndarray) -> np.ndarray:
+    """(P,) distance of each point to the nearest of the flat triangles (T, 3, 3)."""
+    from kstruct.fem.constraints import _project_to_triangles
+
+    k = min(12, len(corners))
+    _, near = cKDTree(corners.mean(axis=1)).query(points, k=k)
+    A, B, C = (corners[near.reshape(-1), i] for i in range(3))
+    *_, dist = _project_to_triangles(np.repeat(points, k, axis=0), A, B, C)
+    return dist.reshape(-1, k).min(axis=1)
+
+
+def _mark_joint_edges(project: Project, mesh: FEMesh, kind: np.ndarray) -> None:
+    from kstruct.model import ConnectionKind
+
+    joints = [c for c in project.connections if c.kind == ConnectionKind.BONDED]
+    if not joints:
+        return
+    X = mesh.nodes
+    _, normals, _ = tet10.tri6_load_weights(X[mesh.tris])
+    for joint in joints:
+        for ours, theirs in ((joint.faces_a, joint.faces_b), (joint.faces_b, joint.faces_a)):
+            part, other = ours[0].part_id, theirs[0].part_id
+            face = np.zeros(len(mesh.tris), dtype=bool)
+            face[mesh.face_tris(ours)] = True
+            around = np.flatnonzero((mesh.tri_part == part) & ~face)
+            opposite = np.flatnonzero(mesh.tri_part == other)
+            face = np.flatnonzero(face)
+            if len(face) == 0 or len(around) == 0 or len(opposite) == 0:
+                continue
+            # nodes on the rim of our face, with the mean normals of the face and of the
+            # faces beside it: together they tell which way is "past the edge"
+            up = np.zeros((mesh.n_nodes, 3))
+            side = np.zeros((mesh.n_nodes, 3))
+            np.add.at(up, mesh.tris[face].ravel(), np.repeat(normals[face], 6, axis=0))
+            np.add.at(side, mesh.tris[around].ravel(), np.repeat(normals[around], 6, axis=0))
+            rim = np.intersect1d(mesh.tris[face], mesh.tris[around])
+            n = up[rim] / np.maximum(np.linalg.norm(up[rim], axis=1, keepdims=True), 1e-300)
+            out = side[rim] / np.maximum(np.linalg.norm(side[rim], axis=1, keepdims=True), 1e-300)
+            out = out - np.einsum("ij,ij->i", out, n)[:, None] * n
+            length = np.linalg.norm(out, axis=1)
+            keep = length > 0.25  # the neighbour bends away (not a smooth continuation)
+            rim, out = rim[keep], out[keep] / length[keep, None]
+            if len(rim) == 0:
+                continue
+            corners = X[mesh.tris[opposite, :3]]
+            edge = float(np.linalg.norm(corners[:, 1] - corners[:, 0], axis=1).mean())
+            step = 0.1 * edge
+            corner = (_distance(X[rim], corners) < 0.05 * edge) & (
+                _distance(X[rim] + step * out, corners) < 0.3 * step
+            )
+            if not corner.any():
+                continue
+            rim = rim[corner]
+            nodes = np.unique(mesh.tris[opposite])
+            _, nearest = cKDTree(X[nodes]).query(X[rim])
+            for marked in (rim, nodes[nearest]):
+                kind[marked] = np.where(kind[marked] == NONE, JOINT_EDGE, kind[marked])
+
+
 def _tri6_normal(X: np.ndarray, L: tuple[float, float, float]) -> np.ndarray:
     """Unit normals of quadratic triangles X (S, 6, 3) at barycentric point L (same side
     as the flat normal (B - A) x (C - A)). Midside nodes 3..5 sit on edges (1,2) (0,2) (0,1)."""
@@ -126,7 +191,12 @@ def _tri6_normal(X: np.ndarray, L: tuple[float, float, float]) -> np.ndarray:
 def _mark_fixture_edges(project: Project, mesh: FEMesh, kind: np.ndarray) -> None:
     from kstruct.model import FixtureKind
 
-    refs = [r for fx in project.fixtures if fx.kind == FixtureKind.FIXED for r in fx.faces]
+    def clamps(fx) -> bool:
+        if fx.kind == FixtureKind.DISPLACEMENT:  # all three directions given: as rigid
+            return fx.displacement is not None and all(v is not None for v in fx.displacement)
+        return fx.kind == FixtureKind.FIXED
+
+    refs = [r for fx in project.fixtures if clamps(fx) for r in fx.faces]
     on_fixture = np.zeros(len(mesh.tris), dtype=bool)
     if refs:
         on_fixture[mesh.face_tris(refs)] = True

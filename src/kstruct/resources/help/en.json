@@ -26,7 +26,7 @@
   "step.open": {
     "title": "Step 1: Open and assemble",
     "short": "Loads the 3D files of the parts and, with several parts, assembles them as in reality.",
-    "detail": "Opens the part files made in a CAD program.<br><br><b>CAD formats (recommended)</b>: STEP (.step, .stp), IGES (.iges, .igs)<br><b>Mesh formats</b>: STL, OBJ, FBX, glTF (.gltf, .glb), 3MF<br><br>Save SolidWorks, Inventor or CATIA files as STEP in that program first.<br><br><b>An assembled model</b>: save the assembly as STEP and open it: every part comes in at its place, and touching faces are 'bonded' automatically.<br><b>Assembling part by part</b>: open a part file, then drop more files onto the 3D view or use 'Add part…', and drag the parts into place in the 3D view. Near another part, the floor or a wall the faces meet flush and holes line up (snap). Without a CAD file, 'Basic shape…' puts in a box, round bar or pipe. Choose each part's material in step 2.<br><br>A new model stands on a <b>floor</b> at its lowest point and is loaded by its <b>own weight (mass × gravity)</b>. Parts on the floor need no fixture: the floor carries them. You can also put up <b>walls</b> to lean parts on or fasten them to.",
+    "detail": "<b>Building with real things</b>: take stock such as square tube or boards off the shelf ('Take something out'), and put legs under a board with 'Add legs'. Drag people, boxes or machines onto it and press 'Simulate now'.<br><br><b>CAD files</b>: open the part files made in a CAD program.<br><br><b>CAD formats (recommended)</b>: STEP (.step, .stp), IGES (.iges, .igs)<br><b>Mesh formats</b>: STL, OBJ, FBX, glTF (.gltf, .glb), 3MF<br><br>Save SolidWorks, Inventor or CATIA files as STEP in that program first.<br><br><b>An assembled model</b>: save the assembly as STEP and open it: every part comes in at its place, and touching faces are 'bonded' automatically.<br><b>Assembling part by part</b>: open a part file, then drop more files onto the 3D view or use 'Add part…', and drag the parts into place in the 3D view. Near another part, the floor or a wall the faces meet flush and holes line up (snap). Without a CAD file, 'Basic shape…' puts in a box, round bar or pipe. Choose each part's material in step 2.<br><br>A new model stands on a <b>floor</b> at its lowest point and is loaded by its <b>own weight (mass × gravity)</b>. Parts on the floor need no fixture: the floor carries them. You can also put up <b>walls</b> to lean parts on or fasten them to.",
     "related": [
       "file.export_step",
       "file.mesh_formats",
@@ -97,7 +97,7 @@
   "step.fixture": {
     "title": "Step 3: Supports",
     "short": "Specifies where the part is held in place.",
-    "detail": "Click the faces that are actually bolted, welded or resting on the floor so they cannot move, choose a support type, and press 'Support selected faces'.<br><br>Without any support, the part floats in the air and cannot be analyzed. Supported faces are shown in green (fixed), teal (sliding) and purple (pin).",
+    "detail": "Click the faces that are actually bolted, welded or resting on the floor so they cannot move, choose a support type, and press 'Fix selected faces'.<br><br>A part that rests on the floor or leans on a wall needs no support here: the floor and the walls carry it, and whether it lifts off or slides is calculated too. A part that touches neither and has no support floats in the air and cannot be analyzed. Supported faces are shown in green (fixed), teal (sliding) and purple (pin).",
     "related": [
       "fixture.fixed",
       "fixture.roller",
@@ -164,7 +164,7 @@
   "step.mesh": {
     "title": "Step 5: Mesh",
     "short": "Divides the part into small pieces for the calculation.",
-    "detail": "The computer calculates by dividing the part into many small tetrahedral pieces (elements). Smaller pieces are more accurate but take longer to compute.<br><br>Usually you can just keep 'Medium'. If you skip this step, the mesh is created automatically in step 6.",
+    "detail": "The computer calculates by dividing the part into many small tetrahedral pieces (elements). Smaller pieces are more accurate but take longer to compute.<br><br>Usually you can just keep 'Normal'. If you skip this step, the mesh is created automatically in step 6.",
     "related": [
       "mesh.quality"
     ]
@@ -172,12 +172,12 @@
   "mesh.quality": {
     "title": "Mesh quality",
     "short": "Sets the size of the pieces. Finer is more accurate but slower.",
-    "detail": "<b>Coarse</b>: for a quick look at the overall behavior.<br><b>Medium</b>: recommended in most cases.<br><b>Fine</b>: when the results go into a report, or when there are small holes or fillets.<br><b>Very fine</b>: to see small areas of concentrated stress accurately. Calculation time increases greatly.<br><br><b>How to check</b>: solve once with 'Medium' and once with 'Fine'; if the maximum stress differs by 10% or more, a finer mesh is needed.<br><br>Each grade also sets the number of elements through the thickness of thin walls: Coarse 1, Medium 2, Fine 3, Very fine 4 or more.<br><br>Models with contact or bolt preload take much longer at the same grade because the calculation is repeated many times (bolt example: Coarse 20 seconds, Medium 3 minutes). Check the overall behavior with 'Coarse' first, then raise the grade."
+    "detail": "<b>Coarse</b>: for a quick look at the overall behavior.<br><b>Medium</b>: recommended in most cases.<br><b>Fine</b>: when the results go into a report, or when there are small holes or fillets.<br><b>Very fine</b>: to see small areas of concentrated stress accurately. Calculation time increases greatly.<br><br><b>How to check</b>: solve once with 'Normal' and once with 'Fine'; if the maximum stress differs by 10% or more, a finer mesh is needed.<br><br>Each grade also sets the number of elements through the thickness of thin walls: Coarse 1, Medium 2, Fine 3, Very fine 4 or more.<br><br>Models with contact or bolt preload take much longer at the same grade because the calculation is repeated many times (bolt example: Coarse 20 seconds, Medium 3 minutes). Check the overall behavior with 'Coarse' first, then raise the grade."
   },
   "step.solve": {
     "title": "Step 6: Solve",
     "short": "Checks that everything is ready and runs the calculation.",
-    "detail": "When every item in the list has a ✔, press 'Start analysis'. It takes from a few seconds to a few minutes depending on the model size.<br><br>If an error occurs, the cause and how to fix it are explained in plain language."
+    "detail": "When every item in the list has a ✔, press 'Solve'. It takes from a few seconds to a few minutes depending on the model size.<br><br>If an error occurs, the cause and how to fix it are explained in plain language."
   },
   "step.result": {
     "title": "Step 7: Results",
@@ -217,7 +217,7 @@
   "result.disclaimer": {
     "title": "Using the results with care",
     "short": "For reference only. Final decisions must be made by a qualified engineer.",
-    "detail": "This program performs linear static analysis. In the following cases, the results can differ greatly from reality.<br>• Large deformation (thin plates, springs)<br>• Behavior after the material yields<br>• Fatigue from repeated loads, impact, vibration<br>• Contact where parts slide or separate<br>• High temperature, corrosion, weld quality<br><br>Whether to actually build and use the part must be finally decided by a qualified engineer, taking into account the load conditions, material certificates and applicable regulations."
+    "detail": "Unless you switch the options on, the calculation assumes small deformation and a material that does not yield. In the following cases the results can differ greatly from reality.<br>• Thin plates or springs that bend a lot, and behavior beyond yielding, when 'Large deformation' and 'Beyond yield' in step 6 are off<br>• Impact, such as dropping or hitting<br>• The strength of the screws, glue or welds of a joint themselves<br>• Forces across the grain of wood (its strength depends on the direction)<br>• High temperature, corrosion, flaws in the material<br><br>Whether to actually build and use the part must be finally decided by a qualified engineer, taking into account the load conditions, material certificates and applicable regulations."
   },
   "file.mesh_formats": {
     "title": "Opening mesh formats (STL, OBJ, FBX, glTF, 3MF)",
@@ -292,7 +292,7 @@
   "connection.contact": {
     "title": "Connection types: Bonded and Resting / contact",
     "short": "Choose whether the parts are joined (Bonded) or just placed against each other (Contact).",
-    "detail": "<b>Bonded</b>: touching faces never separate or slide, as with welding, adhesive or press fits. Fast to calculate and always solves.<br><br><b>Resting / contact</b>: the parts are simply placed on or against each other (a part resting on another under gravity, the faces between bolted plates). Choosing it also sets a friction coefficient of 0.3 and, where a load case has no gravity yet, adds the parts' own weight (gravity −Z). Pushing forces are transmitted, but the parts separate when pulled, and sideways they hold only up to the friction limit before sliding (a friction coefficient of 0 means no friction). It is a little slower because the calculation is repeated several times.<br><br><b>Caution</b>: A part connected only by contact can be pushed past the friction limit or come loose, so it must also be supported on its own or clamped with bolts. In vibration, buckling and thermal analyses, contact is calculated as bonded.",
+    "detail": "<b>Bonded</b>: touching faces never separate or slide, as with welding, adhesive or press fits. Fast to calculate and always solves.<br><br><b>Resting / contact</b>: the parts are simply placed on or against each other (a part resting on another under gravity, the faces between bolted plates). Choosing it also sets a friction coefficient of 0.3 and, where a load case has no gravity yet, adds the parts' own weight (gravity −Z). Pushing forces are transmitted, but the parts separate when pulled, and sideways they hold only up to the friction limit before sliding (a friction coefficient of 0 means no friction). It is a little slower because the calculation is repeated several times.<br><br><b>Caution</b>: A part that is only resting is held by its weight and by friction. If the force pushing it sideways or lifting it is larger, you are told that it slides off or topples. Then support it on its own or clamp it with bolts. In vibration, buckling and thermal analyses, contact is calculated as bonded.",
     "related": [
       "connection.friction"
     ]
@@ -300,7 +300,7 @@
   "bolt.joint": {
     "title": "Bolted joint",
     "short": "Represents two parts clamped with a bolt. Also calculates the bolt forces and safety factor.",
-    "detail": "Ctrl+click the hole faces of the two parts, one in each, and press 'Connect the two selected holes with a bolt'. If 'Mate faces' has lined the holes up, 'Bolt all lined-up holes' puts them all in at once. A bolt size that fits the hole is chosen automatically.<br><br>The bolt is calculated as a spring connecting the holes (axial + sideways). The effect of the bolt head and nut pressing on the plates is simplified, so it is best to also define the faces where the plates touch as 'Resting / contact' or 'Bonded'.<br><br>The results show, for each bolt, the axial force (pulling force), the shear force (sideways cutting force) and the safety factor against the proof stress.",
+    "detail": "Ctrl+click the hole faces of the two parts, one in each, and press 'Bolt the two selected holes'. If the holes line up after dragging the parts together, 'Bolt all lined-up holes' puts them all in at once. A bolt size that fits the hole is chosen automatically.<br><br>The bolt is calculated as a spring connecting the holes (axial + sideways). The effect of the bolt head and nut pressing on the plates is simplified, so it is best to also define the faces where the plates touch as 'Resting / contact' or 'Bonded'.<br><br>The results show, for each bolt, the axial force (pulling force), the shear force (sideways cutting force) and the safety factor against the proof stress.",
     "related": [
       "bolt.size",
       "bolt.grade",
@@ -331,7 +331,7 @@
   "material.custom": {
     "title": "Custom materials",
     "short": "You can create your own materials that are not in the list. Select an existing material and press 'Add' to start from its values.",
-    "detail": "Enter values from the mill certificate or the manufacturer's datasheet.<br><br>• First select an existing material with similar properties and press 'Add custom material…'; its values are copied, so you only need to change the fields that differ.<br>• Materials you create are saved in this project file (.kst) and also appear in the list for other projects on this computer.<br>• For yield and tensile strength, it is safer to enter the <b>minimum</b> values of the standard. Entering an average or a single test result may give a more favorable verdict than reality.",
+    "detail": "Enter values from the mill certificate or the manufacturer's datasheet.<br><br>• First select an existing material with similar properties and press 'Add…'; its values are copied, so you only need to change the fields that differ.<br>• Materials you create are saved in this project file (.kst) and also appear in the list for other projects on this computer.<br>• For yield and tensile strength, it is safer to enter the <b>minimum</b> values of the standard. Entering an average or a single test result may give a more favorable verdict than reality.",
     "related": [
       "material.choose",
       "material.custom_props"
@@ -373,7 +373,7 @@
   "load.torque": {
     "title": "Torque (twisting)",
     "short": "A force that twists a shaft (N·m). Use it for rotating parts such as shafts, gears and pulleys.",
-    "detail": "Distributes a tangential force over the selected faces that grows with the distance from the rotation axis (the same as the torsional stress distribution in a round shaft), so that the total equals the torque you entered.<br><br>• If you select a <b>cylindrical face</b> of a shaft or hole, its axis becomes the rotation axis. If you selected a flat face (such as the end face of a shaft), specify the X, Y or Z axis under 'Rotation axis'.<br>• Sign: positive is the rotation in which a right-hand screw advances along the rotation axis (counterclockwise), negative is the opposite.<br>• Torque = force × lever arm. Example: the motor's rated torque, or a 10 kg force at the end of a handle × 0.3 m = 29.4 N·m.<br>• The side opposite to where the torque is applied must be held with a 'Fixed support' or 'Pin support'.",
+    "detail": "Distributes a tangential force over the selected faces that grows with the distance from the rotation axis (the same as the torsional stress distribution in a round shaft), so that the total equals the torque you entered.<br><br>• If you select a <b>cylindrical face</b> of a shaft or hole, its axis becomes the rotation axis. If you selected a flat face (such as the end face of a shaft), specify the X, Y or Z axis under 'Axis'.<br>• Sign: positive is the rotation in which a right-hand screw advances along the rotation axis (counterclockwise), negative is the opposite.<br>• Torque = force × lever arm. Example: the motor's rated torque, or a 10 kg force at the end of a handle × 0.3 m = 29.4 N·m.<br>• The side opposite to where the torque is applied must be held with a 'Fixed support' or 'Pin support'.",
     "related": [
       "load.axis",
       "fixture.pin"
@@ -391,7 +391,7 @@
   "load.centrifugal": {
     "title": "Centrifugal load (rotation)",
     "short": "The outward force on a part rotating about an axis. Specify the rotational speed (rpm) and the rotation axis, and it is applied to all parts.",
-    "detail": "Material at a distance r from the rotation axis feels an outward force of density × ω² × r (ω = angular velocity). Use it for impellers, flywheels, rotating disks and couplings.<br><br>• Rotation axis: if you select a cylindrical face of a shaft or hole, its axis is used; otherwise specify the X, Y or Z axis under 'Rotation axis' (passing through the model center).<br>• The force is proportional to the square of the speed, so twice the speed gives four times the force. Enter the maximum speed (overspeed test speed).<br>• Only one centrifugal load can be specified. Adding another replaces the previous one.",
+    "detail": "Material at a distance r from the rotation axis feels an outward force of density × ω² × r (ω = angular velocity). Use it for impellers, flywheels, rotating disks and couplings.<br><br>• Rotation axis: if you select a cylindrical face of a shaft or hole, its axis is used; otherwise specify the X, Y or Z axis under 'Axis' (passing through the model center).<br>• The force is proportional to the square of the speed, so twice the speed gives four times the force. Enter the maximum speed (overspeed test speed).<br>• Only one centrifugal load can be specified. Adding another replaces the previous one.",
     "related": [
       "load.axis",
       "load.gravity"
@@ -400,7 +400,7 @@
   "load.axis": {
     "title": "Rotation axis",
     "short": "The rotation axis for torque and centrifugal load. Automatic if you select a cylindrical face; otherwise specify the X, Y or Z axis.",
-    "detail": "'Axis of selected cylindrical face': used when all the selected faces are cylindrical faces on the same axis (outer face of a shaft, inner face of a hole).<br>'X, Y, Z axis': uses the coordinate axis passing through the center of the selected faces (or the model center if no face is selected). Refer to the axis indicator at the lower left of the view.<br><br>The rotation axis is shown as an orange line in the 3D view."
+    "detail": "'Axis of selected cylinder': used when all the selected faces are cylindrical faces on the same axis (outer face of a shaft, inner face of a hole).<br>'X, Y, Z axis': uses the coordinate axis passing through the center of the selected faces (or the model center if no face is selected). Refer to the axis indicator at the lower left of the view.<br><br>The rotation axis is shown as an orange line in the 3D view."
   },
   "load.cases": {
     "title": "Load cases",
@@ -422,7 +422,7 @@
   "mesh.refine": {
     "title": "Local mesh refinement",
     "short": "Select hole, fillet or edge faces where stress concentrates and assign a smaller element size. Thin walls automatically get enough elements through the thickness.",
-    "detail": "The mesh grade sets the element size for the whole part. To see particular faces (inside a hole, a fillet, a small loaded face) more accurately, select those faces in the 3D view and press 'Refine selected faces'. The suggested size is 1/3 of the overall element size.<br><br>Thin walls need no separate setting. The thickness under each face is measured automatically, and the element size of that face is reduced so that there are 2 elements through the thickness for 'Medium', 3 for 'Fine' and 4 or more for 'Very fine' (shown in the message after the mesh is created).<br><br>Smaller elements increase the calculation time rapidly. Refine only around areas with low safety factors; if the results stay similar when you change the grade, the mesh is fine enough.",
+    "detail": "The mesh grade sets the element size for the whole part. To see particular faces (inside a hole, a fillet, a small loaded face) more accurately, select those faces in the 3D view and press 'Refine selected faces'. The suggested size is 1/3 of the overall element size.<br><br>Thin walls need no separate setting. The thickness under each face is measured automatically, and the element size of that face is reduced so that there are 2 elements through the thickness for 'Normal', 3 for 'Fine' and 4 or more for 'Very fine' (shown in the message after the mesh is created).<br><br>Smaller elements increase the calculation time rapidly. Refine only around areas with low safety factors; if the results stay similar when you change the grade, the mesh is fine enough.",
     "related": [
       "mesh.quality",
       "result.hotspot"
@@ -498,7 +498,7 @@
   "view.theme": {
     "title": "Light mode · Dark mode",
     "short": "Switches the screen between light and dark colors.",
-    "detail": "The dark mode is easier on the eyes when working for a long time in a dark place. Your choice is saved and kept the next time you start the program. It has no effect on analysis results or reports.<br><br>If the text is too small or too faint, choose a larger text size or stronger colors under 'Text size and high contrast' in the information (ⓘ) menu at the top right."
+    "detail": "The dark mode is easier on the eyes when working for a long time in a dark place. Your choice is saved and kept the next time you start the program. It has no effect on analysis results or reports.<br><br>If the text is too small or too faint, open the menu of this button and choose a larger text size or high contrast."
   },
   "project.undo": {
     "title": "Undo · Redo",
@@ -543,12 +543,12 @@
   "analysis.plasticity": {
     "title": "Calculate beyond yield",
     "short": "Calculates the behavior after the material yields (starts to deform permanently). Shows the deformation that remains after unloading and the load at which the part collapses.",
-    "detail": "A normal strength analysis is a linear calculation that is valid only until the material yields. That is why it can only report 'Unsafe' when the safety factor is below 1. With this option on, the program calculates how the yielded region stretches further and passes load on to its surroundings. The result tells you whether ① yielding is local and the permanent deformation is small (⚠ Caution), ② it yields extensively and bends permanently (❌, showing the deformation left after unloading), or ③ it cannot carry the full load and collapses (❌, showing the fraction of the load it carried). The material curve is assumed to be straight up to the yield strength, rise gently up to the tensile strength, and be nearly flat after that (if the material data has a hardening slope, that value is used). Because the load is applied in several steps with repeated calculation, it takes 5–20 times longer than a linear analysis. It cannot yet be used for models with contact or bolts, or for the repeated-load (fatigue) verdict. Brittle materials (cast iron, etc.) crack rather than yield, so the linear verdict is still used for them."
+    "detail": "A normal strength analysis is a linear calculation that is valid only until the material yields. That is why it can only report 'Unsafe' when the safety factor is below 1. With this option on, the program calculates how the yielded region stretches further and passes load on to its surroundings. The result tells you whether ① yielding is local and the permanent deformation is small (⚠ Caution), ② it yields extensively and bends permanently (❌, showing the deformation left after unloading), or ③ it cannot carry the full load and collapses (❌, showing the fraction of the load it carried). The material curve is assumed to be straight up to the yield strength, rise gently up to the tensile strength, and be nearly flat after that (if the material data has a hardening slope, that value is used). Because the load is applied in several steps with repeated calculation, it takes 5–20 times longer than a linear analysis. It cannot be used with contact that has friction, or for the repeated-load (fatigue) verdict (frictionless contact and bolts are fine). Brittle materials (cast iron, etc.) crack rather than yield, so the linear verdict is still used for them."
   },
   "analysis.large_deformation": {
     "title": "Large deformation",
     "short": "Includes the effect of the shape changing as the part bends a lot (thin plates, long bars, springs).",
-    "detail": "A normal strength analysis assumes the deformation is small and calculates the force balance on the original shape. For parts that bend a lot, such as thin plates or long bars, the directions in which forces act and the lever arms change as they bend, which changes the result. With this option on, the balance is calculated repeatedly on the deformed shape (e.g. a long cantilever loaded at its tip deflects less than the linear calculation predicts). Load directions stay as they were at the start, even after deformation (pressure does not turn with the face). In the results view, a 'Deformation scale' of 1× shows the real shape. Turning this on is recommended when the deformation exceeds a few % of the part size."
+    "detail": "A normal strength analysis assumes the deformation is small and calculates the force balance on the original shape. For parts that bend a lot, such as thin plates or long bars, the directions in which forces act and the lever arms change as they bend, which changes the result. With this option on, the balance is calculated repeatedly on the deformed shape (e.g. a long cantilever loaded at its tip deflects less than the linear calculation predicts). Load directions stay as they were at the start, even after deformation (pressure does not turn with the face). In the results view, 'True scale' shows the real shape. Turning this on is recommended when the deformation exceeds a few % of the part size."
   },
   "help.contact": {
     "title": "Contact us",
@@ -563,7 +563,7 @@
   "help.update": {
     "title": "Update",
     "short": "Checks for a new version, then downloads and installs it.",
-    "detail": "Checks GitHub Releases for the latest version. If a new version is available, its release notes are shown; press 'Download and install' to download the installer for this operating system, verify it against the release checksum (SHA-256) and install it. On Windows, KStruct closes, installs the update and reopens (if there is unsaved work, you are asked first). On macOS, the disk image is opened, so drag KStruct into the Applications folder. On Linux, the folder containing the downloaded archive is opened. If 'Check automatically at startup' is on, it checks quietly once a day, and an 'Update' button appears in the toolbar only when a new version is available."
+    "detail": "Checks GitHub Releases for the latest version. If a new version is available, its release notes are shown; press 'Download and install' to download the installer for this operating system, verify it against the release checksum (SHA-256) and install it. On Windows, KStruct closes, installs the update and reopens (if there is unsaved work, you are asked first). On macOS, the disk image is opened, so drag KStruct into the Applications folder. On Linux, the folder containing the downloaded archive is opened. If 'Check automatically once a day at startup' is on, it checks quietly once a day, and an 'Update' button appears in the toolbar only when a new version is available."
   },
   "help.update_token": {
     "title": "GitHub token (optional)",
@@ -650,7 +650,7 @@
   "analysis.harmonic": {
     "title": "Vibration response",
     "short": "How much the part shakes and how high the stresses get when the loads vibrate at a steady frequency.",
-    "detail": "When the same load keeps swinging, as from a motor, a pump or a rotor, the deflection and stress grow to several or even tens of times their static values the closer the frequency comes to a natural frequency of the part (resonance).<br><br>The loads from step 5 are taken as the <b>amplitude of the vibrating load</b>. The whole <b>frequency range</b> set in step 6 is swept, and strength and fatigue (fully reversed) are checked at the worst frequency. The curve in the results shows the largest stress per frequency; click it to see another frequency.<br><br>The natural modes are superposed (mode superposition) and the share of the higher modes left out is added as a static correction. Thermal conditions, bolt preload and imposed displacements do not vibrate and are left out; contacts act bonded.",
+    "detail": "When the same load keeps swinging, as from a motor, a pump or a rotor, the deflection and stress grow to several or even tens of times their static values the closer the frequency comes to a natural frequency of the part (resonance).<br><br>The loads from step 4 are taken as the <b>amplitude of the vibrating load</b>. The whole <b>frequency range</b> set in step 6 is swept, and strength and fatigue (fully reversed) are checked at the worst frequency. The curve in the results shows the largest stress per frequency; click it to see another frequency.<br><br>The natural modes are superposed (mode superposition) and the share of the higher modes left out is added as a static correction. Thermal conditions, bolt preload and imposed displacements do not vibrate and are left out; contacts act bonded.",
     "related": [
       "harmonic.damping",
       "harmonic.range",
@@ -700,7 +700,7 @@
   "assembly.add": {
     "title": "Add part",
     "short": "Adds the parts of another file to the current model.",
-    "detail": "Opens one more STEP, IGES or mesh file and places its parts next to the current ones (on the +X side, on the floor). Parts from one file keep their positions relative to each other.<br><br>Then put them in place with 'Mate faces' and choose their material in step 2. Right-click a part in the list to delete it."
+    "detail": "Opens one more STEP, IGES or mesh file and places its parts next to the current ones (on the +X side, on the floor). Parts from one file keep their positions relative to each other.<br><br>Then drag them into place in the 3D view (near another part, faces and holes line up) and choose their material in step 2. Right-click a part in the list to delete it."
   },
   "assembly.mate": {
     "title": "Mate faces",
@@ -735,7 +735,7 @@
   "assembly.aligned_bolts": {
     "title": "Bolt all lined-up holes",
     "short": "Puts a standard bolt that fits the hole through every pair of holes that line up across two parts.",
-    "detail": "Finds every place where holes of two parts continue on one axis after mating and puts in a bolt of the standard size that fits the hole diameter (the M sizes of bolts.json) and the chosen property class. The preload is the recommended one for the size with 'Recommended preload' ticked, else the value entered. Holes that already have a bolt are skipped.<br><br>Set the faces between the bolted plates to 'Resting / contact' to include how the preload presses the plates together."
+    "detail": "Finds every place where holes of two parts continue on one axis after mating and puts in a bolt of the standard size that fits the hole diameter (the M sizes of bolts.json) and the chosen property class. The preload is the recommended one for the size with 'Auto' ticked, else the value entered. Holes that already have a bolt are skipped.<br><br>Set the faces between the bolted plates to 'Resting / contact' to include how the preload presses the plates together."
   },
   "assembly.snap": {
     "title": "Dragging and snapping",
@@ -760,7 +760,7 @@
   "bolt.pick": {
     "title": "Pick holes",
     "short": "While on, clicks in the 3D view pick faces (holes) instead of parts.",
-    "detail": "In step 1 a click picks a whole part. To choose the holes for a bolt one by one, switch this on, Ctrl+click one hole face on each part and press 'Bolt the two chosen holes'. Adding the bolt switches back to picking parts.<br><br>When the holes line up, 'Bolt all lined-up holes' is simpler."
+    "detail": "In step 1 a click picks a whole part. To choose the holes for a bolt one by one, switch this on, Ctrl+click one hole face on each part and press 'Bolt the two selected holes'. Adding the bolt switches back to picking parts.<br><br>When the holes line up, 'Bolt all lined-up holes' is simpler."
   },
   "part.mass": {
     "title": "Enter the mass",
@@ -771,5 +771,129 @@
     "title": "Keep parts from overlapping",
     "short": "A moved part stops where it touches another instead of passing through it.",
     "detail": "While on, a part moved by dragging, by the arrows or by 'Move' stops the moment it touches another part, the floor or a wall (settling right against it), and keeps sliding along the face it touches. Like real objects they cannot sink into each other, which makes placing them in contact easy. Turning by a ring stops at the last angle before another part (a corner turned into the floor or a wall is pushed back out), and a quarter turn that would end overlapping is not made.<br><br>Parts that overlap from the start (an assembly file with interference) can still be moved apart. Switch it off to place parts overlapping on purpose."
+  },
+  "assembly.shelf": {
+    "title": "Take something out",
+    "short": "Pick real objects and standard stock and put them in place. You can also drag them into the 3D view.",
+    "detail": "You can build a structure from real things without a CAD file.<br><br>• <b>Stock</b>: materials sold in standard sizes such as square tube, pipe, H-beam, plate and timber. Choose the size, length and direction; the material comes with it. These are parts whose strength is calculated.<br>• <b>People &amp; home, Tools &amp; machines</b>: things that are <b>only a load</b>, such as a person, a box, a washing machine or a motor. They come with a common size and weight, and you can change the weight under 'Chosen part'.<br><br><b>Putting them in place</b><br>1. Click a picture to put it on the chosen part (on the floor when nothing is chosen).<br>2. Drag a picture into the 3D view to put it where the cursor points.<br>3. Afterwards you can still drag it, and dragging it over another part puts it on top.<br><br>Fix the bottom of the structure with 'Fix' or just let it stand on the floor, then press <b>Simulate now</b>.",
+    "related": [
+      "part.role",
+      "view.simulate",
+      "assembly.landing"
+    ]
+  },
+  "assembly.landing": {
+    "title": "Dragging onto something",
+    "short": "Drag a part over another one and it is put on its top face.",
+    "detail": "While this is on, the underside of the dragged part follows the <b>level top face</b> under the cursor. Drag it over a shelf and it stands on the shelf, over a box and it stands on the box.<br><br>• Things that are only a load, such as people and boxes, come down to the floor where nothing holds them.<br>• Parts of the structure move sideways at their present height where nothing holds them.<br>• To move sideways without changing the height, turn this off or drag an arrow. With <b>Shift</b> a part only moves up and down.",
+    "related": [
+      "assembly.snap"
+    ]
+  },
+  "part.selected": {
+    "title": "Chosen part",
+    "short": "Fix, copy and describe the part you have chosen.",
+    "detail": "It appears here when you choose a part in the 3D view or in the list.<br><br>• <b>Fix</b>: attach it firmly to the floor or a wall.<br>• <b>Copy</b>: put one more of the same right next to it (such as the legs of a bench).<br>• <b>Put down</b>: lower it onto the part or the floor below.",
+    "related": [
+      "part.fix",
+      "part.role"
+    ]
+  },
+  "part.role": {
+    "title": "What the part is for",
+    "short": "A part whose strength is calculated, or a thing that is only a load.",
+    "detail": "<b>Calculate its strength</b>: the part needs a material, and stresses and a safety factor are found for it.<br><br><b>Only a load</b> is for people, goods and equipment whose own strength does not matter. They count as rigid and pass their weight on through the faces they touch.<br>• When the weight sits to one side, that side presses harder; a side that lifts does not press at all.<br>• When the centre of gravity is outside what holds it up, you are told that it topples.<br>• A force put on its faces in step 4 (pushing a box sideways, say) also reaches the structure.<br>• In a vibration analysis it swings along with its mass and height.<br><br>On a shelf that sags a lot, a real object leans more on its edges, so the middle bends less than calculated. The calculation is on the safe side.",
+    "related": [
+      "part.mass",
+      "connection.contact"
+    ]
+  },
+  "part.fix": {
+    "title": "Fix",
+    "short": "Attaches one side of the part firmly to the floor or a wall.",
+    "detail": "The whole flat face on that side is held still, as if anchored to the floor or screwed tightly to a wall.<br><br>• <b>Bottom to the floor</b>: the base of a column or leg<br>• <b>Left, right, front or back to a wall</b>: the end face on that side<br>• <b>Holes with bolts</b>: the walls of all drilled holes<br><br>If it only <b>stands</b> on the floor, do not fix it. The floor then holds it up, and lifting or sliding is calculated too.<br><br>The fixture is listed in step 3, where you can change or delete it.",
+    "related": [
+      "assembly.floor",
+      "assembly.wall"
+    ]
+  },
+  "part.legs": {
+    "title": "Add legs",
+    "short": "Puts four legs under the corners of a board in one step.",
+    "detail": "This button appears above the 3D view when you pick a flat, level, rectangular board. Choose what the legs are made of (timber, square tube or round pipe), their size and their length: they are placed under the four corners, and the board goes up by that length together with whatever is on it.<br><br>The legs and the board are treated as <b>joined</b> (screwed, welded or glued). The legs simply stand on the floor. If they are anchored to it, pick each leg and use 'Fix → Bottom to the floor'.<br><br>Whether the screws or welds themselves hold has to be checked separately.",
+    "related": [
+      "part.fix",
+      "assembly.shelf",
+      "connection.bonded"
+    ]
+  },
+  "stock.size": {
+    "title": "Size",
+    "short": "Standard sections you can buy.",
+    "detail": "The numbers are in mm.<br>• <b>Square tube</b>: width × height × wall<br>• <b>Round pipe</b>: outer diameter × wall<br>• <b>Angle</b>: width × height × thickness<br>• <b>Channel</b>: height × width × web × flange<br>• <b>Lipped channel</b>: height × width × lip × thickness<br>• <b>H-beam</b>: height × width × web × flange<br><br>Corners are drawn sharp instead of rounded, so the real weight can differ by a few per cent. For other shapes use 'Basic shape' or a CAD file.",
+    "related": [
+      "assembly.shelf"
+    ]
+  },
+  "stock.direction": {
+    "title": "Direction",
+    "short": "Lying down or standing up.",
+    "detail": "Put columns and legs <b>upright</b> and beams and rails <b>lying down</b>. You can still turn a part later: click it and drag one of the rings.",
+    "related": [
+      "assembly.shelf"
+    ]
+  },
+  "view.simulate": {
+    "title": "Simulate now",
+    "short": "Fills in what is missing, solves the model and shows the result.",
+    "detail": "Solves the model as it is without going through the steps one by one.<br><br>What you have not chosen is set like this.<br>• Parts without a material → ordinary steel<br>• No load → the parts' own weight (with the weight of the things on them)<br>• Neither a fixture nor a floor → standing on a floor<br><br>The status bar at the bottom says what was set. If something cannot be guessed, you are taken to the step that asks for it. When you need an accurate answer, check material, fixtures and loads yourself in steps 2 to 4.",
+    "related": [
+      "assembly.shelf"
+    ]
+  },
+  "fixture.quick_pick": {
+    "title": "Common faces in one click",
+    "short": "Picks all bottom faces, top faces or holes with one click.",
+    "detail": "• <b>Bottom</b>: every flat face the model stands on<br>• <b>Top</b>: every flat face at the very top of the model<br>• <b>Holes</b>: the walls of all round holes<br><br>The picked faces turn yellow in the 3D view. <b>Ctrl+click</b> a face to take it out again or to add another one.",
+    "related": [
+      "view.face_pick",
+      "view.similar"
+    ]
+  },
+  "load.direction_custom": {
+    "title": "Direction by components",
+    "short": "Enter the force split into the X, Y and Z directions.",
+    "detail": "For a force at an angle. Enter the force along each axis; together they give the size and the direction. Downward is a <b>negative</b> Z.<br><br>Example: 100 N down and 50 N sideways (+X) is X = 50, Y = 0, Z = −100.",
+    "related": [
+      "load.direction",
+      "load.force"
+    ]
+  },
+  "material.search": {
+    "title": "Find a material",
+    "short": "Finds a material by its everyday name.",
+    "detail": "Type an everyday word such as 'steel', 'stainless', 'aluminum', 'wood' or 'plastic', or a grade such as 'A36', '6061' or '1045'. Click a result to give it to the selected part.<br><br>Not sure what it is? Ordinary steel sheet and tube is <b>general structural (mild) steel</b>. A silvery metal that a magnet does not stick to is stainless steel or aluminum; if it is light, it is aluminum.",
+    "related": [
+      "material.choose",
+      "material.custom"
+    ]
+  },
+  "result.details": {
+    "title": "Results by part",
+    "short": "Shows the safety factor, largest deformation and largest stress of every part.",
+    "detail": "• <b>Safety factor</b>: how many times the present stress the material can take. Above the recommended value is safe.<br>• <b>Largest deformation</b>: the farthest any point moves<br>• <b>Largest stress / strength</b>: the highest stress and the limit of the material<br><br>The forces carried by the floor, walls, supports and bolts are listed here too.",
+    "related": [
+      "result.verdict",
+      "result.hotspot"
+    ]
+  },
+  "result.notes": {
+    "title": "Good to know",
+    "short": "Tells you how to read the result and what was left out of it.",
+    "detail": "These notes depend on the model: whether the stress at a sharp corner was set aside, whether something lifts off or slides on the floor, whether a condition was not included.<br><br>Read the entries that start with ⚠ before you use the result.",
+    "related": [
+      "result.disclaimer",
+      "result.hotspot"
+    ]
   }
 }

@@ -378,7 +378,7 @@ def test_symmetry_button_and_templates_in_the_window(qtbot, monkeypatch, tmp_pat
 
     window.project.fixtures = [Fixture(FixtureKind.FIXED, [back])]
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("뒷면 고정", True))
-    save = [b for b in panel.findChildren(QPushButton) if b.text() == "조건 묶음 저장…"]
+    save = [b for b in panel.findChildren(QPushButton) if b.text() == "저장…"]
     save[0].click()
     assert "뒷면 고정" in window.template_names()
     window.project.fixtures = []

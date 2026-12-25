@@ -12,7 +12,7 @@ from kstruct.geometry.tessellate import faces_of
 from kstruct.ui import help as kshelp
 
 UI_SRC = Path(__file__).parents[1] / "src" / "kstruct" / "ui"  # help keys live in UI code
-PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|harmonic|fatigue|bolt|assembly|part"
+PREFIXES = "step|view|file|help|project|connection|material|fixture|load|mesh|result|analysis|modal|harmonic|fatigue|bolt|assembly|part|stock"
 HELP_KEY = rf'"((?:{PREFIXES})\.[a-z_]+)"'
 
 
@@ -263,7 +263,7 @@ def test_connection_kind_can_be_switched(qtbot):
     panel._kind_chosen()
     assert window.project.connections[0].kind == ConnectionKind.CONTACT
     # a resting contact: friction to hold it, and the weight that presses it together
-    assert panel.connections.item(0).text().startswith("접촉 (마찰 μ=0.3)")
+    assert panel.connections.item(0).text().startswith("얹힘 (마찰 μ=0.3)")
     assert [ld.kind for ld in window.project.loads] == [LoadKind.GRAVITY]
     assert panel.friction_row.isVisibleTo(panel)
     panel.friction.setValue(0.2)
@@ -440,7 +440,7 @@ def test_rotating_loads_from_the_panel(qtbot):
     loads._add()
     assert window.project.loads[-1].kind == LoadKind.BEARING
     assert window.project.loads[-1].vector == pytest.approx((500, 0, 0))
-    assert "베어링 하중 500.0 N" in loads.items.item(0).text()
+    assert "베어링 하중 500 N" in loads.items.item(0).text()
 
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.TORQUE))
     assert loads.value.suffix() == " N·m"
@@ -874,7 +874,7 @@ def test_new_supports_and_loads_from_the_panels(qtbot):
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.REMOTE))
     assert loads.offset_row.isVisible()
     loads.value.setValue(300.0)
-    loads.direction.setCurrentIndex(loads.direction.count() - 1)  # -Z
+    loads.direction.setCurrentIndex(7)  # -Z
     window.viewer.set_selection([top])
     loads._add()
     remote = window.project.loads[-1]
@@ -968,6 +968,7 @@ def test_nonlinear_run_from_the_panel(qtbot):
     window.project.mesh_quality = "coarse"
     panel = window.panels[mw.STEP_SOLVE]
     panel.refresh()
+    panel.static_box.set_open(True)  # a folded section: most people do not need it
     assert panel.plasticity.isVisible() and not panel.plasticity.isChecked()
     panel.plasticity.setChecked(True)
     assert window.project.plasticity and not window.project.large_deformation

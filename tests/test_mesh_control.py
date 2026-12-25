@@ -36,7 +36,7 @@ def _elements_through(mesh, part_id, z_lo, z_hi, x_band):
 def test_presets_put_elements_through_thin_walls():
     plate = _box(0, 0, 0, 200, 60, 6)  # diagonal ≈ 209: global sizes 21 / 10 / 7 / 5 mm
     project = Project(parts=[Part(0, "plate", plate, "s235")])
-    maxh, per_part, notes = face_sizes(project, "normal")
+    maxh, per_part, notes, _ = face_sizes(project, "normal")
     assert maxh > 6 and max(per_part[0].values()) <= 3.0 + 1e-9
     assert notes and "두께 방향으로 2개" in notes[0]
     mesh = generate_mesh(project, "normal")

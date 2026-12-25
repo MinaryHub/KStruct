@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 
-from kstruct.paths import data_dir
+from kstruct.paths import data_dir, write_text
 
 log = logging.getLogger(__name__)
 MAX_RECENT = 8
@@ -29,26 +29,41 @@ def autosave_path() -> Path:
 def load_prefs() -> dict:
     path = prefs_path()
     try:
-        return json.loads(path.read_text("utf-8")) if path.is_file() else {}
+        prefs = json.loads(path.read_text("utf-8")) if path.is_file() else {}
     except (OSError, ValueError) as e:
         log.warning("prefs unreadable (%s): %s", path, e)
         return {}
+    return prefs if isinstance(prefs, dict) else {}
 
 
 def save_prefs(prefs: dict) -> None:
     try:
-        prefs_path().write_text(json.dumps(prefs, ensure_ascii=False, indent=2), "utf-8")
-    except OSError as e:
+        write_text(prefs_path(), json.dumps(prefs, ensure_ascii=False, indent=2))
+    except (OSError, UnicodeError) as e:
         log.warning("cannot write prefs: %s", e)
 
 
+def _is_there(path: str, folder: bool = False) -> bool:
+    """Whether a remembered file is still there. False as well when it cannot be asked: a
+    network drive that is not connected raises, and kept the program from starting."""
+    try:
+        return Path(path).is_dir() if folder else Path(path).is_file()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _recent(prefs: dict) -> list[str]:
+    items = prefs.get("recent")
+    return [p for p in items if isinstance(p, str)] if isinstance(items, list) else []
+
+
 def recent_files() -> list[Path]:
-    return [Path(p) for p in load_prefs().get("recent", []) if Path(p).is_file()]
+    return [Path(p) for p in _recent(load_prefs()) if _is_there(p)]
 
 
 def remember_file(path: Path) -> None:
     prefs = load_prefs()
-    items = [str(path)] + [p for p in prefs.get("recent", []) if p != str(path)]
+    items = [str(path)] + [p for p in _recent(prefs) if p != str(path)]
     prefs["recent"] = items[:MAX_RECENT]
     prefs["last_dir"] = str(path.parent)
     save_prefs(prefs)
@@ -56,7 +71,7 @@ def remember_file(path: Path) -> None:
 
 def last_dir() -> str:
     d = load_prefs().get("last_dir", "")
-    return d if d and Path(d).is_dir() else ""
+    return d if d and _is_there(d, folder=True) else ""
 
 
 def set_window_state(geometry: bytes, splitter: list[int]) -> None:
@@ -68,17 +83,18 @@ def set_window_state(geometry: bytes, splitter: list[int]) -> None:
 
 def window_state() -> tuple[bytes | None, list[int] | None]:
     prefs = load_prefs()
-    geometry = prefs.get("geometry")
+    geometry, sizes = prefs.get("geometry"), prefs.get("splitter")
+    if not (isinstance(sizes, list) and all(isinstance(v, int) for v in sizes)):
+        sizes = None
     try:
-        return (bytes.fromhex(geometry) if geometry else None), prefs.get("splitter")
-    except ValueError:
-        return None, prefs.get("splitter")
+        return (bytes.fromhex(geometry) if geometry else None), sizes
+    except (ValueError, TypeError):
+        return None, sizes
 
 
 def theme() -> str:
-    """ "light" or "dark" (the look the user chose last)."""
-    name = load_prefs().get("theme", "light")
-    return name if name in ("light", "dark") else "light"
+    """'light' or 'dark' (the look the user chose last)."""
+    return "dark" if load_prefs().get("theme") == "dark" else "light"
 
 
 def set_theme(name: str) -> None:
@@ -128,7 +144,7 @@ def language() -> str:
     from kstruct.i18n import DEFAULT, LANGUAGES
 
     lang = load_prefs().get("language", DEFAULT)
-    return lang if lang in LANGUAGES else DEFAULT
+    return lang if isinstance(lang, str) and lang in LANGUAGES else DEFAULT
 
 
 def set_language(lang: str) -> None:
@@ -138,15 +154,6 @@ def set_language(lang: str) -> None:
 
 
 # --- autosave ---------------------------------------------------------------------------
-
-
-def write_autosave(project, source: Path | None) -> Path:
-    from kstruct.project_io import save_project
-
-    path = save_project(project, autosave_path())
-    meta = {"source": str(source) if source else None, "time": dt.datetime.now().isoformat()}
-    autosave_path().with_suffix(".json").write_text(json.dumps(meta), "utf-8")
-    return path
 
 
 _lock: tuple[Path, object] | None = None  # (autosave file, its QLockFile)
@@ -191,6 +198,16 @@ def discard_damaged_autosave() -> None:
     clear_autosave()
 
 
+def write_autosave(project, source: Path | None) -> Path:
+    from kstruct.project_io import save_project
+
+    path = autosave_path()
+    save_project(project, path)
+    meta = {"source": str(source) if source else None, "time": dt.datetime.now().isoformat()}
+    write_text(path.with_suffix(".json"), json.dumps(meta))
+    return path
+
+
 def pending_autosave() -> dict | None:
     """{"path", "source", "time"} when an autosave from an unclean exit is present."""
     path = autosave_path()
@@ -201,7 +218,13 @@ def pending_autosave() -> dict | None:
         meta = json.loads(meta_path.read_text("utf-8")) if meta_path.is_file() else {}
     except (OSError, ValueError):
         meta = {}
-    return {"path": path, "source": meta.get("source"), "time": meta.get("time", "")}
+    meta = meta if isinstance(meta, dict) else {}
+    source = meta.get("source")
+    return {
+        "path": path,
+        "source": source if isinstance(source, str) else None,
+        "time": str(meta.get("time") or ""),
+    }
 
 
 def clear_autosave() -> None:
@@ -229,7 +252,7 @@ def set_auto_update(on: bool) -> None:
 def github_token() -> str:
     """Token for the private release repository (stored as plain text in prefs.json,
     which lives in the user's own data folder)."""
-    return load_prefs().get("github_token", "")
+    return str(load_prefs().get("github_token") or "")
 
 
 def set_github_token(value: str) -> None:
@@ -244,8 +267,8 @@ def set_github_token(value: str) -> None:
 def update_check_due(hours: float) -> bool:
     last = load_prefs().get("last_update_check")
     try:
-        when = dt.datetime.fromisoformat(last) if last else None
-    except ValueError:
+        when = dt.datetime.fromisoformat(last).replace(tzinfo=None) if last else None
+    except (ValueError, TypeError):
         when = None
     return when is None or dt.datetime.now() - when > dt.timedelta(hours=hours)
 

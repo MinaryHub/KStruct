@@ -6,7 +6,7 @@ import pytest
 from kstruct.fem.assembly import TooLarge
 from kstruct.fem.estimate import solve_estimate
 from kstruct.fem.mesh import FEMesh
-from kstruct.model import AnalysisKind, Connection, ConnectionKind, FaceRef, Floor, Project
+from kstruct.model import AnalysisKind, Connection, ConnectionKind, FaceRef, Floor, Project, Wall
 
 LIMIT = 300_000  # the direct solvers' size (PARDISO's; smaller without MKL)
 
@@ -60,6 +60,25 @@ def test_a_floor_too_large_for_contact_points_to_fixing_the_faces_on_it():
     assert warning and "완전 고정" in text and "300,000" in text
     project.floor = None
     assert not solve_estimate(project, _mesh(200_000, 120_000))[1]
+
+
+def test_heat_has_one_unknown_per_node_and_a_leaning_wall_is_contact():
+    project = Project(analysis=AnalysisKind.THERMAL)
+    assert "미지수 12,500개" in solve_estimate(project, _mesh(12_500, 6_500))[0]
+    project = Project(walls=[Wall(0, 0.0, attached=False)])
+    assert "접촉" in solve_estimate(project, _mesh(12_500, 6_500))[0]
+    assert "계산할 수 없습니다" in solve_estimate(project, _mesh(200_000, 120_000))[0]
+    project.walls[0].attached = True  # fastened: no contact to solve
+    assert not solve_estimate(project, _mesh(200_000, 120_000))[1]
+
+
+def test_the_advice_fits_the_mesh_as_it_is_set():
+    """Never 'lower the quality' when it is at its lowest already."""
+    project = Project(floor=Floor(0.0, 0.3), mesh_quality="coarse")
+    text, _ = solve_estimate(project, _mesh(200_000, 120_000))
+    assert "품질을 한 단계 낮추" not in text and "꺼 보세요" in text
+    project.mesh_quality = "normal"
+    assert "품질을 한 단계 낮추" in solve_estimate(project, _mesh(200_000, 120_000))[0]
 
 
 def test_a_wall_to_lean_on_is_a_contact_run_too():

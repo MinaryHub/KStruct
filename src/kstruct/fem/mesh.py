@@ -19,12 +19,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from kstruct.geometry.samples import write_step
 from kstruct.geometry.tessellate import bounding_diagonal
-from kstruct.i18n import tr
+from kstruct.i18n import tr, tr_data
 from kstruct.model import FaceRef, Project
 
 MESH_TIMEOUT = 600  # seconds per part before the meshing process is killed
@@ -37,14 +38,21 @@ class MeshPreset:
     divisions: float  # model diagonal / global element size
     grading: float  # Netgen size grading (smaller = smoother transitions, more elements)
     layers: int  # elements wanted through a wall: local size <= thickness / layers
+    # long thin parts (a 1 m square tube with a 3 mm wall) would need hundreds of thousands
+    # of nodes at that size: past this many the elements get longer, up to `longest` times
+    # the thickness. One quadratic element through the wall still bends as theory says
+    # (tube and plate: 0.5 % in deflection, 2 % in stress at 5 x the thickness).
+    budget: int  # nodes
+    longest: float
 
 
 MESH_PRESETS = {
-    "coarse": MeshPreset(10.0, 0.3, 1),
-    "normal": MeshPreset(20.0, 0.3, 2),
-    "fine": MeshPreset(30.0, 0.25, 3),
-    "very_fine": MeshPreset(40.0, 0.2, 4),
+    "coarse": MeshPreset(10.0, 0.3, 1, 25_000, 6.0),
+    "normal": MeshPreset(20.0, 0.3, 2, 60_000, 5.0),
+    "fine": MeshPreset(30.0, 0.25, 3, 120_000, 3.5),
+    "very_fine": MeshPreset(40.0, 0.2, 4, 240_000, 2.5),
 }
+NODES_PER_AREA = 7.3  # nodes ~ this x wall surface / (element size)², measured
 
 
 class MeshingError(Exception):
@@ -80,7 +88,11 @@ class FEMesh:
 
 
 def _mesh_shape(
-    step_path: Path, maxh: float, face_maxh: dict[int, float] | None = None, grading=0.3
+    step_path: Path,
+    maxh: float,
+    face_maxh: dict[int, float] | None = None,
+    grading=0.3,
+    light: bool = False,
 ):
     from netgen.occ import OCCGeometry
 
@@ -94,7 +106,10 @@ def _mesh_shape(
             if 0 <= index < len(faces):
                 faces[index].maxh = float(h)
         geo = OCCGeometry(shape)
-    mesh = geo.GenerateMesh(maxh=maxh, grading=grading, closeedgefac=2.0)
+    # edges close to each other (both sides of a wall) are refined too, except when the
+    # mesh has to stay small: along a tube they cost ten times the nodes for nothing
+    close = {} if light else {"closeedgefac": 2.0}
+    mesh = geo.GenerateMesh(maxh=maxh, grading=grading, **close)
     mesh.SecondOrder()
     # copy: Coordinates() is a view into netgen memory, freed with the mesh object
     nodes = np.array(mesh.Coordinates(), dtype=float, copy=True)
@@ -159,6 +174,7 @@ def _mesh_all(
     face_maxh=None,
     grading=0.3,
     check: Callable[[], None] | None = None,
+    light: bool = False,
 ):
     """Mesh every part in worker processes (in parallel for assemblies).
 
@@ -171,7 +187,7 @@ def _mesh_all(
     face_maxh = face_maxh or [None] * len(steps)
     if os.environ.get("KSTRUCT_INPROCESS_MESH") == "1":
         return [
-            _mesh_or_raise(step, maxh, name, fh, grading)
+            _mesh_or_raise(step, maxh, name, fh, grading, light)
             for step, name, fh in zip(steps, names, face_maxh, strict=True)
         ]
     workers = max(1, min(len(steps), os.cpu_count() or 1, MAX_WORKERS))
@@ -180,7 +196,7 @@ def _mesh_all(
         ok = False
         try:
             jobs = [
-                pool.apply_async(_mesh_shape, (str(step), maxh, fh, grading))
+                pool.apply_async(_mesh_shape, (str(step), maxh, fh, grading, light))
                 for step, fh in zip(steps, face_maxh, strict=True)
             ]
             results = []
@@ -242,60 +258,101 @@ def _wait(job, deadline: float, check: Callable[[], None] | None):
             continue
 
 
-def _mesh_or_raise(step: Path, maxh: float, name: str, face_maxh=None, grading=0.3):
+def _mesh_or_raise(
+    step: Path, maxh: float, name: str, face_maxh=None, grading=0.3, light: bool = False
+):
     try:
-        return _mesh_shape(step, maxh, face_maxh, grading)
+        return _mesh_shape(step, maxh, face_maxh, grading, light)
     except Exception as e:  # netgen raises plain Exception
         raise MeshingError(
             tr("'{name}' 부품의 메시 생성에 실패했습니다: {e}", name=name, e=e)
         ) from e
 
 
-def face_sizes(
-    project: Project, quality: str | None = None
-) -> tuple[float, list[dict[int, float]], list[str]]:
-    """Global element size and, per visible part, the faces that get a smaller size:
-    thin walls (preset.layers elements through the thickness) and the user's refinements.
-    Returns (maxh, per-part {face index: size}, notes for the user)."""
+def _light(preset: MeshPreset, areas: np.ndarray, walls: np.ndarray, maxh: float) -> float:
+    """How many times longer than thickness / layers the elements of the thin walls should
+    be to keep the mesh within the preset's budget (1: it fits as it is)."""
+    sizes = np.minimum(walls / preset.layers, maxh)
+    nodes = NODES_PER_AREA * float((areas / sizes**2).sum())
+    if len(areas) == 0 or nodes <= preset.budget:
+        return 1.0
+    return float(min(np.sqrt(nodes / preset.budget), preset.longest * preset.layers))
+
+
+class Sizing(NamedTuple):
+    maxh: float  # global element size
+    per_part: list[dict[int, float]]  # per visible part, the faces that get a smaller size
+    notes: list[str]  # for the user
+    longer: float  # > 1: thin walls got elements this much longer than usual
+
+
+def face_sizes(project: Project, quality: str | None = None) -> Sizing:
+    """Global element size and the faces that get a smaller size: thin walls (preset.layers
+    elements through the thickness, unless that makes too many) and the user's refinements."""
+    from kstruct.geometry.face_info import face_info
+    from kstruct.geometry.tessellate import faces_of
     from kstruct.geometry.thickness import face_thickness
 
     preset = MESH_PRESETS[quality or project.mesh_quality]
-    parts = [p for p in project.parts if p.visible]
+    parts = [p for p in project.parts if p.visible and not p.weight_only]
     diag = max(bounding_diagonal(p.shape) for p in parts)
     maxh = diag / preset.divisions
     per_part, notes = [], []
+    thin = []  # per part {face: thickness}
+    areas, walls = [], []
     for part in parts:
-        sizes: dict[int, float] = {}
-        thin = []
-        for index, t in face_thickness(part.shape).items():
-            wanted = t / preset.layers
-            if wanted < maxh:
-                sizes[index] = max(wanted, 1e-3 * diag)
-                thin.append(t)
-        if thin:
-            prefix = f"{part.name}: " if len(parts) > 1 else ""
-            notes.append(
-                tr(
-                    "{prefix}얇은 부분(두께 약 {t_min:.3g}~{t_max:.3g} mm) {n}개 면의 "
-                    "요소를 {size:.3g} mm로 줄여 두께 방향으로 {layers}개 이상 "
-                    "넣었습니다.",
-                    prefix=prefix,
-                    t_min=min(thin),
-                    t_max=max(thin),
-                    n=len(thin),
-                    size=min(sizes.values()),
-                    layers=preset.layers,
-                )
+        thin.append(
+            {i: t for i, t in face_thickness(part.shape).items() if t < maxh * preset.layers}
+        )
+        faces = faces_of(part.shape) if thin[-1] else []
+        areas += [face_info(faces[i]).area for i in thin[-1]]
+        walls += list(thin[-1].values())
+    longer = _light(preset, np.array(areas), np.array(walls), maxh)
+    same: dict[tuple, tuple[list[str], dict]] = {}  # parts with the same note share it
+    for part, thickness in zip(parts, thin, strict=True):
+        sizes = {
+            i: max(min(t / preset.layers * longer, maxh), 1e-3 * diag) for i, t in thickness.items()
+        }
+        if sizes:
+            low, high = f"{min(thickness.values()):.3g}", f"{max(thickness.values()):.3g}"
+            values = dict(
+                thickness=low if low == high else f"{low}~{high}",
+                n=len(thickness),
+                size=min(sizes.values()),
+                layers=preset.layers,
             )
+            key = (values["thickness"], values["n"], f"{values['size']:.3g}")
+            same.setdefault(key, ([], values))[0].append(tr_data(part.name))
         for r in project.mesh_refinements:
             for ref in r.faces:
                 if ref.part_id == part.id:
                     sizes[ref.face_index] = min(sizes.get(ref.face_index, maxh), r.size)
         per_part.append(sizes)
+    for names, values in same.values():
+        more = tr(" 외 {n}개", n=len(names) - 2) if len(names) > 3 else ""
+        listed = ", ".join(names if len(names) <= 3 else names[:2]) + more
+        prefix = f"{listed}: " if len(parts) > 1 else ""
+        notes.append(
+            tr(
+                "{prefix}얇은 부분(두께 약 {thickness} mm) {n}개 면의 "
+                "요소를 {size:.3g} mm로 줄여 두께 방향으로 {layers}개 이상 "
+                "넣었습니다.",
+                prefix=prefix,
+                **values,
+            )
+            if longer == 1.0
+            else tr(
+                "{prefix}길고 얇은 부품이라(두께 약 {thickness} mm) 면 방향으로 긴 {size:.3g} mm "
+                "요소를 썼습니다. 휨과 처짐은 이론과 1~2 % 안에서 맞습니다. 구멍이나 "
+                "모서리 둘레의 응력을 자세히 보려면 그 면을 골라 더 세밀하게 나누세요.",
+                prefix=prefix,
+                **values,
+            )
+        )
     if project.mesh_refinements:
         n = sum(len(r.faces) for r in project.mesh_refinements)
         notes.append(tr("사용자가 지정한 면 {n}개에 더 작은 요소를 썼습니다.", n=n))
-    return maxh, per_part, notes
+    return Sizing(maxh, per_part, notes, longer)
 
 
 def generate_mesh(
@@ -304,16 +361,18 @@ def generate_mesh(
     """`check` is polled while the parts are meshed and may raise to abandon the job."""
     quality = quality or project.mesh_quality
     preset = MESH_PRESETS[quality]
-    parts = [p for p in project.parts if p.visible]
+    parts = [p for p in project.parts if p.visible and not p.weight_only]
     if not parts:
         raise MeshingError(tr("메시를 만들 부품이 없습니다."))
-    maxh, per_part, notes = face_sizes(project, quality)
+    maxh, per_part, notes, longer = face_sizes(project, quality)
 
     nodes, tets, tet_part, tris, tri_part, tri_face = [], [], [], [], [], []
     offset = 0
     with tempfile.TemporaryDirectory() as tmp:
         steps = [write_step(p.shape, Path(tmp) / f"part{p.id}.step") for p in parts]
-        meshes = _mesh_all(steps, maxh, [p.name for p in parts], per_part, preset.grading, check)
+        meshes = _mesh_all(
+            steps, maxh, [p.name for p in parts], per_part, preset.grading, check, longer > 1
+        )
         for part, (n, t, s, f) in zip(parts, meshes, strict=True):
             if len(t) == 0:
                 raise MeshingError(tr("'{name}' 부품의 메시 생성에 실패했습니다.", name=part.name))

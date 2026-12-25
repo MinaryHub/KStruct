@@ -23,7 +23,8 @@ from kstruct.model import Part, Project
 
 STEP_SUFFIXES = {".step", ".stp"}
 IGES_SUFFIXES = {".iges", ".igs"}
-SEWING_TOLERANCE = 0.01  # mm, how far apart the edges of touching surfaces may be
+# mm, how far apart the edges of touching surfaces may be: the first that closes them all
+SEWING_TOLERANCES = (1e-3, 1e-2, 5e-2)
 
 
 class GeometryImportError(Exception):
@@ -49,12 +50,25 @@ def _read_shape(path: Path) -> TopoDS_Shape:
 
 
 def _decode_name(text: str) -> str:
-    """STEP stores names as bytes; UTF-8 names come back as one code point per byte."""
-    try:
-        if text and all(ord(c) < 256 for c in text):
-            return text.encode("latin-1").decode("utf-8")
-    except UnicodeError:
-        pass
+    """STEP stores names as bytes, read here as one code point per byte (see
+    `read_named_solids`): UTF-8 by the standard (some exporters encode it twice), the
+    Korean code page from older CAD, else Latin."""
+    for _ in range(3):
+        if text.isascii() or any(ord(c) > 255 for c in text):
+            return text
+        raw = text.encode("latin-1")
+        try:
+            text = raw.decode("utf-8")
+            continue
+        except UnicodeError:
+            pass
+        try:
+            korean = raw.decode("cp949")
+        except UnicodeError:
+            return text
+        # "Größe" is valid there too, but not as Hangul
+        hangul = all(c.isascii() or 0xAC00 <= ord(c) <= 0xD7A3 for c in korean)
+        return korean if hangul else text
     return text
 
 
@@ -79,6 +93,7 @@ def read_named_solids(path: Path) -> tuple[list[tuple[str, TopoDS_Shape]], list[
     with their placements (none when the file carries no product structure), and the names
     of the bodies with open surfaces, which are left out."""
     from OCP.collections import Sequence_TDF_Label
+    from OCP.Interface import Interface_Static
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDocStd import TDocStd_Document
@@ -88,6 +103,9 @@ def read_named_solids(path: Path) -> tuple[list[tuple[str, TopoDS_Shape]], list[
     doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
+    # names byte for byte: read as UTF-8, Korean names in the old code page were lost
+    # before they reached _decode_name
+    Interface_Static.SetCVal_s("read.step.codepage", "iso8859-1")
     if reader.ReadFile(str(path)) != IFSelect_RetDone or not reader.Transfer(doc):
         return [], []
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
@@ -135,16 +153,26 @@ def _bodies(shape: TopoDS_Shape) -> tuple[list[TopoDS_Shape], int]:
     file does not say so; open ones cannot be analysed."""
     solids = _collect(shape, TopAbs_SOLID, TopAbs_SHAPE)
     loose = _collect(shape, TopAbs_SHELL, TopAbs_SOLID) + _collect(shape, TopAbs_FACE, TopAbs_SHELL)
-    if not loose:
-        return solids, 0
-    sewing = BRepBuilderAPI_Sewing(SEWING_TOLERANCE)
-    for s in loose:
+    best: tuple[list[TopoDS_Shape], int] = ([], len(loose))
+    for tolerance in SEWING_TOLERANCES if loose else ():
+        sewn, left = _sew(loose, tolerance)
+        if left < best[1] or (left == best[1] and len(sewn) > len(best[0])):
+            best = (sewn, left)
+        if left == 0:
+            break
+    return solids + best[0], best[1]
+
+
+def _sew(surfaces: list[TopoDS_Shape], tolerance: float) -> tuple[list[TopoDS_Shape], int]:
+    """(solids the surfaces close up to, number of open ones left)."""
+    sewing = BRepBuilderAPI_Sewing(tolerance)
+    for s in surfaces:
         sewing.Add(s)
     sewing.Perform()
     sewn = sewing.SewedShape()
     if sewn.IsNull():
-        return solids, len(loose)
-    left = len(_collect(sewn, TopAbs_FACE, TopAbs_SHELL))
+        return [], len(surfaces)
+    solids, left = [], len(_collect(sewn, TopAbs_FACE, TopAbs_SHELL))
     for shell in _collect(sewn, TopAbs_SHELL, TopAbs_SOLID):
         if not BRep_Tool.IsClosed_s(shell):
             left += 1
@@ -165,13 +193,14 @@ def _unique(names: list[str], stem: str) -> list[str]:
     return out
 
 
-def load_cad(path: str | Path) -> Project:
-    """Read a CAD (STEP/IGES) or mesh (STL/OBJ/glTF/3MF/FBX) file into a new Project (mm)."""
+def load_cad(path: str | Path, scale: float = 1.0) -> Project:
+    """Read a CAD (STEP/IGES) or mesh (STL/OBJ/glTF/3MF/FBX) file into a new Project (mm).
+    `scale` multiplies the coordinates of mesh files, most of which do not say their unit."""
     path = Path(path)
     from kstruct.geometry.mesh_import import MESH_SUFFIXES, load_mesh
 
     if path.suffix.lower() in MESH_SUFFIXES:
-        return load_mesh(path)
+        return load_mesh(path, scale)
 
     named: list[tuple[str, TopoDS_Shape]] = []
     left_out: list[str] = []
@@ -189,7 +218,10 @@ def load_cad(path: str | Path) -> Project:
         names = _unique([""] * len(solids), path.stem)
     if not solids:
         raise GeometryImportError(
-            tr("솔리드(속이 찬 형상)가 없습니다. 곡면만 있는 모델은 해석할 수 없습니다.")
+            tr(
+                "솔리드(속이 찬 형상)가 없습니다. 이 파일에는 서로 이어지지 않는 면만 있어 "
+                "해석할 수 없습니다. CAD에서 솔리드로 만들어 STEP으로 저장해 주세요."
+            )
         )
 
     project = Project(source_path=path)

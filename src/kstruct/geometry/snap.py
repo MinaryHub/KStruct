@@ -24,7 +24,7 @@ import numpy as np
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
 
-from kstruct.geometry.assembly import bounds
+from kstruct.geometry.assembly import bounds, cylinder_extent
 from kstruct.geometry.face_info import faces_centroid, outward_normal
 from kstruct.geometry.tessellate import faces_of
 
@@ -71,16 +71,7 @@ def features(shape) -> Features:
             point = np.array(cyl.Axis().Location().Coord())
             d = np.array(cyl.Axis().Direction().Coord())
             d /= np.linalg.norm(d)
-            flo, fhi = bounds([face])
-            corners = np.array(
-                [
-                    [x, y, z]
-                    for x in (flo[0], fhi[0])
-                    for y in (flo[1], fhi[1])
-                    for z in (flo[2], fhi[2])
-                ]
-            )
-            s = (corners - point) @ d
+            s = cylinder_extent(face, point, d)
             axes.append((point, d, float(cyl.Radius()), float(s.min()), float(s.max())))
         elif surf.GetType() == GeomAbs_Plane:  # a plane without an orientation: skip
             continue

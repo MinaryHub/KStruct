@@ -18,6 +18,7 @@ from kstruct.model import (
     LoadCase,
     LoadKind,
 )
+from kstruct.report.summary import factor_text
 from kstruct.ui import main_window as mw
 from kstruct.ui import prefs
 
@@ -203,6 +204,8 @@ def test_a_deleted_parts_number_is_not_given_out_again(qtbot, monkeypatch):
 
 def test_delete_key_removes_what_is_selected(qtbot, monkeypatch):
     window = _window(qtbot, "two_plates")
+    window.project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(1, 0)])]  # goes with it
+    window._project_changed()
     asked = []
     monkeypatch.setattr(window, "_confirm", lambda text: asked.append(text) or True)
     panel = window.panels[mw.STEP_OPEN]
@@ -298,7 +301,7 @@ def test_run_comparison_is_by_load_case(qtbot):
     panel = _solve(window, qtbot)
     for i, (name, _, _s) in enumerate(window.case_results):
         window.select_case(i)
-        assert f"{first[name]:.2f} →" in panel.summary.text()
+        assert f"{factor_text(first[name])} →" in panel.summary.text()
         assert f"'{name}'" in panel.summary.text()
     window.select_case(2)  # the envelope is no run of its own
     assert "이전 해석과 비교" not in panel.summary.text()
@@ -350,6 +353,7 @@ def test_mesh_check_can_be_cancelled(qtbot, monkeypatch):
         return real(project, *args, **kwargs)
 
     monkeypatch.setattr(mw, "generate_mesh", slow)
+    panel.mesh_check_box.set_open(True)
     window.check_mesh()
     assert panel.cancel.isVisible() and not panel.mesh_check.isEnabled()
     window.solve()  # says why nothing happens
@@ -477,9 +481,11 @@ def test_the_hint_of_a_step_goes_with_the_step(qtbot):
     window = _window(qtbot)
     window.open_sample("bracket")
     window._go(mw.STEP_LOAD)
-    assert "힘을 받는 면" in window.statusBar().currentMessage()
+    assert "힘을 받는 면" in window.guide.text.text()
+    window.statusBar().showMessage("about the loads")
     window._go(mw.STEP_OPEN)
-    assert "힘을 받는 면" not in window.statusBar().currentMessage()
+    assert "힘을 받는 면" not in window.guide.text.text()
+    assert not window.statusBar().currentMessage()
 
 
 def test_unsaved_work_is_written_down_before_a_long_run(qtbot, held, monkeypatch, tmp_path):

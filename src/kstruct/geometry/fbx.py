@@ -83,6 +83,8 @@ def _read_binary(data: bytes) -> Node:
         pos += 1
         if end == 0:
             return None, pos
+        if not pos <= end <= len(data):  # an offset pointing backwards would loop for ever
+            raise FbxError("FBX node ends outside the file", internal=True)
         name = data[pos : pos + name_len].decode("ascii", "replace")
         pos += name_len
         node = Node(name)
@@ -243,9 +245,12 @@ def _geometric_matrix(model: Node) -> np.ndarray:
 def _upright(settings: dict[str, list]) -> np.ndarray:
     """Turns the file's up axis (Y in most files) to Z, where gravity and the floor are."""
     m = np.eye(4)
-    if int(settings.get("UpAxis", [2])[0]) == 1:
-        s = 1.0 if int(settings.get("UpAxisSign", [1])[0]) >= 0 else -1.0
+    up = int(settings.get("UpAxis", [2])[0])
+    s = 1.0 if int(settings.get("UpAxisSign", [1])[0]) >= 0 else -1.0
+    if up == 1:
         m[:3, :3] = [[1, 0, 0], [0, 0, -s], [0, s, 0]]
+    elif up == 0:
+        m[:3, :3] = [[0, s, 0], [0, 0, 1], [s, 0, 0]]
     return m
 
 

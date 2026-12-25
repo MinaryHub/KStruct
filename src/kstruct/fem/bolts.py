@@ -10,6 +10,10 @@ so that in the preload-only state every bolt carries exactly its target P; that 
 then kept while the external loads act. The reported axial force is the force really
 acting in the model, N = pull + k_a·elongation, so bolts, contact and fixtures are always
 in equilibrium and the external load shares between bolt and clamped parts naturally.
+
+With thermal loads a bolt warms up like the parts at its ends and gets longer by itself:
+its pull drops by k_a·α·ΔT·grip (`thermal_pulls`), so only the *difference* between the
+expansion of the bolt and of the clamped parts changes its force.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ class BoltGrade:
     tensile: float  # Rm, MPa
     proof: float  # Rp, MPa
     E: float
+    alpha: float  # thermal expansion, 1/K
 
 
 @cache
@@ -62,7 +67,10 @@ def sizes() -> dict[str, BoltSize]:
 
 
 def grades() -> dict[str, BoltGrade]:
-    return {g["name"]: BoltGrade(g["name"], g["Rm"], g["Rp"], g["E"]) for g in _data()["grades"]}
+    return {
+        g["name"]: BoltGrade(g["name"], g["Rm"], g["Rp"], g["E"], g["alpha"])
+        for g in _data()["grades"]
+    }
 
 
 def suggest_size(hole_diameter: float) -> str:
@@ -96,6 +104,7 @@ class BoltConnector:
     length: float
     k_axial: float
     k_shear: float
+    grip: float = 0.0  # distance between what the bolt pulls together, mm
 
     def gradients(self, n_dof: int) -> list[sp.csr_matrix]:
         """Row vectors c (1 x n_dof): axial elongation and two transverse slips."""
@@ -123,8 +132,46 @@ class BoltConnector:
         return rows
 
 
-def _face_weights(mesh: FEMesh, ref: FaceRef) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    tris = mesh.tris[mesh.face_tris([ref])]
+def hole_wall(project: Project, mesh: FEMesh, ref: FaceRef) -> list[FaceRef]:
+    """The picked wall and the rest of the same hole: CAD programs often split a hole into
+    two half cylinders, and a bolt fills all of it (another hole further along the same
+    axis, like the second lug of a clevis, is not part of it)."""
+    faces = faces_of(project.part(ref.part_id).shape)
+    point, axis, diameter = hole_axis(project, ref)
+
+    def along(face_ref: FaceRef) -> tuple[float, float]:
+        nodes = mesh.face_nodes([face_ref])
+        if len(nodes) == 0:
+            return 0.0, 0.0
+        s = (mesh.nodes[nodes] - point) @ axis
+        return float(s.min()), float(s.max())
+
+    lo, hi = along(ref)
+    out = [ref]
+    for i, face in enumerate(faces):
+        surface = BRepAdaptor_Surface(face)
+        if (
+            i == ref.face_index
+            or surface.GetType() != GeomAbs_Cylinder
+            or face.Orientation() != faces[ref.face_index].Orientation()
+        ):
+            continue
+        cylinder = surface.Cylinder()
+        offset = np.array(cylinder.Axis().Location().Coord()) - point
+        off_axis = np.linalg.norm(offset - (offset @ axis) * axis)
+        parallel = abs(np.array(cylinder.Axis().Direction().Coord()) @ axis)
+        tol = 1e-3 * diameter
+        if abs(2 * cylinder.Radius() - diameter) > tol or off_axis > tol or parallel < 1 - 1e-6:
+            continue
+        other = FaceRef(ref.part_id, i)
+        lo2, hi2 = along(other)
+        if min(hi, hi2) - max(lo, lo2) > 0.5 * min(hi - lo, hi2 - lo2):
+            out.append(other)
+    return out
+
+
+def _face_weights(mesh: FEMesh, refs: list[FaceRef]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    tris = mesh.tris[mesh.face_tris(refs)]
     if len(tris) == 0:
         raise ConstraintError(tr("볼트 구멍 면이 메시에 없습니다. 메시를 다시 만들어 주세요."))
     weights, _, _ = tet10.tri6_load_weights(mesh.nodes[tris])
@@ -166,9 +213,12 @@ def build_bolts(project: Project, mesh: FEMesh) -> list[BoltConnector]:
     out = []
     for bolt in project.bolts:
         size, grade = sizes()[bolt.size], grades()[bolt.grade]
-        na, wa, ca = _face_weights(mesh, bolt.hole_a)
-        nb, wb, cb = _face_weights(mesh, bolt.hole_b)
-        _, direction, hole_d = hole_axis(project, bolt.hole_a)
+        na, wa, ca = _face_weights(mesh, hole_wall(project, mesh, bolt.hole_a))
+        nb, wb, cb = _face_weights(mesh, hole_wall(project, mesh, bolt.hole_b))
+        point, direction, hole_d = hole_axis(project, bolt.hole_a)
+        # measure from the hole's own axis: a wall that does not go all the way round (or
+        # with other holes drilled into it) has its centroid beside it
+        ca = point + ((ca - point) @ direction) * direction
         axis = direction if float((cb - ca) @ direction) >= 0 else -direction
         s_a = (mesh.nodes[na] - ca) @ axis
         s_b = (mesh.nodes[nb] - ca) @ axis
@@ -185,7 +235,8 @@ def build_bolts(project: Project, mesh: FEMesh) -> list[BoltConnector]:
         inertia = np.pi * size.d**4 / 64
         k_axial = grade.E * area / length
         k_shear = min(12 * grade.E * inertia / length**3, grade.E / 2.6 * area / length)
-        out.append(BoltConnector(bolt, attach_a, attach_b, axis, length, k_axial, k_shear))
+        grip = max(float(end_b - end_a), 0.0)
+        out.append(BoltConnector(bolt, attach_a, attach_b, axis, length, k_axial, k_shear, grip))
     return out
 
 
@@ -202,6 +253,19 @@ def bolt_stiffness_and_preload(
         pull = c.bolt.preload if pulls is None else pulls[i]
         f -= pull * axial.toarray().ravel()
     return K.tocsr(), f
+
+
+def thermal_pulls(connectors: list[BoltConnector], dT: np.ndarray | None) -> np.ndarray:
+    """(n_bolts,) change of each bolt's pull because the bolt itself expands: it is as warm
+    as the parts under its head and nut, dT per node from the stress-free state."""
+    if dT is None or not connectors:
+        return np.zeros(len(connectors))
+    out = []
+    for c in connectors:
+        (na, wa), (nb, wb) = c.weights_a, c.weights_b
+        warm = 0.5 * float(dT[na] @ wa + dT[nb] @ wb)
+        out.append(-c.k_axial * grades()[c.bolt.grade].alpha * warm * c.grip)
+    return np.array(out)
 
 
 def axial_vectors(connectors: list[BoltConnector], n_dof: int) -> np.ndarray:

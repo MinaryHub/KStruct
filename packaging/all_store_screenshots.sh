@@ -6,7 +6,8 @@ set -euo pipefail
 lang="${1:-en}"
 base="docs/screenshots"
 [ "$lang" = "en" ] || base="docs/screenshots/$lang"
-scenes=(01_welcome 02_setup 03_stress 04_safety 05_bolts 06_modal 07_thermal 08_nonlinear)
+scenes=(01_welcome 02_setup 03_stress 04_safety 05_bolts 06_modal 07_thermal 08_nonlinear
+        10_real_things 11_will_it_hold)
 shoot() {  # scale, width, height, folder
   mkdir -p "$base/$4"
   for s in "${scenes[@]}"; do
