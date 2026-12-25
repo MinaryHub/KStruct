@@ -96,16 +96,8 @@ def main():
         for p in pr.parts:
             p.material_id = os.environ.get("BOLT_MAT", "s355")
         pr.connections[0].kind = ConnectionKind.CONTACT
-        win._go(mw.STEP_FIXTURE)
-        panel = win.panels[mw.STEP_FIXTURE]
-        for x, y in ((10, 10), (70, 10), (40, 50)):
-            win.viewer.set_selection(
-                [
-                    FaceRef(0, face_at(lower, (x + 5.5, y, 2.5))),
-                    FaceRef(1, face_at(upper, (x + 5.5, y, 7.5))),
-                ]
-            )
-            panel._add_bolt()
+        win._go(mw.STEP_OPEN)
+        win.panels[mw.STEP_OPEN].bolt_box.add_aligned()  # a bolt in every pair of holes
         for b in pr.bolts:
             b.grade = os.environ.get("BOLT_GRADE", "10.9")
         pr.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(lower, (40, 30, 0)))])]
@@ -119,6 +111,16 @@ def main():
         win._go(mw.STEP_SOLVE)
         win.solve()
         after_result(lambda: field("vm"))
+    elif base == "10_real_things":  # building with stock and things off the shelf
+        win.open_sample("bench")
+        win._go(mw.STEP_OPEN)
+        win.viewer.select_parts([4])  # the board: the tools for it show
+        shoot()
+    elif base == "11_will_it_hold":
+        win.open_sample("bench")
+        win.project.mesh_quality = "coarse"
+        win.simulate()
+        after_result(lambda: None)
     elif base == "06_modal":
         s, back, top = bracket()
         win.project.fixtures = [Fixture(FixtureKind.FIXED, [back])]

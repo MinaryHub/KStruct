@@ -18,15 +18,17 @@
 | `07_thermal.png` | 열 | 열 입력·대류·복사로 온도 분포를 구합니다. |
 | `08_nonlinear.png` | 항복 이후(비선형) | 재료가 항복한 뒤의 영구 변형과 무너지는 하중까지 계산합니다. |
 | `09_dark_theme.png` | 어두운 화면 | 밝은/어두운 화면을 고를 수 있습니다. |
+| `10_real_things.png` | 실제 물건으로 조립 | 자재와 물건을 꺼내 올려놓고 다리를 달아 조립합니다. |
+| `11_will_it_hold.png` | 바로 시뮬레이션 결과 | 사람과 상자를 올린 작업대가 버티는지, 얼마까지 올려도 되는지 알려 줍니다. |
 
-예제 모델(브래킷 S355 3 kN, 볼트 체결 판 S355 + M10 10.9 세 개)로 실제 해석한 화면이며, 다시 만들려면:
+예제 모델(브래킷 S355 3 kN, 볼트 체결 판 S355 + M10 10.9 세 개, 작업대)로 실제 해석한 화면이며, 다시 만들려면:
 
 ```
 KSTRUCT_LANG=en QT_SCALE_FACTOR=1.5 xvfb-run -a uv run python packaging/store_screenshots.py 03_stress docs/screenshots/1920x1080/03_stress.png 1280 720
 KSTRUCT_LANG=en QT_SCALE_FACTOR=2   xvfb-run -a uv run python packaging/store_screenshots.py 03_stress docs/screenshots/2880x1800/03_stress.png 1440 900
 ```
 
-장면 이름: `01_welcome 02_setup 03_stress 04_safety 05_bolts 06_modal 07_thermal 08_nonlinear`, 어두운 화면은 장면 이름 뒤에 `_dark`(예: `03_stress_dark` → `09_dark_theme.png`).
+장면 이름: `01_welcome 02_setup 03_stress 04_safety 05_bolts 06_modal 07_thermal 08_nonlinear 10_real_things 11_will_it_hold`, 어두운 화면은 장면 이름 뒤에 `_dark`(예: `03_stress_dark` → `09_dark_theme.png`).
 
 전부 다시 만들기:
 
@@ -46,4 +48,6 @@ xvfb-run -a -s "-screen 0 3000x2000x24" ./packaging/all_store_screenshots.sh ko 
 | `07_thermal.png` | Temperature distribution from heat input, convection and radiation. |
 | `08_nonlinear.png` | Beyond yield: permanent deformation and the load at which the part gives way. |
 | `09_dark_theme.png` | Light and dark appearance. |
+| `10_real_things.png` | Build with real stock and things: put them on, add legs, fix. |
+| `11_will_it_hold.png` | One click tells whether the bench holds, and how much more it can carry. |
 

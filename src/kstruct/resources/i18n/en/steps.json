@@ -305,7 +305,7 @@
  "해석 전 확인": "Check before solving",
  "단축키 F5": "Shortcut F5",
  "이 모델에는 그런 면이 없습니다. 3D 화면에서 직접 클릭하세요.": "This model has no such face. Click it in the 3D view.",
- "자세한 설정 (반복 하중·항복·큰 변형)": "Details (repeated load, yielding, large deformation)",
+ "자세한 설정 (반복 하중·항복·큰 변형)": "Details (fatigue, yielding, large movement)",
  "✔ 면 {n}개 선택: {faces}": "✔ {n} face(s) selected: {faces}",
  "3D 화면에서 면을 클릭하세요. 여러 면은 Ctrl을 누른 채 클릭합니다.": "Click a face in the 3D view. Hold Ctrl to click several.",
  "고치러 가기": "Go and fix it",

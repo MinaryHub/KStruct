@@ -1,6 +1,7 @@
 """The window's everyday conveniences: change what has been set, type a weight, keep a
 result over changes that do not matter to it, larger text, own materials."""
 
+import numpy as np
 import pytest
 
 from kstruct.geometry.face_info import face_at
@@ -167,3 +168,57 @@ def test_a_copied_material_keeps_what_the_form_does_not_show(qtbot):
     assert changed.tangent_modulus is None and changed.compressive_strength is None
     stress = quantity(system, "stress")
     assert stress.show(changed.tensile_strength) == pytest.approx(dialog.uts.value())
+
+
+@pytest.mark.parametrize("language", ["ko", "en"])
+@pytest.mark.parametrize("target", [1.0, 1.1, 1.5, 3.0, 8.0])
+def test_the_captions_of_the_safety_scale_do_not_overlap(qtbot, language, target):
+    from kstruct import i18n
+    from kstruct.ui.widgets import SafetyGauge
+
+    i18n.set_language(language)
+    try:
+        gauge = SafetyGauge()
+        qtbot.addWidget(gauge)
+        gauge.resize(260, gauge.sizeHint().height())
+        gauge.set_data(1.2, target)
+        metrics = gauge.fontMetrics()
+        placed = gauge._captions(lambda v: 260 * min(v / gauge.span(), 1.0), metrics)
+        end = -1.0
+        for start, text in placed:
+            assert start > end
+            end = start + metrics.horizontalAdvance(text)
+        assert end <= 260
+        assert not gauge.grab().isNull()
+    finally:
+        i18n.set_language("ko")
+
+
+def test_the_colour_bar_and_the_moved_model_stay_inside_the_view(window, qtbot):
+    from kstruct.ui import main_window as mw
+
+    window.solve()
+    qtbot.waitUntil(lambda: window.result is not None, timeout=120_000)
+    window._go(mw.STEP_RESULT)
+    viewer, mesh, result = window.viewer, window.mesh, window.result
+    panel = window.panels[mw.STEP_RESULT]
+    for i in range(panel.field.count()):
+        panel.field.setCurrentIndex(i)
+        ((title, bar),) = viewer.plotter.scalar_bars.items()
+        middle = bar.GetPosition()[0] + bar.GetWidth() / 2
+        assert middle <= 0.93, title  # half the shortest title still fits
+
+    camera = viewer.plotter.renderer.GetActiveCamera()
+    field = viewer._result_field
+    diagonal = float(np.linalg.norm(np.ptp(mesh.nodes, axis=0)))
+    far = 0.6 * diagonal / float(np.abs(result.displacement).max())
+    viewer.fit()
+    before = camera.GetParallelScale(), camera.GetPosition()
+    viewer.show_result(mesh, result.displacement, field, 0.0)
+    assert (camera.GetParallelScale(), camera.GetPosition()) == before
+    viewer.show_result(mesh, result.displacement, field, far)
+    assert viewer._in_view(mesh.nodes + far * result.displacement)
+    camera.Zoom(4.0)  # looking closely at something: the view is left alone
+    near = camera.GetPosition(), camera.GetViewAngle()
+    viewer.show_result(mesh, result.displacement, field, far)
+    assert (camera.GetPosition(), camera.GetViewAngle()) == near

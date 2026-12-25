@@ -99,3 +99,17 @@ def test_nothing_is_cut_off_at_1280x720(qtbot, language):
             problems.append(f"tool bar {bar.objectName() or bar.windowTitle()!r} overflows")
     window.viewer.shutdown()
     assert not problems, "\n".join(problems)
+
+
+def test_the_start_page_is_not_cut_off(qtbot, language):
+    from kstruct.ui.main_window import MainWindow
+
+    window = MainWindow()
+    window.ask_before_close = False
+    qtbot.addWidget(window)
+    window.resize(WIDTH, HEIGHT)
+    window.show()
+    qtbot.wait(50)
+    problems = _clipped(window.pane.widget(0))
+    window.viewer.shutdown()
+    assert not problems, "\n".join(problems)

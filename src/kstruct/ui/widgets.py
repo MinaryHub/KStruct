@@ -242,6 +242,21 @@ class SafetyGauge(QWidget):
         """Safety factor at the right end of the scale."""
         return 2.0 * max(self.target, 1.0)
 
+    def _captions(self, x, metrics) -> list[tuple[float, str]]:
+        """(left edge, text) of the captions under the two limits: centred on their marks,
+        moved apart where a recommendation close to 1 would write them over each other."""
+        texts = [tr("한계 1.0"), tr("권장 {target:g}", target=self.target)]
+        low, high = (metrics.horizontalAdvance(text) + 2 for text in texts)
+        a, b = x(1.0) - low / 2, x(self.target) - high / 2
+        if self.target <= 1.0:  # one and the same mark
+            return [(min(max(b, 0.0), self.width() - high), texts[1])]
+        overlap = a + low + 12 - b
+        if overlap > 0:
+            a, b = a - overlap / 2, b + overlap / 2
+        a = max(a, 0.0)
+        b = min(max(b, a + low + 12), self.width() - high)
+        return [(a, texts[0]), (b, texts[1])]
+
     def paintEvent(self, _event) -> None:  # noqa: N802 (Qt override)
         t = theme.current()
         p = QPainter(self)
@@ -275,20 +290,13 @@ class SafetyGauge(QWidget):
         below = QRectF(0, top + thick + 3, self.width(), line)
         metrics = p.fontMetrics()
 
-        def under(value: float, text: str) -> None:
-            w = metrics.horizontalAdvance(text) + 2
-            pos = min(max(x(value) - w / 2, 0.0), self.width() - w)
-            p.drawText(
-                QRectF(pos, below.top(), w, below.height()), Qt.AlignmentFlag.AlignCenter, text
-            )
-
         for value in (1.0, self.target):
             p.setPen(QPen(QColor(t.surface), 2))
             p.drawLine(QPointF(x(value), top), QPointF(x(value), top + thick))
         p.setPen(QColor(t.muted))
-        under(1.0, tr("한계 1.0"))
-        if x(self.target) - x(1.0) > metrics.horizontalAdvance(tr("한계 1.0")) * 0.75 + 14:
-            under(self.target, tr("권장 {target:g}", target=self.target))
+        for start, text in self._captions(x, metrics):
+            width = metrics.horizontalAdvance(text) + 2
+            p.drawText(QRectF(start, below.top(), width, line), Qt.AlignmentFlag.AlignCenter, text)
 
         # the marker with the number
         mx = min(max(x(self.fos), left + 5), right - 5)

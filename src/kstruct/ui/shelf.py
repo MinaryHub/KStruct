@@ -3,6 +3,8 @@ weight (geometry/catalog.py), as pictures to click or to drag into the 3D view."
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 from PySide6.QtCore import QMimeData, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
@@ -33,6 +35,7 @@ from kstruct.units import fmt, quantity, system_of
 
 MIME = "application/x-kstruct-item"  # what a picture dragged off the shelf carries
 ICON = 56  # px
+DRAW_SHARE = 0.06  # s of drawing pictures at a stretch
 CELL_WIDTH, CELL_HEIGHT = 90, 100  # px, at least; the columns share the width of the panel
 
 LEG_LENGTH = 700.0  # mm: a table's
@@ -157,8 +160,11 @@ class ItemShelf(QWidget):
         )
         box.addWidget(self.list)
         self._icons: dict[tuple[str, str], QIcon] = {}
+        blank = QPixmap(ICON, ICON)
+        blank.fill(Qt.GlobalColor.transparent)
+        self._blank = QIcon(blank)
         self._todo: list[QListWidgetItem] = []
-        self._timer = QTimer(self)  # pictures are drawn one by one, after the panel shows
+        self._timer = QTimer(self)  # the pictures are drawn after the panel shows
         self._timer.setInterval(0)
         self._timer.timeout.connect(self._draw_next)
         self.show_group(catalog.groups()[0][0])
@@ -196,6 +202,7 @@ class ItemShelf(QWidget):
             if icon is not None:
                 entry.setIcon(icon)
             else:
+                entry.setIcon(self._blank)  # keeps its place: the names do not jump
                 self._todo.append(entry)
         self.list.fit()
         if self._todo:
@@ -205,9 +212,12 @@ class ItemShelf(QWidget):
         if not self._todo or not self.isVisible():
             self._timer.stop()
             return
-        entry = self._todo.pop(0)
-        item_id = entry.data(Qt.ItemDataRole.UserRole)
-        entry.setIcon(self._icon(item_id))
+        # a few at a time: one per turn of the event loop waited for a redraw of the 3D
+        # view each, and the shelf filled up over seconds
+        start = time.perf_counter()
+        while self._todo and time.perf_counter() - start < DRAW_SHARE:
+            entry = self._todo.pop(0)
+            entry.setIcon(self._icon(entry.data(Qt.ItemDataRole.UserRole)))
 
     def _icon(self, item_id: str) -> QIcon:
         t = theme.current()

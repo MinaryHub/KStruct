@@ -14,7 +14,7 @@ from pyvistaqt import QtInteractor
 from scipy.spatial import cKDTree
 from vtkmodules.vtkCommonCore import VTK_FONT_FILE
 from vtkmodules.vtkCommonDataModel import vtkDataObject, vtkSelectionNode
-from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkHardwareSelector
+from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkHardwareSelector, vtkTextActor
 
 from kstruct.fem.mesh import FEMesh
 from kstruct.geometry import tessellate
@@ -50,6 +50,7 @@ PREVIEW_OPACITY = 0.45  # arrow of a load that has not been added yet
 BOLT_COLOR = "#4a4f57"
 CLICK_TOLERANCE_PX = 4  # press/release further apart than this is a rotate, not a click
 SNAP_PX = 12  # a dragged part snaps to faces / holes / planes within this many pixels
+BAR_LEFT = 0.88  # left edge of the colour bar, as a share of the view
 GIZMO_PX = 90  # length of the move gizmo's arrows on screen
 GIZMO_COLORS = ("#e5484d", "#30a46c", "#3e63dd")  # X, Y, Z (the usual red, green, blue)
 RING_RADIUS = 0.72  # turn rings of the gizmo, as a share of the arrow length
@@ -1004,7 +1005,7 @@ class ModelViewer(QWidget):
             scalar_bar_args={
                 "title": field.title,
                 "vertical": True,
-                "position_x": 0.88,
+                "position_x": BAR_LEFT,
                 "position_y": 0.15,
                 "height": 0.7,
                 "fmt": "%.3g",
@@ -1012,6 +1013,8 @@ class ModelViewer(QWidget):
             },
         )
         _use_korean_font(self.plotter.scalar_bars[field.title])
+        self._place_bar()
+        self._keep_in_view(mesh.nodes, points, 2 * mesh.nodes - points if symmetric else points)
         # undeformed outline for reference
         outline = (
             _surface_grid(mesh, mesh.nodes)
@@ -1052,6 +1055,44 @@ class ModelViewer(QWidget):
         if self._animated and self._anim_surface is not None:
             self._anim_timer.start()
         self.plotter.render()
+
+    def _place_bar(self) -> None:
+        """The colour bar at the right edge, further in when its title needs the room: the
+        title is centred over it, and "Plastic strain (%)" ran out of the view."""
+        renderer = self.plotter.renderer
+        width = max(renderer.GetSize()[0], 1)
+        for title, bar in self.plotter.scalar_bars.items():
+            text = vtkTextActor()
+            text.SetInput(title)
+            text.GetTextProperty().ShallowCopy(bar.GetTitleTextProperty())
+            size = [0, 0]
+            text.GetSize(renderer, size)
+            half = (0.5 * size[0] + 8) / width
+            _, bottom = bar.GetPosition()
+            bar.SetPosition(max(min(BAR_LEFT, 1.0 - half - 0.5 * bar.GetWidth()), 0.0), bottom)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        if self._result_actor is not None:
+            QTimer.singleShot(0, self, self._place_bar)
+
+    def _in_view(self, points: np.ndarray) -> bool:
+        renderer = self.plotter.renderer
+        m = renderer.GetActiveCamera().GetCompositeProjectionTransformMatrix(
+            renderer.GetTiledAspectRatio(), -1.0, 1.0
+        )
+        m = np.array([[m.GetElement(i, j) for j in range(4)] for i in range(4)])
+        p = np.column_stack([points, np.ones(len(points))]) @ m.T
+        ahead = p[:, 3] > 0
+        return bool(ahead.all() and (np.abs(p[:, :2]) <= p[:, 3:]).all())
+
+    def _keep_in_view(self, shape: np.ndarray, *reached: np.ndarray) -> None:
+        """Step back when the (magnified) movement leaves a view that shows the whole
+        model. A view closer than that is the user's: it stays."""
+        if self._in_view(shape) and not all(self._in_view(p) for p in reached):
+            every = np.vstack([shape, *reached])
+            lo, hi = every.min(axis=0), every.max(axis=0)
+            self.plotter.renderer.ResetCamera(*np.column_stack([lo, hi]).ravel())
 
     def extremes(self, where: np.ndarray, values: np.ndarray, field: ResultField) -> list:
         """[(label, position, value)] of the marked ends of the field."""

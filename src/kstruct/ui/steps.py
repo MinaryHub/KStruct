@@ -351,10 +351,15 @@ class StepPanel(QWidget):
         self.layout_ = QVBoxLayout(self)
         self.layout_.addWidget(_title(title, key))
 
+    def event(self, event: QEvent) -> bool:
+        # what appears, unfolds or gets a longer text may need a wider side bar: known
+        # only once the layout has been asked again, after the step was opened
+        if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
+            QTimer.singleShot(0, self, self.app.fit_side)
+        return super().event(event)
+
     def add(self, widget: QWidget, stretch: int = 0) -> QWidget:
         self.layout_.addWidget(widget, stretch)
-        if isinstance(widget, Section):  # what unfolds may need a wider side bar
-            widget.toggled.connect(lambda _on: QTimer.singleShot(0, self.app.fit_side))
         return widget
 
     def refresh(self) -> None:
