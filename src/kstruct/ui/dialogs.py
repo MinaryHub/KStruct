@@ -5,9 +5,11 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import shutil
 import zipfile
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -27,14 +29,14 @@ from PySide6.QtWidgets import (
 
 from kstruct import __version__, standards
 from kstruct.i18n import tr
-from kstruct.model import Material
+from kstruct.model import Material, Project
 from kstruct.paths import (
     environment_summary,
-    keep_damaged,
     log_path,
     notices_text,
+    replacing,
     user_materials_path,
-    write_text,
+    with_extension,
 )
 from kstruct.ui.help import with_help
 from kstruct.ui.unit_spin import UnitSpinBox
@@ -47,11 +49,19 @@ class MaterialDialog(QDialog):
     """Create or edit a user-defined material. Values are entered in the project's display
     units for stress and temperature; everything else in everyday units (kg/m³, J/kg·K)."""
 
-    def __init__(self, base: Material | None, system: str, parent: QWidget | None = None):
+    def __init__(
+        self,
+        base: Material | None,
+        system: str,
+        parent: QWidget | None = None,
+        new: bool = False,
+    ) -> None:
+        """`base` is edited, or (new) only fills in the form of another material."""
         super().__init__(parent)
         self.setWindowTitle(tr("사용자 재료"))
         self.setMinimumWidth(460)
         self._system = system
+        self._base = base
         stress, temp = quantity(system, "stress"), quantity(system, "temperature")
         self._stress, self._temp = stress, temp
         layout = QVBoxLayout(self)
@@ -81,7 +91,7 @@ class MaterialDialog(QDialog):
             box.show_exact(value, q)
             return box
 
-        b = self._base = base
+        b = base
         self.E = spin((b.youngs_modulus if b else 200_000) / 1000, 0.01, 2000, 1, "GPa")
         self.nu = spin(b.poisson_ratio if b else 0.3, 0.0, 0.499, 3, "")
         self.density = spin(b.density * 1e12 if b else 7850, 1, 30000, 0, "kg/m³")
@@ -108,7 +118,7 @@ class MaterialDialog(QDialog):
         form.addRow(tr("열팽창계수"), self.alpha)
         form.addRow(tr("열전도율"), self.k)
         form.addRow(tr("비열"), self.cp)
-        form.addRow(tr("피로 한도 (0 = 인장강도의 절반으로 추정)"), self.fatigue)
+        form.addRow(tr("피로 한도 (0 = 인장강도로 추정)"), self.fatigue)
         form.addRow(tr("최고 사용온도 (0 = 판정 안 함)"), self.tmax)
         form.addRow("", self.ductile)
         layout.addLayout(form)
@@ -120,7 +130,8 @@ class MaterialDialog(QDialog):
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self._id = b.id if b and b.id.startswith("user_") else standards.new_material_id()
+        own = b is not None and b.id.startswith("user_") and not new
+        self._id = b.id if own else standards.new_material_id()
 
     def _accept(self) -> None:
         if not self.name.text().strip():
@@ -133,10 +144,31 @@ class MaterialDialog(QDialog):
                 tr("인장강도는 항복강도보다 작을 수 없습니다."),
             )
             return
+        if self.fatigue.value() > self.uts.value():
+            QMessageBox.warning(
+                self,
+                tr("확인이 필요합니다"),
+                tr("피로 한도는 인장강도보다 클 수 없습니다. (강은 보통 인장강도의 절반)"),
+            )
+            return
         self.accept()
 
     def material(self) -> Material:
         s, t = self._stress, self._temp
+        old = self._base
+        uts, k = self.uts.exact(s), self.k.exact()
+        yield_ = self.yield_.exact(s)
+        # what the form does not show comes from the material it started from, as far as
+        # the numbers it belongs to are still the same
+        same = old is not None and np.allclose(
+            (uts, yield_), (old.tensile_strength, old.yield_strength), rtol=1e-3
+        )
+        ucs = old.compressive_strength if old is not None else None
+        if ucs is not None:  # never better than before unless entered as such
+            ucs *= min(1.0, uts / old.tensile_strength)
+        table = old.conductivity_table if old is not None else None
+        if table is not None and old.thermal_conductivity > 0:
+            table = tuple((at, v * k / old.thermal_conductivity) for at, v in table)
         return Material(
             id=self._id,
             name=self.name.text().strip(),
@@ -144,72 +176,78 @@ class MaterialDialog(QDialog):
             youngs_modulus=self.E.exact() * 1000,
             poisson_ratio=self.nu.exact(),
             density=self.density.exact() * 1e-12,
-            yield_strength=self.yield_.exact(s),
-            tensile_strength=self.uts.exact(s),
+            yield_strength=yield_,
+            tensile_strength=uts,
+            compressive_strength=ucs,
+            tangent_modulus=old.tangent_modulus if same else None,
             thermal_expansion=self.alpha.exact() * 1e-6,
-            thermal_conductivity=self.k.exact(),
+            thermal_conductivity=k,
+            conductivity_table=table,
             specific_heat=self.cp.exact() * 1e6,
             fatigue_limit=self.fatigue.exact(s) if self.fatigue.value() > 0 else None,
             max_service_temperature=t.parse(self.tmax.value()) if self.tmax.value() != 0 else None,
             ductile=self.ductile.isChecked(),
             designations={},
-            **self._carried_over(),
         )
-
-    def _carried_over(self) -> dict:
-        """What the form does not show stays with a copied or edited material while the
-        values it goes with are the same."""
-        b = self._base
-        if b is None:
-            return {}
-        out = {}
-        same_k = self.k.exact() == b.thermal_conductivity
-        same_uts = self.uts.exact(self._stress) == b.tensile_strength
-        same_yield = self.yield_.exact(self._stress) == b.yield_strength
-        if same_k:
-            out["conductivity_table"] = b.conductivity_table
-        if same_uts and self.ductile.isChecked() == b.ductile:
-            out["compressive_strength"] = b.compressive_strength
-        if same_uts and same_yield:
-            out["tangent_modulus"] = b.tangent_modulus
-        return out
 
 
 # --- user material library (persists across projects) -------------------------------
 
 
-def _library_records() -> list | None:
-    """The records in the library file; None when the file cannot be understood."""
+def load_user_library() -> dict[str, Material]:
+    """The materials in the library file. One damaged record costs only itself."""
+    return _read_user_library()[0]
+
+
+def _read_user_library() -> tuple[dict[str, Material], list]:
+    """(readable materials, records that are not)."""
     path = user_materials_path()
+    if not path.is_file():
+        return {}, []
     try:
-        records = json.loads(path.read_text("utf-8")) if path.is_file() else []
+        records = json.loads(path.read_text("utf-8"))
+        if not isinstance(records, list):
+            raise ValueError("not a list")
     except (OSError, ValueError) as e:
         log.warning("user material library unreadable (%s): %s", path, e)
-        return None
-    return records if isinstance(records, list) else None
-
-
-def load_user_library() -> dict[str, Material]:
-    out = {}
-    for record in _library_records() or []:
+        return {}, []
+    good, bad = {}, []
+    for record in records:
         try:
-            material = standards.material_from_record(record)
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
-            log.warning("skipped a record of the user material library: %s", e)
-            continue
-        out[material.id] = material
-    return out
+            m = standards.material_from_record(record)
+            good[m.id] = m
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            log.warning("user material record unreadable (%r): %s", e, record)
+            bad.append(record)
+    return good, bad
 
 
 def save_user_library(materials: dict[str, Material]) -> None:
+    """Write the library. Records that could not be read stay in the file, and a file that
+    could not be read at all is kept beside the new one (.bak)."""
     path = user_materials_path()
-    if _library_records() is None:  # damaged: keep it for whoever wants to repair it
-        keep_damaged(path)
     try:
-        records = [standards.material_record(m) for m in materials.values()]
-        write_text(path, json.dumps(records, ensure_ascii=False, indent=2))
+        readable, bad = _read_user_library()
+        if path.is_file() and not readable and not bad and path.stat().st_size > 4:
+            shutil.copyfile(path, path.with_suffix(".bak"))
+        records = [standards.material_record(m) for m in materials.values()] + bad
+        with replacing(path) as tmp:
+            tmp.write_text(json.dumps(records, ensure_ascii=False, indent=2), "utf-8")
     except OSError as e:
         log.warning("cannot write user material library (%s): %s", path, e)
+
+
+def offered_materials(project: Project) -> dict[str, Material]:
+    """What the material lists show: the project's materials, and those of the user's
+    library, which enter the project when a part is made of them (adopt_material)."""
+    own = standards.project_materials(project)
+    return {**{mid: m for mid, m in load_user_library().items() if mid not in own}, **own}
+
+
+def adopt_material(project: Project, mid: str) -> None:
+    """Take a library material into the project, whose file must be complete by itself."""
+    if mid not in standards.project_materials(project):
+        project.custom_materials[mid] = offered_materials(project)[mid]
 
 
 # --- about / bug report -----------------------------------------------------------------
@@ -272,7 +310,17 @@ def save_bug_report(parent: QWidget, project_file: Path | None, extra: dict[str,
     )
     if not chosen:
         return
-    write_bug_report(Path(chosen), project_file, extra)
+    chosen = with_extension(chosen, ".zip")
+    try:
+        with replacing(chosen) as part:
+            write_bug_report(part, project_file, extra)
+    except OSError as e:
+        QMessageBox.warning(
+            parent,
+            tr("확인이 필요합니다"),
+            tr("'{file}' 파일을 쓰지 못했습니다: {error}", file=chosen.name, error=e),
+        )
+        return
     QMessageBox.information(
         parent,
         tr("문제 보고 파일"),

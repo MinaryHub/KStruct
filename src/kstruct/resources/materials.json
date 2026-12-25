@@ -46,6 +46,10 @@
     "astm": "ASTM A572 Gr.50",
     "gb": "Q355B"
    },
+   "grades": {
+    "jis": {"yield": 325, "uts": 490, "fatigue": 245},
+    "astm": {"yield": 345, "uts": 450, "fatigue": 225}
+   },
    "ko": "용접 구조용 고장력강",
    "tmax": 400
   },

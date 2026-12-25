@@ -4,10 +4,10 @@ Internal units (mm, N, s): power in N·mm/s (1 W = 1000), conductivity k in W/(m
 numerically N/(s·K), film coefficient h in W/(m²·K) is h·1e-3 N/(mm·s·K).
 
 Radiation to the surroundings (q = εσ(T⁴ − T∞⁴)) and temperature-dependent conductivity
-make the problem nonlinear; it is solved by fixed-point iteration: radiation is written as
-an equivalent film coefficient h_r = εσ(T² + T∞²)(T + T∞) evaluated at the last
-temperatures, conductivity is taken at the last element temperatures, and the linear
-problem is solved again until the temperatures settle.
+make the problem nonlinear; it is solved iteratively: radiation is linearised about the
+last temperatures (Newton: h = 4εσT³, radiation_tangent()), conductivity is taken at the
+last element temperatures, and the linear problem is solved again until the temperatures
+settle.
 """
 
 from __future__ import annotations
@@ -19,8 +19,15 @@ import numpy as np
 import scipy.sparse as sp
 
 from kstruct.fem import tet10
-from kstruct.fem.assembly import SolverError, part_property, solve_spd
-from kstruct.fem.constraints import Constraints, _tri6_shape, add_bonded
+from kstruct.fem.assembly import (
+    SolverError,
+    chunks,
+    nodal_average,
+    node_pattern,
+    part_property,
+    solve_spd,
+)
+from kstruct.fem.constraints import Constraints, add_bonded, link_forces
 from kstruct.fem.mesh import FEMesh
 from kstruct.i18n import tr, tr_data
 from kstruct.model import TEMPERATURE_REFERENCES, THERMAL_LOADS, LoadKind, Material, Project
@@ -32,21 +39,6 @@ STEFAN_BOLTZMANN = 5.670374419e-8  # W/(m²·K⁴)
 KELVIN = 273.15
 MAX_ITERATIONS = 60
 TOLERANCE = 1e-4  # of the temperature range, between successive iterations
-
-# 6-point degree-4 rule on the unit triangle (barycentric), weights sum to 1
-_A, _WA = 0.445948490915965, 0.223381589678011
-_B, _WB = 0.091576213509771, 0.109951743655322
-TRI_POINTS = np.array(
-    [
-        [_A, _A, 1 - 2 * _A],
-        [_A, 1 - 2 * _A, _A],
-        [1 - 2 * _A, _A, _A],
-        [_B, _B, 1 - 2 * _B],
-        [_B, 1 - 2 * _B, _B],
-        [1 - 2 * _B, _B, _B],
-    ]
-)
-TRI_WEIGHTS = np.array([_WA] * 3 + [_WB] * 3)
 
 
 def has_thermal_loads(project: Project) -> bool:
@@ -65,6 +57,13 @@ class ThermalResult:
     # `temperature` is then the field at the end
     times: np.ndarray | None = None
     history: np.ndarray | None = None
+    materials: dict[int, Material] | None = None
+
+    def flux_magnitude_at(self, frame: int) -> np.ndarray:
+        """(N,) W/m² at one of the output times of a transient run."""
+        T = self.history[frame]
+        k = element_conductivity(self.mesh, self.materials, T)
+        return np.linalg.norm(_nodal_flux(self.mesh, k, T), axis=1)
 
     @property
     def transient(self) -> bool:
@@ -141,24 +140,55 @@ TRANSIENT_STEPS = 60  # backward-Euler steps over the requested duration
 TRANSIENT_FRAMES = 20  # stored output times (plus the start)
 
 
-def capacity_matrix(mesh: FEMesh, materials: dict[int, Material]) -> sp.csr_matrix:
-    """C = ∫ ρ c N Nᵀ dV (consistent, Keast rule; N·mm/K in the internal units: ρ in
-    t/mm³ times c in mm²/(s²·K))."""
-    from kstruct.fem.assembly import part_property
-
+def capacity(mesh: FEMesh, materials: dict[int, Material]) -> np.ndarray:
+    """(N,) heat capacity ∫ ρ c dV of each node (N·mm/K in the internal units: ρ in t/mm³
+    times c in mm²/(s²·K)), lumped: each element's capacity shared in proportion to the
+    diagonal of its consistent matrix (HRZ). The consistent matrix overshoots in the
+    first moments of a sudden cooling (264 °C in a block that started at 200 °C)."""
     rho_c = part_property(mesh, materials, "density") * part_property(
         mesh, materials, "specific_heat"
     )
-    X = mesh.nodes[mesh.tets]
-    Ce = np.zeros((len(mesh.tets), 10, 10))
-    for p, w in zip(tet10._KEAST_POINTS, tet10._KEAST_WEIGHTS, strict=True):
-        _, det = tet10.gradients(X, p)
-        N = tet10.shape_functions(p)
-        Ce += np.einsum("e,i,j->eij", rho_c * det * w, N, N)
-    rows = np.repeat(mesh.tets, 10, axis=1).ravel()
-    cols = np.tile(mesh.tets, (1, 10)).ravel()
-    n = mesh.n_nodes
-    return sp.csr_matrix((Ce.ravel(), (rows, cols)), shape=(n, n))
+    total = np.zeros(mesh.n_nodes)
+    for sl in chunks(len(mesh.tets)):
+        tets = mesh.tets[sl]
+        diagonal, volume = tet10.mass_diagonal(mesh.nodes[tets])
+        share = diagonal * (rho_c[sl] * volume / diagonal.sum(axis=1))[:, None]
+        total += np.bincount(tets.ravel(), share.ravel(), minlength=mesh.n_nodes)
+    return total
+
+
+def _check_inputs(loads, materials: dict[int, Material]) -> None:
+    """Refuse values no surface can have: they used to give nonsense that looked like a
+    result (h = 0: -2·10¹⁵ °C, judged safe)."""
+    bad = [
+        m.name
+        for m in materials.values()
+        if not m.conductivity_table and not m.thermal_conductivity > 0
+    ]
+    if bad:
+        raise SolverError(
+            tr(
+                "열전도율이 0보다 커야 온도를 계산할 수 있습니다: {names}",
+                names=", ".join(tr_data(m) for m in bad),
+            )
+        )
+    for ld in loads:
+        message = thermal_value_error(ld.kind, ld.magnitude, ld.ambient)
+        if message:
+            raise SolverError(message)
+
+
+def thermal_value_error(kind: LoadKind, magnitude: float, ambient: float = 20.0) -> str | None:
+    """Why this value cannot be a thermal condition (None: it can)."""
+    if kind == LoadKind.CONVECTION and not magnitude > 0:
+        return tr("대류 열전달 계수는 0보다 커야 합니다. (공기 중 자연 대류는 5~25 W/m²K)")
+    if kind == LoadKind.RADIATION and not 0 < magnitude <= 1:
+        return tr("방사율은 0보다 크고 1 이하여야 합니다. (산화된 강철 약 0.8, 광낸 금속 0.1)")
+    if kind == LoadKind.FACE_TEMPERATURE and not magnitude > -KELVIN:
+        return tr("온도는 절대영도(−273.15 °C)보다 높아야 합니다.")
+    if kind in (LoadKind.CONVECTION, LoadKind.RADIATION) and not ambient > -KELVIN:
+        return tr("주변 온도는 절대영도(−273.15 °C)보다 높아야 합니다.")
+    return None
 
 
 class _Conduction:
@@ -171,63 +201,27 @@ class _Conduction:
         Ke = np.zeros((len(mesh.tets), 10, 10))
         for p, w in zip(tet10.GAUSS_POINTS, tet10.GAUSS_WEIGHTS, strict=True):
             dNdx, det = tet10.gradients(X, p)
-            Ke += np.einsum("eni,emi,e->enm", dNdx, dNdx, det * w)
+            Ke += (dNdx @ dNdx.transpose(0, 2, 1)) * (det * w)[:, None, None]
         self.unit = Ke
-        self.rows = np.repeat(mesh.tets, 10, axis=1).ravel()
-        self.cols = np.tile(mesh.tets, (1, 10)).ravel()
-        self.n = mesh.n_nodes
+        self.pattern = node_pattern(mesh)
 
     def matrix(self, k: np.ndarray) -> sp.csr_matrix:
-        data = (self.unit * np.asarray(k, dtype=float)[:, None, None]).ravel()
-        return sp.csr_matrix((data, (self.rows, self.cols)), shape=(self.n, self.n))
+        values = np.zeros(len(self.pattern.indices))
+        self.pattern.add(
+            values, slice(0, len(self.unit)), self.unit * np.asarray(k, dtype=float)[:, None, None]
+        )
+        return self.pattern.scalar(values)
 
 
 def _surface_matrices(mesh: FEMesh, tris: np.ndarray, h):
-    """Convection: H = ∫ h N Nᵀ dA (S,6,6) and ∫ N dA (S,6) on flat TRI6 faces; h may be
-    a scalar or one value per triangle."""
-    _, _, area = tet10.tri6_load_weights(mesh.nodes[tris])
-    H = np.zeros((len(tris), 6, 6))
-    integral_n = np.zeros((len(tris), 6))
-    for (l0, l1, l2), w in zip(TRI_POINTS, TRI_WEIGHTS, strict=True):
-        N = _tri6_shape(np.float64(l0), np.float64(l1), np.float64(l2))
-        H += np.einsum("s,ij->sij", h * area * w, np.outer(N, N))
-        integral_n += np.outer(area * w, N)
-    return H, integral_n
-
-
-def _check_inputs(project: Project, mesh: FEMesh, loads, materials: dict[int, Material]) -> None:
-    """Values that have no physical meaning: they used to end in a temperature of 3.5e15 °C
-    or in 'a part is not held', which names the wrong cause."""
-    for ld in loads:
-        if ld.kind == LoadKind.CONVECTION and not ld.magnitude > 0:
-            raise SolverError(
-                tr(
-                    "대류 냉각의 세기(열전달 계수)가 0입니다. 4단계에서 0보다 큰 값을 넣으세요. "
-                    "바람이 없는 실내 공기는 5~10 W/m²K입니다."
-                )
-            )
-        if ld.kind == LoadKind.RADIATION and not 0 < ld.magnitude <= 1:
-            raise SolverError(
-                tr(
-                    "방사율은 0보다 크고 1 이하인 값입니다(지금 {value:g}). 4단계에서 고치세요. "
-                    "도장한 면은 약 0.9, 광택 금속은 약 0.1입니다.",
-                    value=ld.magnitude,
-                )
-            )
-        coldest = ld.magnitude if ld.kind == LoadKind.FACE_TEMPERATURE else ld.ambient
-        if coldest < -KELVIN:
-            raise SolverError(
-                tr("온도 {value:g} °C는 절대 영도(−273.15 °C)보다 낮습니다.", value=coldest)
-            )
-    for pid in np.unique(mesh.tet_part):
-        material = materials[int(pid)]
-        if not material.conductivity_table and not material.thermal_conductivity > 0:
-            raise SolverError(
-                tr(
-                    "재료 '{name}'에 열전도율이 없어 온도를 계산할 수 없습니다. 2단계에서 넣으세요.",
-                    name=tr_data(material.name),
-                )
-            )
+    """Convection: H = ∫ h N Nᵀ dA (S,6,6) and ∫ N dA (S,6) on the (curved) TRI6 faces; h
+    may be a scalar or one value per triangle."""
+    vectors = tet10.tri6_area_vectors(mesh.nodes[tris])
+    dA = np.linalg.norm(vectors, axis=2) * tet10.TRI_WEIGHTS  # (S, points)
+    N = tet10.tri6_shape(*tet10.TRI_POINTS.T)  # (points, 6)
+    products = np.einsum("pi,pj->pij", N, N).reshape(len(N), 36)
+    H = (dA @ products).reshape(-1, 6, 6) * np.broadcast_to(h, len(tris))[:, None, None]
+    return H, dA @ N
 
 
 def solve_thermal(
@@ -244,6 +238,7 @@ def solve_thermal(
     loads = [ld for ld in project.loads if ld.kind in THERMAL_LOADS]
     duration = float(getattr(project, "thermal_duration", 0.0) or 0.0)
     transient = duration > 0
+    _check_inputs(loads, materials)
     if transient:
         missing = [m.name for m in materials.values() if m.specific_heat <= 0 or m.density <= 0]
         if missing:
@@ -260,7 +255,6 @@ def solve_thermal(
                 "지정하세요."
             )
         )
-    _check_inputs(project, mesh, loads, materials)
     # every group of connected parts needs its own temperature reference: without one its
     # conduction matrix is singular and the solve used to return 0 °C for it, silently
     referenced = {r.part_id for ld in loads if ld.kind in TEMPERATURE_REFERENCES for r in ld.faces}
@@ -298,7 +292,7 @@ def solve_thermal(
     conduction = _Conduction(mesh)
     K0 = conduction.matrix(element_conductivity(mesh, materials))
     k_depends_on_t = any(m.conductivity_table for m in materials.values())
-    tie_matrix = scalar.penalty_matrix(n, K0.diagonal().max())
+    tie_matrix = scalar.penalty_matrix(n, K0.diagonal())
 
     def assemble(T_prev: np.ndarray | None):
         """Linear problem at the previous temperatures: (K, f, fixed mask, prescribed T,
@@ -347,24 +341,25 @@ def solve_thermal(
         free = np.flatnonzero(~fixed)
         rhs = f - Kp @ T
         T[free] = solve_spd(Kp[free][:, free].tocsr(), rhs[free], np.ones((len(free), 1)))
-        return T, fixed, films
+        return T
 
     if transient:
-        T, fixed, films, times, history = _march(
-            assemble, capacity_matrix(mesh, materials), project, duration, nonlinear, report
+        T, stored, times, history = _march(
+            assemble, capacity(mesh, materials), project, duration, nonlinear, report
         )
         iterations = TRANSIENT_STEPS
     else:
         report(0.5, tr("온도 계산 중"))
-        T, fixed, films = solve_once(None)
+        T = solve_once(None)
+        stored = 0.0
         times = history = None
         iterations = 1
-    if nonlinear and not transient:
+    if nonlinear and not transient:  # (a transient run has done this step by step)
         for iterations in range(2, MAX_ITERATIONS + 1):
             report(
                 0.5 + 0.3 * iterations / MAX_ITERATIONS, tr("온도 계산 중 (반복 {n})", n=iterations)
             )
-            T_new, fixed, films = solve_once(T)
+            T_new = solve_once(T)
             change = np.abs(T_new - T).max()
             T = T_new
             if change <= TOLERANCE * max(np.ptp(T), 1.0):
@@ -373,59 +368,82 @@ def solve_thermal(
             raise SolverError("not converged")
 
     report(0.85, tr("열 흐름 계산 중"))
-    k = element_conductivity(mesh, materials, T if nonlinear else None)
+    k = element_conductivity(mesh, materials, T)
     flux = _nodal_flux(mesh, k, T)
     # Heat entering and leaving are summed separately: netting them made a bar between a
     # hot and a cold face report "0 W in, 0 W out" while 4 W flowed through it.
     flows = [ld.magnitude * WATT for ld in loads if ld.kind == LoadKind.HEAT_FLOW]
-    # Fixed-temperature faces: each supplies what its nodes need to stay in balance. The
-    # nodes along the edge of a cooled face also lose heat to the air (4-24 % of the total
-    # was missing without that), and a node on two such faces counts for one of them.
-    Kp, f, _, _, films = assemble(T if nonlinear else None)
-    balance = Kp @ T - f
-    counted = np.zeros(n, dtype=bool)
+    # fixed-temperature faces: each supplies what its nodes need to stay in balance with
+    # conduction, films, stored heat and the joints that end there
+    Kp, f, fixed, _, films = assemble(T)
+    residual = (Kp - tie_matrix) @ T + stored - f
+    C = scalar.equation_matrix(fixed_too=True)
+    if C.shape[0]:
+        residual = residual - C.T @ link_forces(C, fixed, residual, np.zeros(C.shape[0]))
+    counted = ~fixed
     for ld in loads:
         if ld.kind == LoadKind.FACE_TEMPERATURE:
-            nodes = np.unique(mesh.face_nodes(ld.faces))
-            flows.append(float(balance[nodes[~counted[nodes]]].sum()))
+            nodes = mesh.face_nodes(ld.faces)
+            nodes = nodes[~counted[nodes]]  # an edge two faces share counts once
             counted[nodes] = True
+            flows.append(float(residual[nodes].sum()))
     for tris, h, ambient, integral_n in films:
         per_face = (integral_n * T[tris]).sum(axis=1) - ambient * integral_n.sum(axis=1)
         flows.append(-float((h * per_face).sum()))
+    lowest, highest = _physical_range(project, loads, transient)
+    T = np.clip(T, lowest, highest)
+    if history is not None:
+        history = np.clip(history, lowest, highest)
     heat_in = sum(q for q in flows if q > 0) / WATT
     heat_out = -sum(q for q in flows if q < 0) / WATT
     report(1.0, tr("완료"))
-    return ThermalResult(mesh, T, flux, heat_in, heat_out, iterations, times, history)
+    return ThermalResult(mesh, T, flux, heat_in, heat_out, iterations, times, history, materials)
+
+
+def _physical_range(project: Project, loads, transient: bool) -> tuple[float, float]:
+    """The temperatures conduction can reach at all (maximum principle): nothing gets
+    hotter than the hottest of the start, the held faces and the surroundings unless heat
+    is put in, nor colder than the coldest unless heat is drawn. Quadratic elements
+    overshoot that a little in front of a sudden change (222 °C in a block quenched from
+    200 °C), and the highest temperature decides the verdict."""
+    known = [ld.magnitude for ld in loads if ld.kind == LoadKind.FACE_TEMPERATURE]
+    known += [ld.ambient for ld in loads if ld.kind in (LoadKind.CONVECTION, LoadKind.RADIATION)]
+    if transient:
+        known.append(float(getattr(project, "initial_temperature", 20.0)))
+    flows = [ld.magnitude for ld in loads if ld.kind == LoadKind.HEAT_FLOW]
+    lowest = -np.inf if any(q < 0 for q in flows) or not known else min(known)
+    highest = np.inf if any(q > 0 for q in flows) or not known else max(known)
+    return lowest, highest
 
 
 def _march(assemble, C, project: Project, duration: float, nonlinear: bool, report):
     """Backward Euler from the initial temperature: (K + C/Δt) Tₙ₊₁ = f + C/Δt Tₙ with the
     fixed-temperature faces held from the first step on. Linear problems factorize once;
     radiation and temperature-dependent conductivity are linearised at the previous
-    step's temperatures (one solve per step)."""
+    step's temperatures (one solve per step). Returns (T, heat the nodes are storing at
+    the end (N,), times, history)."""
     from kstruct.fem.assembly import make_solver
 
-    n = C.shape[0]
+    n = len(C)
     T = np.full(n, float(getattr(project, "initial_temperature", 20.0)))
     dt = duration / TRANSIENT_STEPS
     every = max(TRANSIENT_STEPS // TRANSIENT_FRAMES, 1)
     times, history = [0.0], [T.copy()]
     solver = None
     factored = None  # (free DOFs, solver) of the last factorization
-    fixed, films = np.zeros(n, dtype=bool), []
     for step in range(1, TRANSIENT_STEPS + 1):
         report(
             0.5 + 0.35 * step / TRANSIENT_STEPS,
             tr("시간에 따른 온도 계산 중 ({step}/{total})", step=step, total=TRANSIENT_STEPS),
         )
         if solver is None or nonlinear:
-            Kp, f, fixed, T_fix, films = assemble(T if nonlinear else None)
-            A = (Kp + C / dt).tocsr()
+            Kp, f, fixed, T_fix, _ = assemble(T if nonlinear else None)
+            A = (Kp + sp.diags(C / dt, format="csr")).tocsr()
             free = np.flatnonzero(~fixed)
             A_ff = A[free][:, free].tocsr()
             solver = "direct"
         T_next = T_fix.copy()
-        rhs = f + C @ T / dt - A @ T_fix
+        rhs = f + C * T / dt - A @ T_fix
         b = rhs[free]
         x = None
         if nonlinear and factored is not None and np.array_equal(factored[0], free):
@@ -437,11 +455,12 @@ def _march(assemble, C, project: Project, duration: float, nonlinear: bool, repo
             factored = (free, make_solver(A_ff, np.ones((len(free), 1))))
             x = factored[1](b)
         T_next[free] = x
+        stored = C * (T_next - T) / dt
         T = T_next
         if step % every == 0 or step == TRANSIENT_STEPS:
             times.append(step * dt)
             history.append(T.copy())
-    return T, fixed, films, np.array(times), np.array(history)
+    return T, stored, np.array(times), np.array(history)
 
 
 TRANSIENT_CG_TOL = 1e-12  # relative residual of a step solved with an older factorization
@@ -474,13 +493,10 @@ def _pcg(A: sp.csr_matrix, b: np.ndarray, precondition, x0: np.ndarray) -> np.nd
 
 
 def _nodal_flux(mesh: FEMesh, k: np.ndarray, T: np.ndarray) -> np.ndarray:
+    """(N, 3) heat flux in W/m²: from the Gauss points, like the stresses."""
     X = mesh.nodes[mesh.tets]
-    Te = T[mesh.tets]
-    acc = np.zeros((mesh.n_nodes, 3))
-    count = np.zeros(mesh.n_nodes)
-    for j, p in enumerate(tet10.NODE_POINTS):
-        dNdx, _ = tet10.gradients(X, p)
-        grad = np.einsum("eni,en->ei", dNdx, Te)  # K/mm
-        np.add.at(acc, mesh.tets[:, j], -k[:, None] * grad * 1e3)  # W/m²
-        np.add.at(count, mesh.tets[:, j], 1)
-    return acc / np.maximum(count, 1)[:, None]
+    Te = T[mesh.tets][:, None, :]
+    grad = np.concatenate(
+        [Te @ tet10.gradients(X, p)[0] for p in tet10.GAUSS_POINTS], axis=1
+    )  # (E, 4, 3) K/mm
+    return nodal_average(mesh, tet10.to_nodes(-1e3 * k[:, None, None] * grad))

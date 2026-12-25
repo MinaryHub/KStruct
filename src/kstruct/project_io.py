@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import tempfile
 import zipfile
@@ -35,6 +36,8 @@ from kstruct.model import (
     Wall,
 )
 from kstruct.standards import material_from_record, material_record
+
+log = logging.getLogger(__name__)
 
 FORMAT_VERSION = 3  # 2: load cases, 3: part placement and floor (older files are read)
 SUFFIX = ".kst"
@@ -284,7 +287,40 @@ def _load_project(path: Path) -> Project:
             if not BRepTools.Read_s(shape, str(brep), BRep_Builder()):
                 raise ProjectFileError(tr("부품 형상을 읽을 수 없습니다: {name}", name=pd["name"]))
             shapes[pd["id"]] = shape
-    return from_document(doc, shapes)
+    project = from_document(doc, shapes)
+    _drop_dangling(project)
+    return project
+
+
+def _drop_dangling(project: Project) -> None:
+    """Leave out what refers to something the file does not have: a material this version
+    does not know (the part shows as "no material" instead of failing later), a condition
+    on a part or face that is not there."""
+    from kstruct.geometry.tessellate import faces_of
+    from kstruct.standards import project_materials
+
+    known = project_materials(project)
+    for part in project.parts:
+        if part.material_id is not None and part.material_id not in known:
+            log.warning("%s: unknown material %r", part.name, part.material_id)
+            part.material_id = None
+    count = {p.id: len(faces_of(p.shape)) for p in project.parts}
+
+    def there(refs) -> bool:
+        ok = all(0 <= r.face_index < count.get(r.part_id, 0) for r in refs)
+        if not ok:
+            log.warning("condition on a face that does not exist left out: %s", refs)
+        return ok
+
+    project.fixtures = [f for f in project.fixtures if there(f.faces)]
+    for case in project.cases:
+        case.loads = [ld for ld in case.loads if there(ld.faces)]
+    project.mesh_refinements = [r for r in project.mesh_refinements if there(r.faces)]
+    project.connections = [c for c in project.connections if there([*c.faces_a, *c.faces_b])]
+    project.bolts = [b for b in project.bolts if there([b.hole_a, b.hole_b])]
+    if not project.cases:
+        project.cases = [LoadCase(tr("하중 케이스 1"))]
+    project.active_case = min(max(project.active_case, 0), len(project.cases) - 1)
 
 
 def from_document(doc: dict, shapes: dict) -> Project:

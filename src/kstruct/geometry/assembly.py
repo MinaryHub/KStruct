@@ -19,13 +19,14 @@ from OCP.gp import gp_Trsf
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Shape
 
-from kstruct.geometry.face_info import faces_centroid, outward_normal
+from kstruct.geometry.face_info import common_axis, faces_centroid, outward_normal
 from kstruct.geometry.tessellate import faces_of
 from kstruct.model import (
     IDENTITY_PLACEMENT,
     ConnectionKind,
     FaceRef,
     Floor,
+    LoadKind,
     Part,
     Project,
     Wall,
@@ -114,6 +115,39 @@ def move_part(part: Part, m: np.ndarray) -> None:
 
 
 RESTING_FRICTION = 0.3  # between a thing and what it stands on, until the user says
+
+
+def move_conditions(project: Project, part_id: int, m: np.ndarray) -> None:
+    """Take the points and axes stored with loads along when `part_id` has been moved by m
+    (call it after moving the part). Faces are referred to by number and follow by
+    themselves, but the axis of a torque or of a spinning rotor and the point where a
+    remote force acts are coordinates: left behind, a 50 N·m torque on a shaft dragged
+    200 mm away also pushed it sideways with hundreds of newtons.
+
+    Directions chosen in global axes (forces, a torque about X) stay as they are; an axis
+    taken from a cylinder turns with it."""
+
+    def moved(point):
+        return tuple(float(c) for c in m[:3, :3] @ np.asarray(point, dtype=float) + m[:3, 3])
+
+    alone = [p.id for p in project.parts] == [part_id]
+    for case in project.cases:
+        for load in case.loads:
+            if load.point is None:
+                continue
+            on_part = bool(load.faces) and all(r.part_id == part_id for r in load.faces)
+            if load.kind == LoadKind.REMOTE and on_part:
+                load.point = moved(load.point)
+            elif load.kind == LoadKind.TORQUE and on_part:
+                load.point = moved(load.point)
+                turned = m[:3, :3] @ np.asarray(load.vector, dtype=float)
+                faces = faces_of(project.part(part_id).shape)
+                axis = common_axis([faces[r.face_index] for r in load.faces])
+                if axis is not None and abs(axis[1] @ turned) > 0.999 * np.linalg.norm(turned):
+                    load.vector = tuple(float(c) for c in turned)
+            elif load.kind == LoadKind.CENTRIFUGAL and alone:
+                load.point = moved(load.point)
+                load.vector = tuple(float(c) for c in m[:3, :3] @ np.asarray(load.vector))
 
 
 # --- extent ----------------------------------------------------------------------------
@@ -251,30 +285,30 @@ def mate(project: Project, moving: FaceRef, target: FaceRef) -> np.ndarray:
 def drop_distance(project: Project, part_id: int) -> float | None:
     """How far the part can move straight down (−Z) before it rests on another visible
     part or on the floor; None when nothing is under it."""
-    from kstruct.geometry.collide import body, travel
+    from kstruct.geometry import collide  # uses this module
 
     part = project.part(part_id)
     lo, hi = bounds([part.shape])
     tol = 1e-6 * max(1.0, float(np.max(hi - lo)))
-    to_floor = np.inf
+    others = [
+        o
+        for o in project.parts
+        if o.id != part_id
+        and o.visible
+        and np.all(bounds([o.shape])[0][:2] <= hi[:2] + tol)
+        and np.all(bounds([o.shape])[1][:2] >= lo[:2] - tol)
+    ]
+    best = np.inf
     if project.floor is not None:
-        to_floor = max(float(lo[2]) - project.floor.height, 0.0)
-    below = []
-    for other in project.parts:
-        if other.id == part_id or not other.visible:
-            continue
-        olo, ohi = bounds([other.shape])
-        if np.any(olo[:2] > hi[:2] + tol) or np.any(ohi[:2] < lo[:2] - tol) or olo[2] > hi[2]:
-            continue  # not under this part at all
-        below.append(body(other.shape))
-    to_part = np.inf
-    if below:
-        # further than anything can be: `travel` gives this back when nothing is met
-        reach = float(hi[2]) - min(float(b.lo[2]) for b in below) + 1.0
-        free = travel(body(part.shape), below, (0.0, 0.0, -1.0), reach, tol)
-        to_part = free if free < reach else np.inf
-    best = min(to_floor, to_part)
-    return float(best) if np.isfinite(best) else None
+        best = max(float(lo[2]) - project.floor.height, 0.0)
+    if others:
+        down = np.array([0.0, 0.0, -1.0])
+        far = float(hi[2]) - min(float(bounds([o.shape])[0][2]) for o in others) + 1.0
+        moving = collide.body(part.shape)
+        gap = collide.travel(moving, [collide.body(o.shape) for o in others], down, far, tol)
+        if gap < far:
+            best = min(best, gap)
+    return float(max(best, 0.0)) if np.isfinite(best) else None
 
 
 # --- bolt holes that line up -----------------------------------------------------------
@@ -289,7 +323,8 @@ class HolePair:
 
 def _holes(project: Project, part: Part):
     """(face index, axis point, unit direction, radius, axial extent) of each hole face
-    (concave cylinder) of a part; faces of one hole split in halves give one entry."""
+    (concave cylinder) of a part; faces of one hole split in halves give one entry, the
+    holes through the two ears of a clevis one each."""
     out = []
     for i, face in enumerate(faces_of(part.shape)):
         surf = BRepAdaptor_Surface(face)
@@ -309,6 +344,7 @@ def _holes(project: Project, part: Part):
         if any(
             abs(h[3] - m[3]) < 1e-6 * max(1.0, h[3])
             and _coaxial(h[1], h[2], m[1], m[2], 1e-4 * max(1.0, h[3]))
+            and _apart(_along(h, m), m[4]) < -1e-6 * max(1.0, h[3])
             for m in merged
         ):
             continue
@@ -325,6 +361,17 @@ def cylinder_extent(face, point: np.ndarray, d: np.ndarray) -> np.ndarray:
     along = np.array(axis.Direction().Coord())
     ends = [origin + v * along for v in (surf.FirstVParameter(), surf.LastVParameter())]
     return (np.array(ends) - point) @ d
+
+
+def _along(hole, other) -> tuple[float, float]:
+    """The axial extent of `hole` measured on the axis of `other` (both from `_holes`)."""
+    ends = [(hole[1] + v * hole[2] - other[1]) @ other[2] for v in hole[4]]
+    return float(min(ends)), float(max(ends))
+
+
+def _apart(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Gap between two intervals (negative: the length they share)."""
+    return max(a[0], b[0]) - min(a[1], b[1])
 
 
 def _concave(face, point: np.ndarray, d: np.ndarray) -> bool:
@@ -361,13 +408,14 @@ def aligned_holes(project: Project) -> list[HolePair]:
     pairs = []
     for i, pa in enumerate(parts):
         for pb in parts[i + 1 :]:
-            for fa, a_pt, a_d, a_r, a_ext in holes[pa.id]:
-                for fb, b_pt, b_d, b_r, _ in holes[pb.id]:
+            for a in holes[pa.id]:
+                fa, a_pt, a_d, a_r, a_ext = a
+                for b in holes[pb.id]:
+                    fb, b_pt, b_d, b_r, _ = b
                     if not _coaxial(a_pt, a_d, b_pt, b_d, max(tol, 0.05 * min(a_r, b_r))):
                         continue
                     # extents along a's axis must touch or overlap
-                    s = cylinder_extent(faces_of(pb.shape)[fb], a_pt, a_d)
-                    if s.min() > a_ext[1] + 10 * tol or s.max() < a_ext[0] - 10 * tol:
+                    if _apart(_along(b, a), a_ext) > 10 * tol:
                         continue
                     ra, rb = FaceRef(pa.id, fa), FaceRef(pb.id, fb)
                     if frozenset((ra, rb)) in bolted or ra in bolted_faces or rb in bolted_faces:

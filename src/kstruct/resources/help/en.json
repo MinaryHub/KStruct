@@ -21,7 +21,7 @@
   "project.save": {
     "title": "Save project",
     "short": "Saves everything you have entered to a .kst file.",
-    "detail": "The geometry and all inputs are saved in a single file, so it can be reopened even without the original CAD file. You can also send this file to a colleague so they can run the analysis under the same conditions."
+    "detail": "The geometry and all inputs are saved in a single file, so it can be reopened even without the original CAD file. You can also send this file to a colleague so they can run the analysis under the same conditions.<br><br>To keep a variant with other conditions beside it, use <b>Save as</b> (Ctrl+Shift+S) from the arrow next to the save button."
   },
   "step.open": {
     "title": "Step 1: Open and assemble",
@@ -345,7 +345,7 @@
   "material.custom_props": {
     "title": "Material property values",
     "short": "Elastic modulus, yield and tensile strength are required; thermal and fatigue values are used only for those analyses.",
-    "detail": "<b>Elastic modulus (E)</b>: stiffness. Steel about 200 GPa, aluminum about 70 GPa, plastics 2–4 GPa.<br><b>Poisson's ratio</b>: about 0.3 for metals.<br><b>Yield strength</b>: the stress at which permanent deformation begins. Basis of the verdict for ductile materials.<br><b>Tensile strength</b>: the stress at which it breaks. Basis of the verdict for brittle materials.<br><b>Thermal expansion coefficient, thermal conductivity, specific heat</b>: used for thermal and thermal stress analyses.<br><b>Fatigue limit</b>: used for fatigue checks under repeated loads. If unknown, leave it at 0 and it is estimated as half the tensile strength.<br><b>Maximum service temperature</b>: used for the temperature verdict in thermal analysis. If 0, no verdict is made.<br><b>Ductile</b>: a material that stretches before it fails. Uncheck it for materials that break suddenly, such as cast iron, die castings and ceramics (they are judged by the maximum principal stress against the tensile strength, with a larger safety factor)."
+    "detail": "<b>Elastic modulus (E)</b>: stiffness. Steel about 200 GPa, aluminum about 70 GPa, plastics 2–4 GPa.<br><b>Poisson's ratio</b>: about 0.3 for metals.<br><b>Yield strength</b>: the stress at which permanent deformation begins. Basis of the verdict for ductile materials.<br><b>Tensile strength</b>: the stress at which it breaks. Basis of the verdict for brittle materials.<br><b>Thermal expansion coefficient, thermal conductivity, specific heat</b>: used for thermal and thermal stress analyses.<br><b>Fatigue limit</b>: used for fatigue checks under repeated loads. If unknown, leave it at 0 and it is estimated from the tensile strength (half of it for steel, 40 % for cast iron, aluminum and copper, 20 % for plastics; never above a limit for each kind of material).<br><b>Maximum service temperature</b>: used for the temperature verdict in thermal analysis. If 0, no verdict is made.<br><b>Ductile</b>: a material that stretches before it fails. Uncheck it for materials that break suddenly, such as cast iron, die castings and ceramics (they are judged by the maximum principal stress against the tensile strength, with a larger safety factor)."
   },
   "analysis.target": {
     "title": "Target safety factor",
@@ -498,7 +498,7 @@
   "view.theme": {
     "title": "Light mode · Dark mode",
     "short": "Switches the screen between light and dark colors.",
-    "detail": "The dark mode is easier on the eyes when working for a long time in a dark place. Your choice is saved and kept the next time you start the program. It has no effect on analysis results or reports."
+    "detail": "The dark mode is easier on the eyes when working for a long time in a dark place. Your choice is saved and kept the next time you start the program. It has no effect on analysis results or reports.<br><br>If the text is too small or too faint, open the menu of this button and choose a larger text size or high contrast."
   },
   "project.undo": {
     "title": "Undo · Redo",

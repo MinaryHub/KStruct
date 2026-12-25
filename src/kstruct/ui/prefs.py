@@ -6,7 +6,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-import os
 from pathlib import Path
 
 from kstruct.paths import data_dir, write_text
@@ -21,9 +20,10 @@ def prefs_path() -> Path:
 
 
 def autosave_path() -> Path:
-    """This process's own autosave: two windows of the program must not overwrite or
-    delete each other's."""
-    return data_dir() / f"autosave-{os.getpid()}.kst"
+    """This process's autosave file. Two windows of the program do not share one: each
+    holds the lock beside its own, so neither offers to "recover" nor removes the work of
+    the other while that is still running."""
+    return _slot()
 
 
 def load_prefs() -> dict:
@@ -93,9 +93,8 @@ def window_state() -> tuple[bytes | None, list[int] | None]:
 
 
 def theme() -> str:
-    """ "light", "dark" or "contrast" (the look the user chose last)."""
-    name = load_prefs().get("theme", "light")
-    return name if name in ("light", "dark", "contrast") else "light"
+    """'light' or 'dark' (the look the user chose last)."""
+    return "dark" if load_prefs().get("theme") == "dark" else "light"
 
 
 def set_theme(name: str) -> None:
@@ -105,14 +104,27 @@ def set_theme(name: str) -> None:
 
 
 def text_size() -> str:
-    """ "normal", "large" or "larger" (theme.TEXT_SIZES)."""
+    """A key of ui.theme.TEXT_SIZES."""
+    from kstruct.ui.theme import TEXT_SIZES
+
     size = load_prefs().get("text_size", "normal")
-    return size if size in ("normal", "large", "larger") else "normal"
+    return size if size in TEXT_SIZES else "normal"
 
 
 def set_text_size(size: str) -> None:
     prefs = load_prefs()
     prefs["text_size"] = size
+    save_prefs(prefs)
+
+
+def contrast() -> bool:
+    """High-contrast colours (of the light or the dark look)."""
+    return bool(load_prefs().get("contrast", False))
+
+
+def set_contrast(on: bool) -> None:
+    prefs = load_prefs()
+    prefs["contrast"] = bool(on)
     save_prefs(prefs)
 
 
@@ -144,41 +156,52 @@ def set_language(lang: str) -> None:
 # --- autosave ---------------------------------------------------------------------------
 
 
-# held while this process runs, so that another one can tell a crashed program's autosave
-# from one that is still being worked on: {lock file: QLockFile}
-_locks: dict[Path, object] = {}
+_lock: tuple[Path, object] | None = None  # (autosave file, its QLockFile)
+MAX_SLOTS = 20
 
 
-def _hold(path: Path) -> None:
+def _slot(skip: Path | None = None) -> Path:
+    global _lock
+    folder = data_dir()
+    if _lock is not None and _lock[0].parent == folder and skip is None:
+        return _lock[0]
     from PySide6.QtCore import QLockFile
 
-    lock_path = path.with_suffix(".lock")
-    if lock_path not in _locks:
-        lock = QLockFile(str(lock_path))
-        lock.setStaleLockTime(0)  # only a process that is gone makes it stale
-        lock.tryLock(0)
-        _locks[lock_path] = lock
+    slots = [folder / f"autosave{f'-{i}' if i else ''}.kst" for i in range(MAX_SLOTS)]
+    # one left by a program that is gone comes first: it is waiting to be recovered
+    for path in sorted(slots, key=lambda p: not p.is_file()):
+        if path == skip or (skip is not None and path.is_file()):
+            continue
+        lock = QLockFile(str(path.with_suffix(".lock")))
+        lock.setStaleLockTime(0)  # only a dead owner makes it stale, not its age
+        if lock.tryLock(0):
+            if _lock is not None:
+                _lock[1].unlock()
+            _lock = (path, lock)
+            return path
+    return slots[0]  # an unwritable folder: nothing to protect either
 
 
-def _abandoned(path: Path) -> bool:
-    """Whether the program that wrote an autosave is gone (or is this one)."""
-    from PySide6.QtCore import QLockFile
+def set_autosave_aside() -> None:
+    """Keep the pending autosave for the next start; this session writes to another."""
+    _slot(skip=autosave_path())
 
-    if path == autosave_path() or not path.with_suffix(".lock").exists():
-        return True
-    lock = QLockFile(str(path.with_suffix(".lock")))
-    lock.setStaleLockTime(0)
-    if not lock.tryLock(0):
-        return False
-    lock.unlock()
-    return True
+
+def discard_damaged_autosave() -> None:
+    """An autosave that cannot be read is moved out of the way, not deleted: someone who
+    knows the format may still get the work out of it."""
+    path = autosave_path()
+    try:
+        path.replace(path.with_suffix(".damaged"))
+    except OSError as e:
+        log.warning("cannot set the damaged autosave aside: %s", e)
+    clear_autosave()
 
 
 def write_autosave(project, source: Path | None) -> Path:
     from kstruct.project_io import save_project
 
     path = autosave_path()
-    _hold(path)
     save_project(project, path)
     meta = {"source": str(source) if source else None, "time": dt.datetime.now().isoformat()}
     write_text(path.with_suffix(".json"), json.dumps(meta))
@@ -186,39 +209,26 @@ def write_autosave(project, source: Path | None) -> Path:
 
 
 def pending_autosave() -> dict | None:
-    """{"path", "source", "time"} of the newest autosave left by an unclean exit."""
-
-    def age(path: Path) -> float:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return 0.0
-
-    for path in sorted(data_dir().glob("autosave*.kst"), key=age, reverse=True):
-        if not _abandoned(path):
-            continue
-        meta_path = path.with_suffix(".json")
-        try:
-            meta = json.loads(meta_path.read_text("utf-8")) if meta_path.is_file() else {}
-        except (OSError, ValueError):
-            meta = {}
-        meta = meta if isinstance(meta, dict) else {}
-        source = meta.get("source")
-        return {
-            "path": path,
-            "source": source if isinstance(source, str) else None,
-            "time": str(meta.get("time") or ""),
-        }
-    return None
+    """{"path", "source", "time"} when an autosave from an unclean exit is present."""
+    path = autosave_path()
+    if not path.is_file():
+        return None
+    meta_path = path.with_suffix(".json")
+    try:
+        meta = json.loads(meta_path.read_text("utf-8")) if meta_path.is_file() else {}
+    except (OSError, ValueError):
+        meta = {}
+    meta = meta if isinstance(meta, dict) else {}
+    source = meta.get("source")
+    return {
+        "path": path,
+        "source": source if isinstance(source, str) else None,
+        "time": str(meta.get("time") or ""),
+    }
 
 
-def clear_autosave(path: Path | None = None) -> None:
-    """Remove an autosave (this process's own by default)."""
-    path = path or autosave_path()
-    lock = _locks.pop(path.with_suffix(".lock"), None)
-    if lock is not None:
-        lock.unlock()
-    for p in (path, path.with_suffix(".json"), path.with_suffix(".lock")):
+def clear_autosave() -> None:
+    for p in (autosave_path(), autosave_path().with_suffix(".json")):
         try:
             p.unlink(missing_ok=True)
         except OSError as e:

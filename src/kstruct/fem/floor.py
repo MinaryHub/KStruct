@@ -157,6 +157,7 @@ def plane_contact(project: Project, mesh: FEMesh, plane: Plane, fixed: np.ndarra
         tol,
         friction=max(float(plane.friction), 0.0),
         tcoefs=tcoefs,
+        place=mesh.nodes[nodes],
     )
 
 

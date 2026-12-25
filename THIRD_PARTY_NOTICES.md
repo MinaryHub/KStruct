@@ -19,7 +19,7 @@ LGPL-licensed libraries can be replaced by the user with compatible versions.
 | lxml | BSD-3-Clause | https://lxml.de/ |
 | NetworkX | BSD-3-Clause | https://networkx.org/ |
 | Matplotlib (colormaps) | Matplotlib License (PSF-based) | https://matplotlib.org/ |
-| Noto Sans KR font | SIL Open Font License 1.1 | https://fonts.google.com/noto/specimen/Noto+Sans+KR |
+| Noto Sans KR font (also as a static subset for the 3D view, `NotoSansKR-Label.ttf`) | SIL Open Font License 1.1 | https://fonts.google.com/noto/specimen/Noto+Sans+KR |
 | Python | PSF License | https://www.python.org/ |
 
 The full license texts are available at the URLs above; the font license is included

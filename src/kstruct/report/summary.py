@@ -15,6 +15,7 @@ from kstruct.fem.fatigue import (
     LoadCycle,
     fatigue_check,
 )
+from kstruct.fem.floor import planes
 from kstruct.fem.singularity import (
     CONCAVE_EDGE,
     JOINT_EDGE,
@@ -95,6 +96,7 @@ class PartSummary:
     fatigue_fos: float | None = None
     fatigue_life: float | None = None  # cycles at the weakest node
     fatigue_verdict: Verdict | None = None
+    fatigue_node: int = -1  # the weakest node for fatigue
     fatigue_excludes_singularity: bool = False  # fatigue values taken outside the zone
     plastic_strain: float | None = None  # nonlinear run with yielding: governing peeq
     weakest_node: int = -1  # node of min_fos
@@ -254,6 +256,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                 if len(outside):
                     nodes, s.fatigue_excludes_singularity = outside, True
             weakest = nodes[int(np.argmin(fatigue.safety_factor[nodes]))]
+            s.fatigue_node = int(weakest)
             s.fatigue_fos = float(fatigue.safety_factor[weakest])
             s.fatigue_life = float(fatigue.life[nodes].min())
             s.fatigue_verdict = verdict(s.fatigue_fos, s.target)
@@ -649,7 +652,7 @@ def _harmonic_notes(project: Project, result) -> list[str]:
     ]
     near = [i for i, fn in enumerate(h.natural) if abs(freq - fn) <= 3 * h.damping * fn]
     if near:
-        i = near[0]
+        i = min(near, key=lambda i: abs(freq - h.natural[i]))
         notes.append(
             tr(
                 "하중의 진동수가 부품이 잘 흔들리는 진동수({i}차, {fn:,.1f} Hz)와 겹쳐 크게 "
@@ -659,6 +662,15 @@ def _harmonic_notes(project: Project, result) -> list[str]:
                 i=i + 1,
                 fn=float(h.natural[i]),
                 z=h.damping * 100,
+            )
+        )
+    if h.natural[-1] < hi:
+        notes.append(
+            tr(
+                "고유진동수를 {n}개({top:,.0f} Hz까지)만 계산했습니다. 그보다 높은 진동수의 공진은 "
+                "결과에 나타나지 않으니, 필요하면 6단계에서 진동수 범위를 줄여 다시 해석하세요.",
+                n=len(h.natural),
+                top=float(h.natural[-1]),
             )
         )
     left_out = []
@@ -727,6 +739,13 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
         if permanent > 0
         else ""
     )
+    if not nl.unloaded:
+        summary.notes.append(
+            tr(
+                "하중을 뺀 뒤에 남는 변형(영구 변형)은 계산하지 못했습니다. 하중이 없으면 붙잡히지 않는 "
+                "부품이 있거나 빼는 계산이 수렴하지 않은 것입니다. 판정은 하중이 걸린 상태로 했습니다."
+            )
+        )
     lines = [tr("비선형 해석으로 하중을 {n}단계로 나눠 걸며 계산했습니다.", n=nl.increments)]
     if nl.plasticity:
         lines.append(
@@ -1041,7 +1060,15 @@ def summarize_modal(project: Project, result) -> ModalSummary:
     freqs = result.frequencies
     f_op = project.operating_frequency
     notes = _contact_note(project)
-    if result.rigid_modes:
+    if result.rigid_modes and (project.fixtures or planes(project)):
+        notes.append(
+            tr(
+                "어느 방향으로도 붙잡히지 않은 움직임 {n}개(0 Hz)가 있어 제외했습니다. 실제로 붙잡혀 "
+                "있다면 고정이나 연결을 확인하세요.",
+                n=result.rigid_modes,
+            )
+        )
+    elif result.rigid_modes:
         notes.append(
             tr(
                 "고정이 없어 부품이 공중에 떠 있는 상태로 계산했습니다(자유 진동). "
@@ -1215,14 +1242,15 @@ def summarize_thermal(project: Project, result, materials: dict) -> ThermalSumma
 
 def format_duration(seconds: float) -> str:
     """'45초', '12분 30초', '2시간 5분' — for times on screen and in reports."""
+    if seconds < 10:  # a short heating pulse: its steps are fractions of a second
+        return tr("{s}초", s=f"{seconds:.2g}")
     seconds = round(seconds)
     if seconds < 60:
         return tr("{s}초", s=seconds)
     if seconds < 3600:
         m, s = divmod(seconds, 60)
         return tr("{m}분 {s}초", m=m, s=s) if s else tr("{m}분", m=m)
-    h, rest = divmod(seconds, 3600)
-    m = rest // 60
+    h, m = divmod(round(seconds / 60), 60)
     return tr("{h}시간 {m}분", h=h, m=m) if m else tr("{h}시간", h=h)
 
 
@@ -1269,6 +1297,16 @@ def summarize_buckling(project: Project, result, pack: StandardPack) -> Buckling
             target=target,
         )
     ]
+    heated = any(
+        ld.kind in THERMAL_LOADS or ld.kind == LoadKind.TEMPERATURE for ld in project.loads
+    )
+    if heated or any(b.preload for b in project.bolts):
+        notes.append(
+            tr(
+                "하중 배수는 볼트 체결력과 열하중까지 함께 그 배수로 키운 값입니다. 체결력·온도는 "
+                "그대로이고 다른 하중만 커지는 경우의 여유와는 다릅니다."
+            )
+        )
     weak = min(_judge_parts(project, result.static, pack)[0], key=lambda p: p.governing_fos)
     static_fos = weak.governing_fos
     if static_fos < min(lam, weak.target):

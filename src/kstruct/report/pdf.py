@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import html
-import os
 import struct
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from kstruct.fem.mesh import MESH_PRESETS
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import THERMAL_LOADS, LoadKind, Project
+from kstruct.paths import replacing
 from kstruct.report.describe import (
     describe_connection,
     describe_fixture,
@@ -214,8 +214,8 @@ def _cases_html(project: Project, overview, us: str, envelope: bool) -> str:
         )
     shown = (
         tr(
-            "아래 상세 결과는 케이스마다 가장 불리한 값을 모은 것입니다. 실제로 한꺼번에 일어나는 "
-            "상태는 아니므로 반력은 싣지 않습니다."
+            "아래 상세 결과는 곳마다 가장 불리한 케이스의 값을 모은 것(포락)입니다. 실제로 "
+            "한꺼번에 일어나는 상태는 아니므로 반력은 싣지 않습니다."
         )
         if envelope
         else tr(
@@ -318,8 +318,8 @@ def _static_html(
     summary: Summary,
     images: list[tuple[str, bytes]],
     overview=None,
-    envelope: bool = False,
 ) -> str:
+    envelope = result.cases is not None  # the worst of all load cases, not one of them
     pack = standards.effective_pack(project)
     us = system_of(project)
     esc = html.escape
@@ -418,7 +418,7 @@ def _static_html(
 <h2>{tr("4. 해석 방법과 한계")}</h2>
 <ul>
 <li>{method}</li>
-<li>{tr("연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도로 안전율을 계산")}</li>
+<li>{tr("연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도(눌리는 곳은 압축강도)로 안전율을 계산")}</li>
 <li>{tr("권장 안전율은 하중을 잘 아는 정적 조건의 일반적 기계설계 권장값이며, 피로·충격·고온 조건은 별도 검토 필요")}</li>
 <li>{tr("참고 기준: {refs}", refs=esc(", ".join(tr_data(x) for x in pack.references)))}</li>
 </ul>
@@ -652,9 +652,7 @@ def build_html(
     images,
     materials: dict | None = None,
     overview=None,
-    envelope: bool = False,
 ) -> str:
-    """The report. `envelope`: the result is the worst of all cases, not one of them."""
     from kstruct.fem.buckling import BucklingResult
     from kstruct.fem.modal import ModalResult
     from kstruct.fem.thermal import ThermalResult
@@ -669,7 +667,7 @@ def build_html(
         return _modal_html(project, result, summary, images, materials or {})
     if isinstance(result, ThermalResult):
         return _thermal_html(project, result, summary, images, materials or {})
-    return _static_html(project, result, summary, images, overview, envelope)
+    return _static_html(project, result, summary, images, overview)
 
 
 def _render(html_text: str) -> bytes:
@@ -722,10 +720,6 @@ def write_pdf(html_text: str, path: str | Path) -> Path:
     """Write the report. Raises OSError when the file cannot be written (open in a PDF
     viewer, no permission): Qt's own writer only prints a warning."""
     path = Path(path)
-    partial = path.with_name(path.name + ".part")
-    try:
-        partial.write_bytes(_render(html_text))
-        os.replace(partial, path)
-    finally:
-        partial.unlink(missing_ok=True)
+    with replacing(path) as tmp:
+        tmp.write_bytes(_render(html_text))
     return path

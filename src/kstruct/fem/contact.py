@@ -23,23 +23,23 @@ along the contact.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.spatial import cKDTree
+from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere
 
 from kstruct.fem import tet10
 from kstruct.fem.constraints import (
     ConstraintError,
-    _project_to_triangles,
-    _tri6_shape,
+    _surface_kind,
+    closest_points,
 )
 from kstruct.fem.mesh import FEMesh
-from kstruct.fem.singularity import _tri6_normal
 from kstruct.i18n import tr
-from kstruct.model import Connection
+from kstruct.model import Connection, FaceRef
 
 MAX_ITERATIONS = 40
 MAX_FLIPS = 3  # open/closed changes allowed per pair within one solve (anti-chatter)
@@ -73,6 +73,11 @@ NEWTON_TRIES = 6  # answers in a row the sweeps may correct before they go on al
 NEWTON_GROWTH = 12  # times the pairs that close are added to the problem
 RELEASE_PASSES = 40  # moves of the stabilising springs' anchors on the contact points
 RELEASE_TOL = 5e-6  # settled: moved by less than this share of the largest displacement
+# the same for an interface that slides as a whole: what is left over across the slide only
+# the stabilising springs hold, and they must be let go of
+SLIDE_TOL = 1e-7
+MAX_LANDINGS = 20  # steps in which parts over a gap are set down (ContactSolver._land)
+LANDING_SHARE = 1e-2  # of the loads' work in the stabilising springs: more is not held
 ANDERSON_DEPTH = 5  # past sweeps the anchor extrapolation uses
 # Contact uses a softer penalty than ties (constraints.PENALTY_FACTOR = 1e6): penetration
 # stays ~1e-3 of the contact displacement, and releasing a pair can then be done as a
@@ -93,11 +98,20 @@ class ContactSet:
     stick: np.ndarray | None = None  # (P,) bool: within the grip (meaningful when closed)
     anchor: np.ndarray | None = None  # (P, 2) sliding at which the tangential springs relax
     base: np.ndarray | None = None  # (P, 2) anchor committed at the start of the increment
+    # ((P,) gap, (P, 2) sliding, (P, 2) base) at the start of the increment
+    start: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    # the start of a new solution: relaxed springs and the gaps as built, or where the
+    # parts have landed (ContactSolver._land)
+    origin: tuple | None = None
     gross: bool = False  # the interface slides as a whole: no springs, mu N along `slide`
-    slide: np.ndarray | None = None  # (2,) unit direction of the friction force when gross
+    slide: np.ndarray | None = None  # (2,) direction the slide as a whole was found with
     slip_force: np.ndarray | None = None  # (P, 2) friction force on the slave when gross
+    place: np.ndarray | None = None  # (P, 3) where the slave nodes are
     aitken: tuple | None = None  # anchor history of the solve (ContactSolver._accelerate)
     normal: np.ndarray | None = None  # (P,) compressive normal force of the last iteration (N)
+    # (P,) stiffness of each pair's springs as a share of the model's (see soften): 1 where
+    # the parts it joins are as stiff as the stiffest one
+    share: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         n = len(self.active)
@@ -109,6 +123,12 @@ class ContactSet:
             self.anchor = np.zeros((n, 2))
         if self.base is None:
             self.base = np.zeros((n, 2))
+        if self.share is None:
+            self.share = np.ones(n)
+        if self.origin is None:
+            self.origin = (self.gap0, np.zeros((n, 2)), np.zeros((n, 2)))
+        if self.start is None:
+            self.start = self.origin
 
     @property
     def has_friction(self) -> bool:
@@ -149,22 +169,39 @@ class ContactSet:
         if self.gross:
             # the load grows in proportion: a slide as a whole goes on in the next
             # increment (finding it again from sticking springs takes hundreds of sweeps)
-            self.anchor = self.sliding(u) + self.slip_force / alpha_t
+            self.anchor = self.sliding(u) + self.slip_force / (alpha_t * self.share)[:, None]
         else:
             self.stick[:] = True
         self.base = self.anchor.copy()
+        self.start = (self.gap(u), self.sliding(u), self.base.copy())
 
     def reset_friction(self, keep_anchor: bool = False) -> None:
         """Every pair sticks again with relaxed springs (a new load is a new solution, not
         an increment of the last one). keep_anchor: the anchors of the last solve stay as
-        the first guess of the iteration (the problem itself, measured from base = 0, is
-        the same; it only starts closer to its answer)."""
+        the first guess of the iteration (the problem itself, measured from the same base,
+        is the same; it only starts closer to its answer)."""
         self.stick[:] = True
         self.slip_force[:] = 0.0
+        self.start = self.origin
+        base = self.start[2]
         if not keep_anchor or self.gross:
-            self.anchor[:] = 0.0
-        self.base[:] = 0.0
+            self.anchor[:] = base
+        self.base[:] = base
         self.gross = False
+
+    def touchdown(self, u: np.ndarray) -> np.ndarray:
+        """(P, 2) base of the pairs that close under u: where their gap ran out on the way
+        from the start of the increment, or what it was then for those that touched
+        already. Not where u has them: the solves of an unsettled contact state throw the
+        parts about, and friction would keep them there (a block pressed straight down
+        through a gap of 0.02 mm ended up 1 mm aside; pairs of a slipping bolted plate
+        that opened for one sweep dragged it round its bolt)."""
+        gap, sliding, base = self.start
+        went = gap - self.gap(u)
+        lands = (gap > self.tol) & (went > gap)
+        share = np.where(lands, gap / np.where(lands, went, 1.0), 1.0)
+        there = sliding + share[:, None] * (self.sliding(u) - sliding)
+        return np.where((gap > self.tol)[:, None], there, base)
 
     def gap(self, u: np.ndarray) -> np.ndarray:
         return self.gap0 + np.einsum("pi,pi->p", self.coefs, u[self.dofs])
@@ -173,98 +210,86 @@ class ContactSet:
         """(P, 2) relative tangential displacement of the slave against the master."""
         return np.einsum("pki,pi->pk", self.tcoefs, u[self.dofs])
 
-    def force(
-        self, u: np.ndarray, alpha: float, alpha_t: float, movable: np.ndarray | None = None
-    ) -> np.ndarray:
-        """(n_dof,) the forces the closed pairs put on the parts: the normal springs and
-        the friction (the tangential springs, or mu N along the slide when gross). The
-        residual K u - f carries the same forces, but where two sets share a node (a
-        part in the corner between the floor and a wall) only this tells them apart.
-        movable: (n_dof,) leave out pairs none of whose DOFs can move (two fixed faces
-        in contact transfer nothing; their gap is round-off times a stiff spring)."""
-        out = np.zeros(len(u))
+    def modes(self, weight: np.ndarray) -> np.ndarray:
+        """(P, 2, r) sliding of the pairs in each of the r <= 6 ways this side can slide
+        over the other as a whole (on a plane: two shifts and the turn), square to each
+        other under `weight` and scaled to a mean square of 1."""
+        total = weight.sum()
+        shift = self.tcoefs[:, :, :3]
+        ways = shift
+        if self.place is not None:
+            arm = self.place - weight @ self.place / total
+            arm = arm / max(math.sqrt(float(weight @ (arm**2).sum(axis=1)) / total), 1e-300)
+            ways = np.concatenate([shift, np.cross(arm[:, None, :], shift)], axis=2)
+        gram = np.einsum("p,pki,pkj->ij", weight, ways, ways) / total
+        size, vectors = np.linalg.eigh(gram)
+        real = size > 1e-6 * size.max()
+        return ways @ (vectors[:, real] / np.sqrt(size[real]))
+
+    def links(
+        self, u: np.ndarray, alpha: float, alpha_t: float
+    ) -> tuple[sp.csr_matrix, np.ndarray]:
+        """(rows (k, n_dof), force of each (k,)) of the closed pairs: along the normal and,
+        with friction, along the two tangents. force() is rowsᵀ · force."""
         act = self.active
-        if movable is not None:
-            act = act & movable[self.dofs].any(axis=1)
-        if not act.any():
-            return out
-        dofs = self.dofs[act]
-        normal = -alpha * np.minimum(self.gap(u)[act], 0.0)  # compressive, N
-        np.add.at(out, dofs.ravel(), (normal[:, None] * self.coefs[act]).ravel())
+        share = self.share[act]
+        blocks = [(self.coefs[act], -alpha * share * np.minimum(self.gap(u)[act], 0.0))]
         if self.has_friction:
             if self.gross:
                 tangential = self.slip_force[act]
             else:
-                tangential = -alpha_t * (self.sliding(u) - self.anchor)[act]
-            for k in range(2):
-                np.add.at(out, dofs.ravel(), (tangential[:, k, None] * self.tcoefs[act, k]).ravel())
-        return out
+                tangential = -alpha_t * share[:, None] * (self.sliding(u) - self.anchor)[act]
+            blocks += [(self.tcoefs[act, k], tangential[:, k]) for k in range(2)]
+        coefs = np.vstack([c for c, _ in blocks])
+        dofs = np.tile(self.dofs[act], (len(blocks), 1))
+        rows = np.repeat(np.arange(len(coefs)), coefs.shape[1])
+        C = sp.csr_matrix((coefs.ravel(), (rows, dofs.ravel())), shape=(len(coefs), len(u)))
+        return C, np.concatenate([f for _, f in blocks])
 
     def penalty(self, n_dof: int, alpha: float) -> tuple[sp.csr_matrix, np.ndarray]:
         dofs, c = self.dofs[self.active], self.coefs[self.active]
         rows = np.repeat(dofs, 21, axis=1).ravel()
         cols = np.tile(dofs, (1, 21)).ravel()
-        vals = alpha * np.einsum("pi,pj->pij", c, c).ravel()
+        stiffness = alpha * self.share[self.active]
+        vals = (stiffness[:, None, None] * np.einsum("pi,pj->pij", c, c)).ravel()
         K = sp.csr_matrix((vals, (rows, cols)), shape=(n_dof, n_dof))
         f = np.zeros(n_dof)
-        np.add.at(f, dofs.ravel(), (alpha * c * -self.gap0[self.active][:, None]).ravel())
+        np.add.at(f, dofs.ravel(), (c * (-stiffness * self.gap0[self.active])[:, None]).ravel())
         return K, f
 
 
-def build_contact(mesh: FEMesh, connection: Connection) -> ContactSet:
-    master = mesh.tris[mesh.face_tris(connection.faces_a)]
+def build_contact(mesh: FEMesh, connection: Connection, project=None) -> ContactSet:
+    """The pairs between the nodes of faces_b and the faces_a. project: gives the CAD
+    surfaces the gaps are measured from (plane, cylinder, sphere)."""
+    tri_index = mesh.face_tris(connection.faces_a)
+    master = mesh.tris[tri_index]
     slave_nodes = mesh.face_nodes(connection.faces_b)
     if len(master) == 0 or len(slave_nodes) == 0:
         raise ConstraintError(tr("접촉할 면이 메시에 없습니다."))
     X = mesh.nodes
-    A, B, C = X[master[:, 0]], X[master[:, 1]], X[master[:, 2]]
-    _, normals, _ = tet10.tri6_load_weights(X[master])
-    edge = np.linalg.norm(B - A, axis=1).mean()
-    search = 0.5 * edge
-    round_off = _curvature_error(X[master], normals)  # 0 for the flat triangles
-
-    tree = cKDTree((A + B + C) / 3)
-    k = min(8, len(master))
-    _, cand = tree.query(X[slave_nodes], k=k)
-    cand = cand.reshape(len(slave_nodes), k)
-
-    dofs, coefs, tcoefs, gaps = [], [], [], []
-    for node, tris in zip(slave_nodes, cand, strict=True):
-        p = np.repeat(X[node][None], len(tris), axis=0)
-        u, v, w, dist = _project_to_triangles(p, A[tris], B[tris], C[tris])
-        best = int(np.argmin(dist))
-        if dist[best] > search:
-            continue
-        t = tris[best]
-        n = normals[t]
-        N = _tri6_shape(u[best], v[best], w[best])
-        if round_off[t] > 0.0:
-            # A pin in a hole: the chord of the triangle lies far inside the arc (0.5 mm
-            # on a coarse Ø20 hole), so measure from the curved face itself
-            point = N @ X[master[t]]
-            n = _tri6_normal(X[master[t]][None], (u[best], v[best], w[best]))[0]
-        else:
-            point = u[best] * A[t] + v[best] * B[t] + w[best] * C[t]
-        gap = float((X[node] - point) @ n)
-        dofs.append(
-            np.concatenate(
-                [node * 3 + np.arange(3), (master[t][:, None] * 3 + np.arange(3)).ravel()]
-            )
-        )
-        coefs.append(np.concatenate([n, (-N[:, None] * n).ravel()]))
-        tcoefs.append([np.concatenate([t, (-N[:, None] * t).ravel()]) for t in _tangents(n)])
-        gaps.append(0.0 if abs(gap) <= round_off[t] else gap)
-    if not dofs:
+    edge = np.linalg.norm(X[master[:, 1]] - X[master[:, 0]], axis=1).mean()
+    kept, tri, L = closest_points(mesh, master, slave_nodes, reach=0.5)
+    if len(kept) == 0:
         raise ConstraintError(tr("접촉면이 서로 너무 멀리 떨어져 있습니다."))
-    gap0 = np.array(gaps)
+    nodes = slave_nodes[kept]
+    N = tet10.tri6_shape(*L.T)
+    normals, gap0 = _gaps(mesh, project, tri_index[tri], X[nodes], X[master[tri]], L, N)
+    dofs = (np.column_stack([nodes, master[tri]])[:, :, None] * 3 + np.arange(3)).reshape(-1, 21)
+    weights = np.column_stack([np.ones(len(nodes)), -N])
+
+    def gradient(directions):  # of the slave's movement against the master along them
+        return (weights[:, :, None] * directions[:, None, :]).reshape(-1, 21)
+
+    t1, t2 = _tangents(normals)
     return ContactSet(
-        np.array(dofs),
-        np.array(coefs),
+        dofs,
+        gradient(normals),
         gap0,
         gap0 <= 1e-6 * edge,
         1e-6 * edge,
         friction=max(float(connection.friction), 0.0),
-        tcoefs=np.array(tcoefs),
+        tcoefs=np.stack([gradient(t1), gradient(t2)], axis=1),
+        place=X[nodes],
     )
 
 
@@ -283,39 +308,77 @@ def _engage_deepest_first(active: np.ndarray, new_active: np.ndarray, g: np.ndar
         new_active[closing[np.argsort(depth, kind="stable")[allowed:]]] = False
 
 
-def _curvature_error(X: np.ndarray, normals: np.ndarray) -> np.ndarray:
-    """(T,) how far quadratic triangles X (T, 6, 3) can lie from the smooth face they were
-    made on; 0 for flat ones. A parabola through three points of an arc of angle θ misses
-    the arc by edge·θ³/512; four times that covers the inside of a triangle. A gap below
-    it is the mesh, not a clearance (left in, it squeezed a pin that just fits)."""
-    size = np.linalg.norm(X[:, 1] - X[:, 0], axis=1)
-    bulge = np.abs(np.einsum("tki,ti->tk", X[:, 3:] - X[:, :1], normals)).max(axis=1)
-    bent = bulge > 1e-6 * size
-    out = np.zeros(len(X))
-    if bent.any():
-        corners = [_tri6_normal(X[bent], L) for L in ((1.0, 0, 0), (0, 1.0, 0), (0, 0, 1.0))]
-        turn = np.zeros(int(bent.sum()))
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            cos = np.clip(np.einsum("ti,ti->t", corners[a], corners[b]), -1.0, 1.0)
-            turn = np.maximum(turn, np.arccos(cos))
-        out[bent] = np.maximum(size[bent] * turn**3 / 128, 1e-9 * size[bent])
-    return out
+def _gaps(mesh, project, tris, points, X, L, N) -> tuple[np.ndarray, np.ndarray]:
+    """(outward unit normal of the master face (P, 3), gap (P,)) at each pair.
+
+    From the CAD surface where it is a plane, cylinder or sphere, else from the curved
+    TRI6 face. Measured to the corner triangle, the pin of a snug hole started up to
+    0.5 mm inside the wall or in front of it: 10 000 MPa from a 1 N load."""
+    vectors = 0.5 * np.cross(*(np.einsum("pa,pai->pi", d, X) for d in tet10.tri6_derivatives(*L.T)))
+    normals = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    gaps = ((points - np.einsum("pa,pai->pi", N, X)) * normals).sum(axis=1)
+    _, flat, _ = tet10.tri6_load_weights(X)
+    faces = np.column_stack([mesh.tri_part[tris], mesh.tri_face[tris]])
+    for pid, index in np.unique(faces, axis=0) if project is not None else ():
+        at = np.flatnonzero((faces == (pid, index)).all(axis=1))
+        surf = _surface_kind(project, FaceRef(int(pid), int(index)))
+        kind = surf.GetType()
+        if kind == GeomAbs_Plane:
+            n = np.array(surf.Plane().Axis().Direction().Coord())
+            normals[at] = flat[at]
+            origin = np.array(surf.Plane().Location().Coord())
+            distance = (points[at] - origin) @ n
+            gaps[at] = distance * np.sign(flat[at] @ n)
+            continue
+        if kind == GeomAbs_Cylinder:
+            axis = surf.Cylinder().Axis()
+            along = np.array(axis.Direction().Coord())
+            radial = points[at] - np.array(axis.Location().Coord())
+            radial = radial - np.outer(radial @ along, along)
+            radius = surf.Cylinder().Radius()
+        elif kind == GeomAbs_Sphere:
+            radial = points[at] - np.array(surf.Sphere().Location().Coord())
+            radius = surf.Sphere().Radius()
+        else:
+            continue
+        r = np.linalg.norm(radial, axis=1)
+        side = np.sign((radial * normals[at]).sum(axis=1))  # -1: the wall of a hole
+        normals[at] = radial / r[:, None] * side[:, None]
+        gaps[at] = (r - radius) * side
+    scale = np.abs(X).max()
+    return normals, np.where(np.abs(gaps) < 1e-12 * scale, 0.0, gaps)
 
 
 def _tangents(n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Two unit vectors spanning the plane normal to n."""
-    helper = np.zeros(3)
-    helper[int(np.argmin(np.abs(n)))] = 1.0
+    """Two unit vectors (P, 3) spanning the plane normal to each n (P, 3)."""
+    helper = np.zeros_like(n)
+    helper[np.arange(len(n)), np.argmin(np.abs(n), axis=1)] = 1.0
     t1 = np.cross(n, helper)
-    t1 /= np.linalg.norm(t1)
-    t2 = np.cross(n, t1)
-    return t1, t2
+    t1 /= np.linalg.norm(t1, axis=1, keepdims=True)
+    return t1, np.cross(n, t1)
+
+
+def soften(sets: list[ContactSet], mesh: FEMesh, materials) -> None:
+    """Size every pair's springs from the softer of the parts it joins (relative to the
+    stiffest part of the model, which sets the penalty): on a rubber strip under a steel
+    block springs sized for steel turned round-off into forces of a per cent of the load."""
+    moduli = {pid: m.youngs_modulus for pid, m in materials.items()}
+    stiffest = max(moduli[int(p)] for p in np.unique(mesh.tet_part))
+    of_node = np.full(mesh.n_nodes, stiffest)
+    for pid in np.unique(mesh.tet_part):
+        of_node[mesh.part_nodes(int(pid))] = moduli[int(pid)]
+    for cs in sets:
+        ends = of_node[cs.dofs[:, [0, 3]] // 3]  # the slave node, a node of the master face
+        cs.share = ends.min(axis=1) / stiffest
 
 
 MAX_UPDATE_RANK = 400  # more changed pairs than this: factorize again
 
 
 STABILIZER = 1e-9  # stabilising spring per DOF, as a share of its own stiffness
+# ... times the modulus of the model's softest part over its own part's, at least this (a
+# weaker spring drowns in the round-off of a steel part)
+STABILIZER_SOFTEST = 1e-2
 
 
 def held_parts(project, wall_dofs: dict, mesh) -> set[int]:
@@ -348,13 +411,21 @@ def held_parts(project, wall_dofs: dict, mesh) -> set[int]:
     return held
 
 
-def stabilizer_springs(project, mesh, K: sp.spmatrix, wall_dofs: dict) -> np.ndarray:
+def stabilizer_springs(project, mesh, materials, K: sp.spmatrix, wall_dofs: dict) -> np.ndarray:
     """Stabilising spring of every DOF (n_dof): STABILIZER times the DOF's own stiffness
     on the parts that only contact may hold, none on the held ones (they are not
     singular). Sized from the whole model's stiffest DOF and put everywhere, they used to
     take a real share of the load of a soft structure (a plastic bracket under a steel
-    block: 40 %)."""
+    block: 40 %). A steel part lying on rubber gets springs that suit the rubber: sized by
+    the steel they were stiffer than the pad below, and with friction the solve that lets
+    go of them did not settle (a quarter of the weight missing, or "contact unstable")."""
     out = STABILIZER * np.abs(K.diagonal())
+    parts = [int(pid) for pid in np.unique(mesh.tet_part)]
+    softest = min(materials[pid].youngs_modulus for pid in parts)
+    for pid in parts:
+        nodes = mesh.part_nodes(pid)
+        share = max(softest / materials[pid].youngs_modulus, STABILIZER_SOFTEST)
+        out[(3 * nodes[:, None] + np.arange(3)).ravel()] *= share
     for pid in held_parts(project, wall_dofs, mesh):
         nodes = mesh.part_nodes(int(pid))
         out[(3 * nodes[:, None] + np.arange(3)).ravel()] = 0.0
@@ -410,8 +481,7 @@ class ContactPoints:
 
     def __init__(self, solver: ContactSolver, chosen, springs: np.ndarray, u: np.ndarray):
         self.solver, self.chosen = solver, chosen
-        alpha, alpha_t = solver.alpha, solver.alpha_t
-        rows, base, mu, start, q = [], [], [], [], []  # per pair, set after set
+        rows, base, mu, start, q, own = [], [], [], [], [], []  # per pair, set after set
         first = 0
         for cs, pick in zip(solver.contacts, chosen, strict=True):
             index = np.flatnonzero(pick)
@@ -429,27 +499,28 @@ class ContactPoints:
             mu.append(np.full(len(index), cs.friction if cs.has_friction else 0.0))
             start.append(y0)
             q.append(base[-1] * y)
+            own.append(solver.pair_springs(cs)[pick])
             now = cs.active[pick]
-            q[-1][now, 0] -= alpha * (y0 + y)[now, 0]
+            q[-1][now, 0] -= own[-1][now, 0] * (y0 + y)[now, 0]
             if cs.has_friction:
-                q[-1][now, 1:] -= alpha_t * (cs.sliding(u) - cs.anchor)[pick][now]
+                q[-1][now, 1:] -= own[-1][now, 1:] * (cs.sliding(u) - cs.anchor)[pick][now]
         rows = np.concatenate(rows)
         self.mu, self.base = np.concatenate(mu), np.concatenate(base)
         self.start, self.q = np.concatenate(start), np.concatenate(q)
         self.C = solver._gradients()[rows]
         self.W = solver._compliance_of(rows)
-        self.spring = np.array([alpha, alpha_t, alpha_t])
+        self.spring = np.concatenate(own)  # (P, 3) normal, two tangential
         # Whether a pair is closed (slides) is read off the force it would need to stay so,
         # judged with the parts' own stiffness at that point; with the penalty stiffness a
         # pair opening by a hair would look like a million newtons.
-        own = 1.0 / np.maximum(np.diag(self.W), 1e-300).reshape(-1, 3) - self.base
-        rho = np.clip(own, 1e-6 * self.spring, self.spring)
+        parts = 1.0 / np.maximum(np.diag(self.W), 1e-300).reshape(-1, 3) - self.base
+        rho = np.clip(parts, 1e-6 * self.spring, self.spring)
         rho[:, 1:] = rho[:, 1:].min(axis=1, keepdims=True)
         self.rho = rho
         self.lam_q = np.eye(self.q.size) - self.base.ravel()[:, None] * self.W  # d(force) / dq
 
     def free(self, f_f: np.ndarray) -> np.ndarray:
-        """(P, 3) movement under the loads alone."""
+        """(P, 3) movement under the loads alone (f_f: one value per unknown)."""
         return (self.C @ self.solver._soft[0](f_f)).reshape(-1, 3)
 
     def _left_over(self, free: np.ndarray, q: np.ndarray, rho: np.ndarray):
@@ -481,7 +552,7 @@ class ContactPoints:
     def _newton(self, free: np.ndarray, q: np.ndarray, rho: np.ndarray):
         """(force left over, q, state) where Newton's method stops making progress."""
         n = q.size
-        soft = np.tile(self.spring, len(q))[:, None]
+        soft = self.spring.ravel()[:, None]
         z_q = self.lam_q - rho.ravel()[:, None] * (self.W + self.lam_q / soft)
         z_q = z_q.reshape(-1, 3, n)
         r, size, state = self._left_over(free, q, rho)
@@ -530,9 +601,8 @@ class ContactPoints:
             closed = state.closed[part]
             if cs.has_friction:
                 sliding = cs.sliding(self.solver._offset)[pick] + state.moved[part, 1:]
-                held = closed[:, None] * state.force[part, 1:] / self.solver.alpha_t
+                held = closed[:, None] * state.force[part, 1:] / self.spring[part, 1:]
                 cs.anchor[pick] = sliding + held
-                cs.base[pick] = np.where(closed[:, None], cs.base[pick], sliding)
                 cs.aitken = None
             cs.active[pick] = closed
             i = part.stop
@@ -564,6 +634,12 @@ class ContactSolver:
     `factorize(K_reduced) -> solve(rhs)` supplies the exact solver (direct or AMG); the
     solver may accept a (n, k) right-hand side (SuperLU does) and is used column by
     column otherwise.
+
+    `basis` T (free DOFs x unknowns, optional): the ties and pins eliminated, u_free = T y.
+    The matrices are then those of the unknowns y and `K` comes without penalty
+    equations; everything else stays per DOF. As springs of 1e6 times the stiffness of
+    steel, a joint between two steel parts drowned what lies on a rubber pad in round-off
+    (1 % of the load, or "contact unstable").
     """
 
     def __init__(
@@ -574,7 +650,9 @@ class ContactSolver:
         factorize,
         scale: float,
         stabilizer: np.ndarray | None = None,
+        basis: sp.csr_matrix | None = None,
     ):
+        self.basis = basis
         self.n_dof = K.shape[0]
         self.K = K  # without contact terms: K u - f on a slave node is its contact force
         self.free = free
@@ -596,7 +674,9 @@ class ContactSolver:
         # nothing on a part that is held (a soft, far-deflecting structure would otherwise
         # hand them a real share of its load)
         self.stab_anchor = np.zeros(len(free))
-        self.K_ff = (K[free][:, free] + sp.diags(self.stabilizer, format="csr")).tocsr()
+        self.K_ff = self._to_unknowns(
+            (K[free][:, free] + sp.diags(self.stabilizer, format="csr")).tocsr()
+        )
         self._fact_solve = None
         self._fact_state: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._update = None  # (signature, C, Y, S) of the last Woodbury update
@@ -604,6 +684,8 @@ class ContactSolver:
         # forces, so the matrix (and K_ff + it) repeats for hundreds of iterations
         self._matrix_cache: tuple | None = None  # (signature, K_c)
         self._last: tuple | None = None  # (signature, x) of the last Woodbury solve
+        self._answers: tuple | None = None  # (state, modes, A) of _slide
+        self._landed: np.ndarray | None = None  # displacement after _land
         # K u - f is only needed on the slave nodes (their contact forces)
         rows = np.unique(np.concatenate([cs.dofs[:, :3].ravel() for cs in contacts]))
         self._slave_rows = rows
@@ -654,10 +736,22 @@ class ContactSolver:
             moves = (self.position[cs.dofs[by_gap]] >= 0) & (np.abs(cs.coefs[by_gap]) > 1e-9)
             # two held points: nothing passes between them, their gap is round-off
             closed = cs.active[by_gap] & moves.any(axis=1)
-            spring[by_gap] = np.where(closed, self.alpha * g[by_gap], 0.0)
+            stiffness = self.alpha * cs.share[by_gap]
+            spring[by_gap] = np.where(closed, stiffness * g[by_gap], 0.0)
         return spring
 
     # --- assembly --------------------------------------------------------------------
+
+    def _to_unknowns(self, K_free: sp.csr_matrix) -> sp.csr_matrix:
+        if self.basis is None:
+            return K_free
+        return (self.basis.T @ K_free @ self.basis).tocsr()
+
+    def _solve_free(self, K_c: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
+        """Displacement of the free DOFs under a right-hand side on the free DOFs."""
+        if self.basis is None:
+            return self.reduced_solve(K_c, rhs)
+        return self.basis @ self.reduced_solve(K_c, self.basis.T @ rhs)
 
     def _rows(
         self, cs: ContactSet, mask: np.ndarray, coefs: np.ndarray | None = None
@@ -670,13 +764,17 @@ class ContactSolver:
         dofs = np.where(dofs >= 0, dofs, 0)
         return dofs, c
 
+    def pair_springs(self, cs: ContactSet) -> np.ndarray:
+        """(P, 3) stiffness of each pair's springs: normal, two tangential."""
+        return np.outer(cs.share, [self.alpha, self.alpha_t, self.alpha_t])
+
     def _springs(self, cs: ContactSet, active, sprung) -> list:
-        """(mask, coefs, stiffness) of every penalty spring family for a given state: the
+        """(mask, coefs, stiffness (P,)) of every penalty spring family for a given state: the
         normal spring of each closed pair and the two tangential springs of each sprung
         pair."""
-        out = [(active, None, self.alpha)]
+        out = [(active, None, self.alpha * cs.share)]
         if cs.has_friction:
-            out += [(sprung, cs.tcoefs[:, k], self.alpha_t) for k in range(2)]
+            out += [(sprung, cs.tcoefs[:, k], self.alpha_t * cs.share) for k in range(2)]
         return out
 
     def _penalty(self) -> tuple[sp.csr_matrix, np.ndarray]:
@@ -695,12 +793,13 @@ class ContactSolver:
                 dofs, c = self._rows(cs, mask, coefs)
                 rows.append(np.repeat(dofs, 21, axis=1).ravel())
                 cols.append(np.tile(dofs, (1, 21)).ravel())
-                vals.append(stiffness * np.einsum("pi,pj->pij", c, c).ravel())
+                blocks = np.einsum("pi,pj->pij", c, c)
+                vals.append((stiffness[mask][:, None, None] * blocks).ravel())
         K_pen = sp.csr_matrix(
             (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-            shape=self.K_ff.shape,
+            shape=(len(self.free), len(self.free)),
         )
-        K_c = self.K_ff + K_pen
+        K_c = self.K_ff + self._to_unknowns(K_pen)
         self._matrix_cache = (signature, K_c)
         return K_c
 
@@ -712,14 +811,15 @@ class ContactSolver:
             dofs, c = self._rows(cs, cs.active)
             # a moved fixed node shifts the gap; its coefficient is not in the matrix
             gap0 = cs.gap(self._offset)[cs.active]
-            np.add.at(f_c, dofs.ravel(), (self.alpha * c * -gap0[:, None]).ravel())
+            pull = -self.alpha * cs.share[cs.active] * gap0
+            np.add.at(f_c, dofs.ravel(), (c * pull[:, None]).ravel())
             if cs.has_friction:
                 sprung, gross = cs.sprung, cs.active & cs.gross
                 for k in range(2):
                     # springs relaxed at the anchor: f = -alpha_t (s - anchor)
                     dofs, c = self._rows(cs, sprung, cs.tcoefs[:, k])
                     moved = cs.sliding(self._offset)[sprung, k]
-                    offset = self.alpha_t * (cs.anchor[sprung, k] - moved)
+                    offset = self.alpha_t * cs.share[sprung] * (cs.anchor[sprung, k] - moved)
                     np.add.at(f_c, dofs.ravel(), (c * offset[:, None]).ravel())
                     # gross slide: Coulomb force on the slave, reaction on the master
                     dofs, c = self._rows(cs, gross, cs.tcoefs[:, k])
@@ -746,7 +846,7 @@ class ContactSolver:
         if self._fact_state is None:
             return None
         rows, cols, vals, signs = [], [], [], []
-        n = len(self.free)
+        n = self.K_ff.shape[0]
         k = 0
         for cs, (old_active, old_stick) in zip(self.contacts, self._fact_state, strict=True):
             springs = [
@@ -758,7 +858,7 @@ class ContactSolver:
                 )
             ]
             for now, old, coefs, stiffness in springs:
-                for mask, sign in ((now & ~old, stiffness), (~now & old, -stiffness)):
+                for mask, signed in ((now & ~old, stiffness), (~now & old, -stiffness)):
                     if not mask.any():
                         continue
                     dofs, c = self._rows(cs, mask, coefs)
@@ -766,13 +866,16 @@ class ContactSolver:
                     rows.append(np.repeat(np.arange(k, k + m), 21))
                     cols.append(dofs.ravel())
                     vals.append(c.ravel())
-                    signs.append(np.full(m, sign))
+                    signs.append(signed[mask])
                     k += m
         if k == 0:
             return sp.csr_matrix((0, n)), np.zeros(0)
         C = sp.csr_matrix(
-            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(k, n)
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(k, len(self.free)),
         )
+        if self.basis is not None:
+            C = (C @ self.basis).tocsr()
         return C, np.concatenate(signs)
 
     def reduced_solve(self, K_c: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
@@ -859,7 +962,7 @@ class ContactSolver:
         self.stab_anchor = np.zeros(len(self.free))
         if not self.has_friction:
             return self.solve(f, offset=offset)
-        u = np.zeros(self.n_dof)
+        u = self._land(f if not np.any(f_start) else f_start, offset)
         if np.any(f_start):
             # the bolt preload was settled once already (under the nominal pulls): start
             # the anchors from there
@@ -904,6 +1007,8 @@ class ContactSolver:
         self._friction_tol = friction_tol
         f_f = (f - self.K @ self._offset)[self.free] + self.stabilizer * self.stab_anchor
         load_scale = max(np.abs(f).max(), np.abs(f_f).max(), 1e-30)
+        if not keep_friction and self.has_friction:
+            self._land(f, offset)
         u = self._offset.copy()
         K_c = self.K_ff
         changed = True
@@ -923,7 +1028,7 @@ class ContactSolver:
             K_c = self._penalty_matrix()
             f_c = self._penalty_force()
             u = self._offset.copy()
-            u[self.free] = self.reduced_solve(K_c, f_f + f_c)
+            u[self.free] = self._solve_free(K_c, f_f + f_c)
             # Decide by the spring force, not the gap: a stiff penalty keeps even a
             # pulling pair's gap at round-off size. The force is taken from equilibrium
             # (K u - f on the slave node equals the contact force) rather than alpha * gap,
@@ -936,7 +1041,8 @@ class ContactSolver:
             residual[self._slave_rows] = self._K_slave @ u - f[self._slave_rows]
             geom_tol = 1e-6 * max(np.abs(u).max(), 1e-30)
             changed = False  # the springs changed (pairs opened / closed, gross slide)
-            forces_changed = False  # only anchors or Coulomb forces moved (same matrix)
+            # only anchors or Coulomb forces moved (same matrix)
+            forces_changed = self._slide(K_c, u, residual)
             for k, (cs, count) in enumerate(zip(self.contacts, flips, strict=True)):
                 g = cs.gap(u)
                 spring = self._normal_spring(k, g, residual)
@@ -1026,7 +1132,7 @@ class ContactSolver:
     # --- Newton's method on the contact points -----------------------------------------
 
     def _gradients(self) -> sp.csr_matrix:
-        """(3 P, free DOFs): gap and two sliding gradients of every pair, set after set."""
+        """(3 P, unknowns): gap and two sliding gradients of every pair, set after set."""
         if self._all_rows is None:
             rows, cols, vals = [], [], []
             start = 0
@@ -1043,6 +1149,8 @@ class ContactSolver:
                 (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
                 shape=(start, len(self.free)),
             )
+            if self.basis is not None:
+                self._all_rows = (self._all_rows @ self.basis).tocsr()
         return self._all_rows
 
     def _soft_solve(self) -> np.ndarray:
@@ -1052,8 +1160,9 @@ class ContactSolver:
         would be tens of newtons on a slender structure."""
         if self._soft is None:
             C = self._gradients()
-            held = np.repeat(np.concatenate([cs.active for cs in self.contacts]), 3)
-            springs = np.where(held, self.alpha_t, 0.0)
+            springs = np.concatenate(
+                [np.repeat(cs.active * cs.share * self.alpha_t, 3) for cs in self.contacts]
+            )
             A = self.K_ff + C.T @ sp.diags(springs) @ C
             self._soft = (self.factorize(A.tocsr()), springs)
             self.factorizations += 1
@@ -1106,11 +1215,16 @@ class ContactSolver:
         if 3 * sum(int(cs.active.sum()) for cs in self.contacts) > NEWTON_MAX_UNKNOWNS:
             return None
         springs = self._soft_solve()
+        if self.basis is not None:
+            f_f = self.basis.T @ f_f
         chosen = np.concatenate([cs.active for cs in self.contacts]) | (springs[::3] > 0)
         gap0 = np.concatenate([cs.gap(self._offset) for cs in self.contacts])
         for _ in range(NEWTON_GROWTH):
             if 3 * int(chosen.sum()) > NEWTON_MAX_UNKNOWNS:
                 return None
+            for cs in self.contacts:
+                if cs.has_friction:  # where the pairs that may close now touched
+                    cs.base[~cs.active] = cs.touchdown(u)[~cs.active]
             points = ContactPoints(self, np.split(chosen, sets), springs, u)
             state = points.solve(points.free(f_f))
             if state is None:
@@ -1118,6 +1232,8 @@ class ContactSolver:
             points.store(state)
             x = self._soft[0](f_f + points.C.T @ state.q.ravel())
             gap = gap0 + self._gradients()[::3] @ x
+            if self.basis is not None:
+                x = self.basis @ x
             more = chosen | (gap < -1e-6 * np.abs(x).max())
             if (more == chosen).all():
                 return x
@@ -1149,6 +1265,57 @@ class ContactSolver:
             u[self.free] = g
         return x
 
+    def _land(self, f: np.ndarray, offset: np.ndarray | None) -> np.ndarray:
+        """Let parts that hang over a gap down onto what is below them, before any friction
+        is worked out; returns the displacement that brings them there. Until it lands such
+        a part is held by the stabilising springs alone, and the solves that find its pairs
+        closing one after the other throw it metres about. Friction remembers where a pair
+        closed: a block pressed straight down through a gap of 0.02 mm ended up 1 mm aside.
+
+        So the part moves toward the solution only as far as the next pair that touches,
+        which then holds (both ways, for now) where it is, until the stabilising springs
+        carry nothing to speak of. Done once: where the parts land is part of the problem,
+        not of one solve."""
+        if self._landed is not None:
+            return self._landed
+        u = np.zeros(self.n_dof) if offset is None else offset.copy()
+        self._landed = np.zeros(self.n_dof)
+        above = [cs.gap0 > cs.tol for cs in self.contacts]
+        if not any(np.any(a & ~cs.active) for a, cs in zip(above, self.contacts, strict=True)):
+            return self._landed
+        f_f = (f - self.K @ u)[self.free]
+        landings = 0
+        while landings < MAX_LANDINGS:
+            target = u.copy()
+            target[self.free] = self._solve_free(
+                self._penalty_matrix(), f_f + self._penalty_force()
+            )
+            v = target[self.free]
+            if v @ (self.stabilizer * v) <= LANDING_SHARE * abs(f_f @ v):
+                break  # held by something
+            share = 1.0
+            for cs in self.contacts:
+                now, then = cs.gap(u), cs.gap(target)
+                meets = ~cs.active & (now > cs.tol) & (then < -cs.tol)
+                if meets.any():
+                    share = min(share, float((now[meets] / (now - then)[meets]).min()))
+            if share >= 1.0:
+                break  # nothing in the way: it flies off
+            u += share * (target - u)
+            for cs in self.contacts:
+                touching = ~cs.active & (cs.gap(u) <= cs.tol)
+                cs.active = cs.active | touching
+                if cs.has_friction:
+                    cs.anchor[touching] = cs.sliding(u)[touching]
+            landings += 1
+        if landings:
+            log.info("contact: parts above a gap set down in %d steps", landings)
+            for cs in self.contacts:
+                if cs.has_friction:
+                    cs.origin = (cs.gap(u), cs.sliding(u), cs.anchor.copy())
+            self._landed = u
+        return self._landed
+
     def _coulomb(self, cs, new_active, u, normal, force_tol):
         """Friction update of one contact set after a solve; `normal` is the compressive
         normal force of each pair (N). Returns (springs changed, forces still moving).
@@ -1165,29 +1332,37 @@ class ContactSolver:
 
         Gross slide: when the tangential load on the whole interface exceeds mu sum(N),
         no anchor can hold it; the springs leave and every pair carries mu N against the
-        resultant (the part is then held only by whatever else holds it, or slides away).
+        movement (_slide; the part is then held only by whatever else holds it, or slides
+        away). It starts with mu N against the resultant.
         """
         sliding = cs.sliding(u)
         cs.normal = normal
         limit = cs.friction * np.maximum(normal, 0.0)
+        alpha_t = (self.alpha_t * cs.share)[:, None]
+        # what the springs carried in this solve: in balance with the loads, unlike `trial`
+        demanded = (-alpha_t * (sliding - cs.anchor))[cs.sprung].sum(axis=0)
         # pairs that are open (or have just closed) are force-free where they are
         fresh = ~new_active | ~cs.active
-        cs.base[fresh] = sliding[fresh]
-        cs.anchor[fresh] = sliding[fresh]
-        trial = -self.alpha_t * (sliding - cs.base)
+        landed = cs.touchdown(u)
+        cs.base[fresh] = landed[fresh]
+        cs.anchor[fresh] = landed[fresh]
+        trial = -alpha_t * (sliding - cs.base)
         magnitude = np.linalg.norm(trial, axis=1)
         grip = limit[new_active].sum()
         # round-off-sized tangential forces on nearly unloaded pairs are not slip
         over = new_active & (magnitude > limit * (1 + 1e-6) + force_tol)
-        # A gross slide needs both: more tangential load than the grip, and no sticking
-        # core left. Part of the load can be self-equilibrated (a pressed block's Poisson
+        # A gross slide needs all three: more tangential load than the grip, as the
+        # equilibrium of this solve has it (cut back pair by pair the trial forces of an
+        # unsettled sweep add up to the grip as well: a box on a shelf that sags under it
+        # was declared sliding with nothing pushing it) and as the friction cones leave
+        # it, and no sticking core. Part of the load can be self-equilibrated (a pressed block's Poisson
         # expansion held back by a side support) and relaxes by partial slip instead.
         force = trial.copy()
         force[over] *= (limit[over] / magnitude[over])[:, None]
         if not cs.gross and over.sum() >= GROSS_SLIP_SHARE * new_active.sum() > 0:
             carried = force[new_active].sum(axis=0)
             demand = np.linalg.norm(carried)
-            if demand >= GROSS_GRIP_SHARE * grip:
+            if min(demand, np.linalg.norm(demanded)) >= GROSS_GRIP_SHARE * grip:
                 cs.gross = True
                 cs.slide = carried / demand
                 log.info(
@@ -1196,20 +1371,16 @@ class ContactSolver:
                 cs.slip_force = np.where(new_active[:, None], limit[:, None] * cs.slide, 0.0)
                 cs.stick[:] = False
                 return True, True
-        if cs.gross:
-            new_force = np.where(new_active[:, None], limit[:, None] * cs.slide, 0.0)
-            change = np.abs(new_force - cs.slip_force).sum()
-            cs.slip_force = new_force
+        if cs.gross:  # its forces: _slide
             cs.stick[:] = False
-            return False, bool(
-                change > self._friction_tol * max(np.abs(new_force).sum(), force_tol)
-            )
-        anchor = np.where(new_active[:, None], sliding + force / self.alpha_t, cs.anchor)
-        shift = np.abs(anchor - cs.anchor)[new_active]
-        movement = self.alpha_t * shift.sum()
+            return False, False
+        anchor = np.where(new_active[:, None], sliding + force / alpha_t, cs.anchor)
+        shift = np.abs(anchor - cs.anchor)
+        movement = (alpha_t * shift)[new_active].sum()
         # a state found on the contact points agrees with this sweep to round-off, which
         # the stiff springs turn into tenths of a newton on a long, thin-walled structure
-        same = self._by_points and shift.max(initial=0.0) <= SAME_PLACE * np.abs(u).max()
+        furthest = shift[new_active].max(initial=0.0)
+        same = self._by_points and furthest <= SAME_PLACE * np.abs(u).max()
         anchor = self._accelerate(cs, anchor, new_active)
         total = np.abs(force[new_active]).sum()
         log.debug(
@@ -1222,6 +1393,66 @@ class ContactSolver:
         cs.anchor = anchor
         cs.stick = ~over
         return False, bool(not same and movement > self._friction_tol * max(total, force_tol))
+
+    def _slide(self, K_c: sp.csr_matrix, u: np.ndarray, residual: np.ndarray) -> bool:
+        """The Coulomb forces of the interfaces that slide as a whole: mu N on every pair,
+        against the way it slides. True while they still change.
+
+        How the interfaces slide as a whole (ContactSet.modes) follows from the forces
+        through the parts, q = c + A g(q), with the answer A of the model to a unit force
+        in each mode: the minimum of a convex function of a few unknowns, found exactly
+        (_least_sliding). The direction used to stay as it was when the slide was found.
+        Nothing then held the part across it, the last digits of that direction made it
+        drift for good, and the stabilising springs, which could not be let go of, kept
+        1.5 % of the load of a plate pulled out of a clamp."""
+        sets = []
+        for cs in self.contacts:
+            if cs.has_friction and cs.gross:
+                # where the pairs that closed since touched, as this solve has it
+                cs.base = cs.touchdown(u)
+                normal = np.einsum("pi,pi->p", cs.coefs[:, :3], residual[cs.dofs[:, :3]])
+                limit = np.where(cs.active, cs.friction * np.maximum(normal, 0.0), 0.0)
+                if limit.sum() > 0:
+                    sets.append((cs, limit))
+                else:
+                    cs.slip_force = np.zeros_like(cs.slip_force)
+        if not sets:
+            return False
+        key = (self._signature(), tuple(id(cs) for cs, _ in sets))
+        if self._answers is None or self._answers[0] != key:
+            ways = [(cs, limit / limit.sum(), cs.modes(limit)) for cs, limit in sets]
+            columns = []
+            for cs, weight, modes in ways:
+                for j in range(modes.shape[2]):
+                    push = np.zeros(self.n_dof)
+                    force = np.einsum("p,pk,pki->pi", weight, modes[:, :, j], cs.tcoefs)
+                    np.add.at(push, cs.dofs.ravel(), force.ravel())
+                    moved = np.zeros(self.n_dof)
+                    moved[self.free] = self._solve_free(K_c, push[self.free])
+                    columns.append(np.concatenate([_slid(*way, moved) for way in ways]))
+            A = np.column_stack(columns)
+            self._answers = (key, ways, 0.5 * (A + A.T))
+        _, ways, A = self._answers
+        now = np.concatenate([_slid(*way, u, way[0].base) for way in ways])
+        carried = np.concatenate(
+            [np.einsum("pkj,pk->j", modes, cs.slip_force) for cs, _, modes in ways]
+        )
+        parts, start = [], 0
+        for (cs, limit), (_, _, modes) in zip(sets, ways, strict=True):
+            # below this it is the parts giving way, not sliding (as the springs of a pair
+            # that sticks do)
+            least = float((limit * limit / (self.alpha_t * cs.share)).sum() / limit.sum())
+            parts.append((slice(start, start + modes.shape[2]), limit, modes, least))
+            start += modes.shape[2]
+        q = _least_sliding(now - A @ carried, A, parts)
+        moving = False
+        for (cs, _), (at, limit, modes, least) in zip(sets, parts, strict=True):
+            force = -limit[:, None] * _directions(modes @ q[at], least)[0]
+            change = np.abs(force - cs.slip_force).sum() / np.abs(force).sum()
+            log.debug("friction: slides as a whole, forces moved by %.3g, %s", change, q[at])
+            moving |= bool(change > SLIDE_TOL)
+            cs.slip_force = force
+        return moving
 
     def _accelerate(self, cs: ContactSet, plain: np.ndarray, active: np.ndarray) -> np.ndarray:
         """Anderson acceleration of the anchor fixed point a -> G(a) (G = one sweep:
@@ -1258,10 +1489,60 @@ class ContactSolver:
 
         def run(rhs: np.ndarray) -> np.ndarray:
             out = np.zeros(self.n_dof)
-            out[self.free] = self.reduced_solve(K_c, rhs[self.free])
+            out[self.free] = self._solve_free(K_c, rhs[self.free])
             return out
 
         return run
+
+
+def _slid(cs: ContactSet, weight, modes, u, base=0.0) -> np.ndarray:
+    """(r,) how far the interface has slid in each of its modes."""
+    return np.einsum("p,pkj,pk->j", weight, modes, cs.sliding(u) - base)
+
+
+def _directions(sliding: np.ndarray, least: float) -> tuple[np.ndarray, np.ndarray]:
+    """((P, 2) direction of each pair's sliding, fading out below `least`, (P,) its size)."""
+    size = np.sqrt((sliding**2).sum(axis=1) + least**2)
+    return sliding / size[:, None], size
+
+
+def _least_sliding(c: np.ndarray, A: np.ndarray, parts: list) -> np.ndarray:
+    """The sliding q of the interfaces under their friction: the minimum of
+    (q - c)ᵀ A⁻¹ (q - c) / 2 + sum of limit · |modes q| over all pairs, c being where they
+    would go without it. parts: [(slice of q, limit (P,), modes (P, 2, r), least)].
+
+    Newton's method on a function that has a kink where nothing slides: rounded off first
+    over the whole way c, then less and less down to `least`."""
+    stiffness = np.linalg.inv(A)
+    stiffness = 0.5 * (stiffness + stiffness.T)
+
+    def slope(q, rounding):
+        g, H = stiffness @ (q - c), stiffness.copy()
+        for at, limit, modes, least in parts:
+            d, size = _directions(modes @ q[at], max(least, rounding))
+            g[at] += np.einsum("p,pk,pkj->j", limit, d, modes)
+            across = np.eye(2) - d[:, :, None] * d[:, None, :]
+            H[at, at] += np.einsum("p,pki,pkl,plj->ij", limit / size, modes, across, modes)
+        return g, H
+
+    q = c.copy()
+    rounding = float(np.abs(c).max())
+    finest = min(least for *_, least in parts)
+    while True:
+        for _ in range(50):
+            g, H = slope(q, rounding)
+            step = -np.linalg.solve(H, g)
+            fall, share = float(g @ step), 1.0
+            for _ in range(30):  # along the step the slope rises from fall < 0: stop near 0
+                if float(slope(q + share * step, rounding)[0] @ step) <= -0.5 * fall:
+                    break
+                share *= 0.5
+            q = q + share * step
+            if np.abs(step).max() <= 1e-9 * max(np.abs(q).max(), rounding):
+                break
+        if rounding <= finest:
+            return q
+        rounding = max(0.1 * rounding, finest)
 
 
 def solve_with_contact(K, f, free, contacts, solve, scale):

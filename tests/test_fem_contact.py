@@ -373,3 +373,220 @@ def test_a_block_lying_on_a_soft_strip_weighs_on_it_in_full():
     # a block that only lies on the strip does not stiffen it: a little more than bonded
     assert tip(lying) == pytest.approx(tip(bonded), rel=0.1)
     assert tip(lying) <= tip(bonded)
+
+
+def _on_rubber(below: ConnectionKind, above: ConnectionKind, friction: float) -> Project:
+    """A soft strip fixed at one end with two steel blocks stacked on its free end."""
+    strip, block = _box(0, 0, 0, 60, 20, 10), _box(35, 0, 10, 25, 20, 10)
+    top = _box(40, 2, 20, 15, 15, 10)
+    p = Project(parts=[Part(0, "strip", strip), Part(1, "block", block), Part(2, "top", top)])
+
+    def on(part, point):
+        return FaceRef(part, face_at(p.parts[part].shape, point))
+
+    p.fixtures = [Fixture(FixtureKind.FIXED, [on(0, (0, 10, 5))])]
+    p.connections = [
+        Connection(below, [on(0, (37, 10, 10))], [on(1, (37, 10, 10))]),
+        Connection(above, [on(1, (45, 10, 20))], [on(2, (45, 10, 20))]),
+    ]
+    for joint in p.connections:
+        joint.friction = friction if joint.kind == ConnectionKind.CONTACT else 0.0
+    p.loads = [Load(LoadKind.GRAVITY, [], vector=(0.0, 0.0, -9810.0))]
+    return p
+
+
+def test_steel_blocks_on_soft_rubber_weigh_what_they_weigh():
+    """Rubber of 5 MPa under steel: with the joint between the blocks as springs of 1e6
+    times the stiffness of steel round-off took 1 % of the weight, and stabilising springs
+    sized by the steel held a quarter of it (or the friction solve ended "unstable")."""
+    bonded, contact = ConnectionKind.BONDED, ConnectionKind.CONTACT
+    rubber = Material("r", "r", "plastic", 5.0, 0.45, 1.2e-9, 20.0, 25.0)
+    materials = {0: rubber, 1: STEEL, 2: STEEL}
+    weight = 9810 * (60 * 20 * 10 * 1.2e-9 + (25 * 20 * 10 + 15 * 15 * 10) * 7.85e-9)
+    mesh = generate_mesh(_on_rubber(bonded, bonded, 0.0), "coarse")
+    glued = solve_static(_on_rubber(bonded, bonded, 0.0), mesh, materials)
+    sag = {}
+    for below, above, friction in (
+        (contact, bonded, 0.0),
+        (contact, bonded, 0.3),
+        (bonded, contact, 0.3),
+        (contact, contact, 0.3),
+    ):
+        r = solve_static(_on_rubber(below, above, friction), mesh, materials)
+        assert r.reactions[0][2] == pytest.approx(weight, rel=2e-4)
+        assert r.contact_converged
+        sag[below, above, friction] = -r.displacement[:, 2].min()
+    # steel resting on steel sinks with it like one glued piece; loose on the strip the
+    # blocks stiffen it less, so it sags a little more
+    glued_sag = -glued.displacement[:, 2].min()
+    assert sag[bonded, contact, 0.3] == pytest.approx(glued_sag, rel=1e-3)
+    assert glued_sag < sag[contact, bonded, 0.3] < 1.1 * glued_sag
+    assert sag[contact, contact, 0.3] == pytest.approx(sag[contact, bonded, 0.3], rel=1e-3)
+    assert sag[contact, bonded, 0.0] >= sag[contact, bonded, 0.3]
+
+
+@pytest.mark.parametrize("thickness, modulus", [(12.0, 2_600.0), (6.0, 210_000.0)])
+def test_a_box_on_a_sagging_shelf_does_not_slide_by_itself(thickness, modulus):
+    """Nothing pushes the box sideways: as the shelf bends under it every pair slips a
+    little, and cut back pair by pair those forces add up to the grip in a sweep that has
+    not settled. That was taken for the whole box sliding off ("contact unstable")."""
+    shelf, box = _box(0, 0, 0, 200, 60, thickness), _box(110, 5, thickness, 80, 50, 60)
+    project = Project(parts=[Part(0, "shelf", shelf), Part(1, "box", box)])
+    top = (150, 30, thickness)
+    project.connections = [
+        Connection(
+            ConnectionKind.CONTACT,
+            [FaceRef(0, face_at(shelf, top))],
+            [FaceRef(1, face_at(box, top))],
+            friction=0.3,
+        )
+    ]
+    root = [FaceRef(0, face_at(shelf, (0, 30, thickness / 2)))]
+    project.fixtures = [Fixture(FixtureKind.FIXED, root)]
+    project.loads = [Load(LoadKind.GRAVITY, [], vector=(0.0, 0.0, -9810.0))]
+    material = Material("m", "m", "steel", modulus, 0.3, 7.85e-9, 250.0, 400.0)
+    mesh = generate_mesh(project, "coarse")
+    rough = solve_static(project, mesh, {0: material, 1: STEEL})
+    assert rough.contact_converged
+    weight = 9810 * 7.85e-9 * (200 * 60 * thickness + 80 * 50 * 60)
+    assert rough.reactions[0] == pytest.approx([0.0, 0.0, weight], abs=1e-3 * weight)
+    # friction between them changes next to nothing
+    project.connections[0].friction = 0.0
+    smooth = solve_static(project, mesh, {0: material, 1: STEEL})
+    sag = [-r.displacement[:, 2].min() for r in (rough, smooth)]
+    assert sag[0] == pytest.approx(sag[1], rel=0.01)
+
+
+# --- parts that slide as a whole, or hang over a gap ---------------------------------------
+
+
+def _pushed_block(forces, stiffness) -> Project:
+    """A 20 mm block pressed onto the floor with 1000 N (μ 0.3) and pushed along x and y,
+    each way against a face on springs."""
+    from kstruct.model import Floor
+
+    shape = _box(0, 0, 0, 20, 20, 20)
+    project = Project(parts=[Part(0, "block", shape)], floor=Floor(0.0, 0.3))
+
+    def on(point):
+        return [FaceRef(0, face_at(shape, point))]
+
+    project.fixtures = [
+        Fixture(FixtureKind.ELASTIC, on((20, 10, 10)), stiffness=stiffness[0]),
+        Fixture(FixtureKind.ELASTIC, on((10, 20, 10)), stiffness=stiffness[1]),
+    ]
+    project.loads = [
+        Load(LoadKind.FORCE, on((10, 10, 20)), vector=(0, 0, -1000.0)),
+        Load(LoadKind.FORCE, on((0, 10, 10)), vector=(forces[0], 0, 0)),
+        Load(LoadKind.FORCE, on((10, 0, 10)), vector=(0, forces[1], 0)),
+    ]
+    return project
+
+
+@pytest.mark.parametrize(
+    "forces, stiffness",
+    [((400.0, 300.0), (1000.0, 100.0)), ((300.0, 100.0), (200.0, 2000.0))],
+)
+def test_friction_points_against_the_way_a_part_slides(forces, stiffness):
+    """k u + μN u/|u| = F: the block goes where the springs are soft, not where it is
+    pushed. The friction used to keep the direction of the push, and the springs of the
+    first case got 160 and 120 N instead of 247 and 42 N."""
+    from scipy.optimize import fsolve
+
+    F, k, grip = np.array(forces), np.array(stiffness), 300.0
+    u = fsolve(lambda u: k * u + grip * u / np.linalg.norm(u) - F, (1 - grip / 600.0) * F / k)
+    project = _pushed_block(forces, stiffness)
+    result = solve_static(project, generate_mesh(project, "coarse"), {0: STEEL})
+    held = [-result.reactions[0][0], -result.reactions[1][1]]
+    assert held == pytest.approx(k * u, abs=0.5)
+    assert -result.floor_reaction[:2] == pytest.approx(grip * u / np.linalg.norm(u), abs=0.5)
+
+
+def _clamped_plate(pull: float) -> Project:
+    """A plate between two blocks pressed together with 1000 N (μ 0.3 on both sides: a grip
+    of 600 N), pulled out against a spring of 50 N/mm."""
+    shapes = [_box(0, 0, 0, 40, 40, 10), _box(5, 0, 10, 60, 40, 5), _box(0, 0, 15, 40, 40, 10)]
+    project = Project(parts=[Part(i, f"p{i}", s) for i, s in enumerate(shapes)])
+
+    def on(part, point):
+        return [FaceRef(part, face_at(shapes[part], point))]
+
+    project.connections = [
+        Connection(ConnectionKind.CONTACT, on(0, (20, 20, 10)), on(1, (20, 20, 10)), friction=0.3),
+        Connection(ConnectionKind.CONTACT, on(1, (20, 20, 15)), on(2, (20, 20, 15)), friction=0.3),
+    ]
+    project.fixtures = [
+        Fixture(FixtureKind.FIXED, on(0, (20, 20, 0))),
+        Fixture(FixtureKind.DISPLACEMENT, on(2, (20, 20, 25)), displacement=(0.0, 0.0, None)),
+        Fixture(FixtureKind.ELASTIC, on(1, (65, 20, 12.5)), stiffness=50.0),
+    ]
+    project.loads = [
+        Load(LoadKind.FORCE, on(2, (20, 20, 25)), vector=(0, 0, -1000.0)),
+        Load(LoadKind.FORCE, on(1, (65, 20, 12.5)), vector=(pull, 0, 0)),
+    ]
+    return project
+
+
+@pytest.mark.parametrize("pull", [612.0, 900.0])
+def test_a_plate_pulled_out_of_a_clamp_is_held_by_the_grip_and_the_spring(pull):
+    """Nothing but friction holds the plate sideways while it slides: it drifted for good,
+    the stabilising springs could not be let go of and kept 1.5 % of the load."""
+    project = _clamped_plate(pull)
+    materials = {i: STEEL for i in range(3)}
+    result = solve_static(project, generate_mesh(project, "coarse"), materials)
+    assert -result.reactions[2][0] == pytest.approx(pull - 600.0, abs=0.1)
+    assert sum(result.reactions) + result.applied_load == pytest.approx(np.zeros(3), abs=1e-3)
+    assert result.contact_converged
+
+
+def test_a_block_may_slide_far_on_the_floor():
+    """The floor has no end: 100 N beyond the grip on a spring of 5 N/mm are 20 mm."""
+    project = _pushed_block((400.0, 0.0), (5.0, 100.0))
+    del project.loads[2]
+    result = solve_static(project, generate_mesh(project, "coarse"), {0: STEEL})
+    assert -result.reactions[0][0] == pytest.approx(100.0, abs=0.1)
+    assert result.displacement[:, 0].mean() == pytest.approx(20.0, rel=0.005)
+
+
+def test_a_part_that_slid_off_is_reported():
+    project = _clamped_plate(3000.0)  # 48 mm on blocks 40 mm long
+    with pytest.raises(SolverError, match="contact unstable"):
+        solve_static(project, generate_mesh(project, "coarse"), {i: STEEL for i in range(3)})
+
+
+def test_a_bolted_joint_that_slips_leaves_the_rest_to_the_bolt():
+    """Beyond the grip μ N of the joint the bolt carries F − μ N in shear (the plates used
+    to turn about it, "contact unstable")."""
+    project = _bolted_lap(0.2, 6000.0, 5000.0)
+    result = solve_static(project, generate_mesh(project, "coarse"), {0: STEEL, 1: STEEL})
+    bolt = result.bolts[0]
+    assert bolt.shear == pytest.approx(6000.0 - 0.2 * bolt.axial, rel=0.005)
+    assert np.abs(result.displacement[:, 1]).max() < 0.5 * np.abs(result.displacement[:, 0]).max()
+
+
+@pytest.mark.parametrize("push", [0.0, 150.0])
+def test_a_block_over_a_gap_lands_below_and_not_beside(push):
+    """Pressed down through a gap it lies there as one that touched from the start: the
+    same stresses, g lower. The friction used to hold it where the first solves had thrown
+    it, 1 mm aside of a gap of 0.02 mm."""
+    results = {}
+    for gap in (0.0, 0.02, 0.5):
+        plate, block = _box(0, 0, 0, 60, 40, 8), _box(10, 10, 8 + gap, 30, 20, 20)
+        project = Project(parts=[Part(0, "plate", plate), Part(1, "block", block)])
+        top = [FaceRef(1, face_at(block, (25, 20, 28 + gap)))]
+        project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(plate, (30, 20, 0)))])]
+        project.connections = [
+            Connection(
+                ConnectionKind.CONTACT,
+                [FaceRef(0, face_at(plate, (25, 20, 8)))],
+                [FaceRef(1, face_at(block, (25, 20, 8 + gap)))],
+                friction=0.3,
+            )
+        ]
+        project.loads = [Load(LoadKind.FORCE, top, vector=(push, 0, -1000.0))]
+        mesh = generate_mesh(project, "coarse")
+        r = results[gap] = solve_static(project, mesh, {0: STEEL, 1: STEEL})
+        assert r.contact_converged
+        assert np.abs(r.displacement[:, :2]).max() < 0.02 * gap + 1e-3
+        assert -r.displacement[:, 2].min() == pytest.approx(gap, abs=1e-3)
+        assert r.von_mises.max() == pytest.approx(results[0.0].von_mises.max(), rel=0.02)

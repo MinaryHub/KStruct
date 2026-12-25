@@ -1,300 +1,382 @@
-"""Cases where the solver used to give a wrong number without saying so."""
-
-from dataclasses import replace
+"""Force and heat balances, stress recovery and curved faces: results that once were wrong
+while everything looked fine."""
 
 import numpy as np
 import pytest
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
-from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
-import kstruct.fem.static as static
-from kstruct import standards
 from kstruct.fem import SolverError, generate_mesh, solve_static
-from kstruct.fem.bolts import build_bolts, recommended_preload
-from kstruct.fem.buckling import solve_buckling
 from kstruct.fem.modal import solve_modal
+from kstruct.fem.nonlinear import solve_nonlinear
 from kstruct.fem.thermal import solve_thermal
-from kstruct.geometry.assembly import aligned_holes
 from kstruct.geometry.contacts import find_touching_faces
 from kstruct.geometry.face_info import face_at
 from kstruct.geometry.samples import _box
 from kstruct.model import (
-    Bolt,
     Connection,
     ConnectionKind,
     FaceRef,
     Fixture,
     FixtureKind,
-    Floor,
     Load,
     LoadKind,
+    Material,
     Part,
     Project,
-    Wall,
 )
-from kstruct.report.summary import summarize
-from kstruct.whatif import swap_material
 
-STEEL = standards.materials()["s235"]
+E, NU = 210_000.0, 0.3
+STEEL = Material(
+    "steel", "steel", "steel", E, NU, 7.85e-9, 250.0, 400.0,
+    thermal_expansion=12e-6, thermal_conductivity=50.0, specific_heat=460e6,
+)  # fmt: skip
 
 
-def ref(project: Project, part: int, point) -> FaceRef:
+def _cylinder(x, y, z, r, h):
+    return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, y, z), gp_Dir(0, 0, 1)), r, h).Shape()
+
+
+def _project(*shapes):
+    return Project(parts=[Part(i, f"p{i}", s) for i, s in enumerate(shapes)])
+
+
+def _face(project, part, point):
     return FaceRef(part, face_at(project.part(part).shape, point))
 
 
-def materials(project: Project):
-    return standards.part_materials(project)
+def _materials(project):
+    return {p.id: STEEL for p in project.parts}
 
 
-def cylinder(x, y, z, r, h, x_dir=(1, 0, 0), angle=2 * np.pi):
-    axis = gp_Ax2(gp_Pnt(x, y, z), gp_Dir(0, 0, 1), gp_Dir(*x_dir))
-    return BRepPrimAPI_MakeCylinder(axis, r, h, angle).Shape()
-
-
-# --- support reactions --------------------------------------------------------------------
-
-
-def _arm_on_a_post() -> Project:
-    """An arm bonded to the side of a post, both flush with the ground: the joint's lower
-    edge lies on the fixed face."""
-    p = Project(
-        parts=[
-            Part(0, "post", _box(0, 0, 0, 20, 20, 20), "s235"),
-            Part(1, "arm", _box(20, 0, 0, 60, 20, 20), "s235"),
-        ]
-    )
-    p.connections = find_touching_faces(p)
-    p.loads = [Load(LoadKind.FORCE, [ref(p, 1, (80, 10, 10))], vector=(0, 0, -1000.0))]
-    return p
-
-
-@pytest.mark.parametrize("way", ["factorized", "multigrid", "large deformation"])
-def test_reaction_balances_the_load_with_a_joint_on_the_fixed_edge(monkeypatch, way):
-    p = _arm_on_a_post()
-    p.fixtures = [Fixture(FixtureKind.FIXED, [ref(p, 0, (10, 10, 0))])]
-    p.large_deformation = way == "large deformation"
-    if way == "multigrid":
-        monkeypatch.setattr(static, "ITERATIVE_MIN_DOF", 0)
-    mesh = generate_mesh(p, "coarse")
-    r = static.solve_cases(p, mesh, materials(p))[0]
-    assert r.reactions[0] == pytest.approx([0, 0, 1000.0], abs=0.5)
-
-
-def test_reaction_of_an_attached_wall_with_a_joint_on_it():
-    p = _arm_on_a_post()
-    p.walls = [Wall(axis=0, position=0.0, side=1, attached=True)]
-    p.fixtures = []
-    r = solve_static(p, generate_mesh(p, "coarse"), materials(p))
-    assert r.wall_reactions[0] == pytest.approx([0, 0, 1000.0], abs=0.5)
-
-
-# --- contact ------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("friction", [0.0, 0.3])
-def test_pin_in_a_hole_is_not_squeezed_by_the_mesh(friction):
-    """A Ø20 pin that just fits, pushed sideways with 1000 N. On a coarse mesh the flat
-    chords of the hole lie 0.5 mm inside the pin: taken as overlap they gave 10 000 MPa.
-    The stress is a few times F / (d·t) = 2.5 MPa, whichever side is the master."""
-    ring = BRepAlgoAPI_Cut(_box(-30, -30, 0, 60, 60, 20), cylinder(0, 0, -1, 10, 22)).Shape()
-    p = Project(
-        parts=[Part(0, "ring", ring, "s235"), Part(1, "pin", cylinder(0, 0, 0, 10, 20), "s235")]
-    )
-    p.fixtures = [
-        Fixture(FixtureKind.FIXED, [ref(p, 0, (-30, 0, 10))]),
-        Fixture(FixtureKind.FIXED, [ref(p, 1, (0, 0, 0))]),
-    ]
-    p.loads = [Load(LoadKind.FORCE, [ref(p, 1, (0, 0, 20))], vector=(1000.0, 0, 0))]
-    found = find_touching_faces(p)[0]
-    mesh = generate_mesh(p, "coarse")
-    peaks = []
-    for a, b in ((found.faces_a, found.faces_b), (found.faces_b, found.faces_a)):
-        p.connections = [Connection(ConnectionKind.CONTACT, a, b, friction)]
-        r = solve_static(p, mesh, materials(p))
-        assert r.contact_converged
-        # the pin is held where it sits in the hole: its fixed nodes are contact points too,
-        # and the support's reaction must not be taken for their contact force
-        assert sum(r.reactions)[0] == pytest.approx(-1000.0, abs=0.5)
-        peaks.append(r.von_mises.max())
-    assert 5 < min(peaks) and max(peaks) < 20
-    assert peaks[0] == pytest.approx(peaks[1], rel=0.1)
-
-
-@pytest.mark.parametrize("quality", ["coarse", "normal"])
-def test_cantilever_that_comes_down_on_the_floor(quality):
-    """A strip 0.05 mm above the floor, bent down by a uniform load: its tip lands and the
-    floor carries R = 3EI/L³ · (qL⁴/8EI − gap). It used to end glued to the floor, pulled
-    *down* with 156 N, and reported as converged."""
-    L, b, h, gap, load = 100.0, 20.0, 4.0, 0.05, 60.0
-    p = Project(parts=[Part(0, "strip", _box(0, 0, gap, L, b, h), "s235")])
-    p.fixtures = [Fixture(FixtureKind.FIXED, [ref(p, 0, (0, b / 2, gap + h / 2))])]
-    p.loads = [Load(LoadKind.FORCE, [ref(p, 0, (L / 2, b / 2, gap + h))], vector=(0, 0, -load))]
-    p.floor = Floor(0.0, 0.0)
-    r = solve_static(p, generate_mesh(p, quality), materials(p))
-    EI = STEEL.youngs_modulus * b * h**3 / 12
-    exact = 3 * EI / L**3 * (load / L * L**4 / (8 * EI) - gap)
-    assert r.contact_converged and r.gap_closed
-    assert r.floor_reaction[2] == pytest.approx(exact, rel=0.02)
-
-
-# --- bolts --------------------------------------------------------------------------------
-
-
-def _bolted_pair(split: bool) -> Project:
-    def plate(z):
-        body = _box(0, 0, z, 60, 60, 10)
-        if not split:
-            return BRepAlgoAPI_Cut(body, cylinder(30, 30, z - 1, 5.5, 12)).Shape()
-        for side in (1, -1):  # the way CAD programs often write a hole: two half walls
-            half = cylinder(30, 30, z - 1, 5.5, 12, (side, 0, 0), np.pi)
-            body = BRepAlgoAPI_Cut(body, half).Shape()
-        return body
-
-    p = Project(parts=[Part(0, "lower", plate(0), "s235"), Part(1, "upper", plate(10), "s235")])
-    p.connections = find_touching_faces(p)
-    hole = aligned_holes(p)[0]
-    p.bolts = [Bolt(hole.hole_a, hole.hole_b, "M10", "8.8", recommended_preload("M10", "8.8"))]
-    return p
-
-
-def test_bolt_in_a_split_hole_presses_all_the_way_round():
-    p = _bolted_pair(split=True)
-    mesh = generate_mesh(p, "coarse")
-    bolt = build_bolts(p, mesh)[0]
-    for nodes, w in (bolt.weights_a, bolt.weights_b):
-        centre = (w[:, None] * mesh.nodes[nodes]).sum(axis=0)
-        assert np.linalg.norm(centre[:2] - 30) < 1.0  # it was 3.5 mm beside the hole
-
-
-@pytest.mark.parametrize("kind", [ConnectionKind.BONDED, ConnectionKind.CONTACT])
-def test_even_heating_does_not_tighten_a_steel_bolt_in_steel(kind):
-    """Bolt and plates of the same expansion warm up together: nothing changes. (The bolt
-    used to stay cold: +100 K took it from 26 to 38 kN, 'overloaded'.)"""
-    p = _bolted_pair(split=False)
-    p.connections[0].kind = kind
-    p.fixtures = [
-        Fixture(FixtureKind.ROLLER, [ref(p, 0, (0, 30, 5)), ref(p, 1, (0, 30, 15))]),
-        Fixture(FixtureKind.ROLLER, [ref(p, 0, (30, 0, 5)), ref(p, 1, (30, 0, 15))]),
-        Fixture(FixtureKind.ROLLER, [ref(p, 0, (5, 5, 0))]),
-    ]
-    p.loads = [Load(LoadKind.TEMPERATURE, magnitude=100.0)]
-    mesh = generate_mesh(p, "coarse")
-    bolt = solve_static(p, mesh, materials(p)).bolts[0]
-    assert bolt.axial == pytest.approx(bolt.preload, rel=1e-3)
-
-
-# --- buckling, natural frequencies ----------------------------------------------------------
-
-
-def test_buckling_factor_far_below_one():
-    """λ·F is the critical load whatever F is; beyond 1000 times the critical load the
-    second mode used to be reported as the first."""
-    p = Project(parts=[Part(0, "strip", _box(0, 0, 0, 100, 5, 1), "s235")])
-    p.fixtures = [Fixture(FixtureKind.FIXED, [ref(p, 0, (0, 2.5, 0.5))])]
-    mesh = generate_mesh(p, "coarse")
-    euler = np.pi**2 * STEEL.youngs_modulus * 5 / 12 / (4 * 100**2)
-    for force in (1.0, 1e5, 1e6):
-        p.loads = [Load(LoadKind.FORCE, [ref(p, 0, (100, 2.5, 0.5))], vector=(-force, 0, 0))]
-        result = solve_buckling(p, mesh, materials(p), 2)
-        assert result.factors[0] * force == pytest.approx(euler, rel=0.01)
-
-
-@pytest.mark.parametrize("size", [100.0, 10.0, 1.0])
-def test_free_part_of_any_size_has_six_rigid_motions(size):
-    """f ∝ 1/size for the same shape. Small parts used to report 0.0 Hz (or a made-up
-    2 kHz) as their lowest natural frequency."""
-    p = Project(parts=[Part(0, "bar", _box(0, 0, 0, size, size / 4, size / 10), "s235")])
-    r = solve_modal(p, generate_mesh(p, "coarse"), materials(p), 3)
-    assert r.rigid_modes == 6
-    assert r.frequencies[0] * size / 100 == pytest.approx(5163, rel=0.01)
-
-
-# --- heat ---------------------------------------------------------------------------------
-
-
-def test_heat_balance_of_a_cooled_fin():
-    """Fin with an insulated tip: Q = √(hPkA)·θ·tanh(mL); what comes in goes out."""
-    L, a, h, theta = 60.0, 20.0, 500.0, 80.0
-    p = Project(parts=[Part(0, "fin", _box(0, 0, 0, L, a, a), "s235")])
-    sides = [ref(p, 0, x) for x in ((30, 10, 20), (30, 0, 10), (30, 20, 10), (30, 10, 0))]
-    p.loads = [
-        Load(LoadKind.FACE_TEMPERATURE, [ref(p, 0, (0, 10, 10))], magnitude=100.0),
-        Load(LoadKind.CONVECTION, sides, magnitude=h, ambient=20.0),
-    ]
-    r = solve_thermal(p, generate_mesh(p, "coarse"), materials(p))
-    k, P, A = STEEL.thermal_conductivity, 4 * a * 1e-3, (a * 1e-3) ** 2
-    exact = np.sqrt(h * P * k * A) * theta * np.tanh(np.sqrt(h * P / (k * A)) * L * 1e-3)
-    assert r.heat_in == pytest.approx(r.heat_out, rel=1e-6)
-    assert r.heat_in == pytest.approx(exact, rel=0.02)
+# --- supports that end at a joint ---------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("load", "says"),
+    "kind,friction,force",
     [
-        (Load(LoadKind.CONVECTION, magnitude=0.0), "열전달 계수"),
-        (Load(LoadKind.RADIATION, magnitude=0.0), "방사율"),
-        (Load(LoadKind.RADIATION, magnitude=80.0), "방사율"),
-        (Load(LoadKind.FACE_TEMPERATURE, magnitude=-400.0), "절대 영도"),
+        (ConnectionKind.BONDED, 0.0, (1000.0, 0.0, 0.0)),
+        (ConnectionKind.CONTACT, 0.3, (0.0, 0.0, -1000.0)),
     ],
 )
-def test_impossible_thermal_inputs_are_named(load, says):
-    p = Project(parts=[Part(0, "bar", _box(0, 0, 0, 60, 20, 20), "s235")])
-    load.faces = [ref(p, 0, (60, 10, 10))]
-    p.loads = [Load(LoadKind.HEAT_FLOW, [ref(p, 0, (0, 10, 10))], magnitude=10.0), load]
-    with pytest.raises(SolverError, match=says):
-        solve_thermal(p, generate_mesh(p, "coarse"), materials(p))
-
-
-# --- verdicts -----------------------------------------------------------------------------
-
-
-def test_bonded_corner_is_judged_like_the_same_corner_in_one_piece():
-    post, arm = _box(0, 0, 0, 10, 20, 60), _box(10, 0, 0, 50, 20, 10)
-    whole = ShapeUpgrade_UnifySameDomain(BRepAlgoAPI_Fuse(post, arm).Shape(), True, True, False)
-    whole.Build()
-    one = Project(parts=[Part(0, "L", whole.Shape(), "s235")])
-    two = Project(parts=[Part(0, "post", post, "s235"), Part(1, "arm", arm, "s235")])
-    two.connections = find_touching_faces(two)
-    judged = []
-    for p, last in ((one, 0), (two, 1)):
-        p.fixtures = [Fixture(FixtureKind.FIXED, [ref(p, 0, (5, 10, 60))])]
-        p.loads = [Load(LoadKind.FORCE, [ref(p, last, (60, 10, 5))], vector=(0, 0, -400.0))]
-        mesh = generate_mesh(p, "normal")
-        r = solve_static(p, mesh, materials(p))
-        judged.append(summarize(p, r, standards.effective_pack(p)).governing_fos)
-    assert judged[1] == pytest.approx(judged[0], rel=0.03)
-
-
-def test_material_swap_is_refused_where_it_is_not_exact():
-    p = Project(parts=[Part(0, "bar", _box(0, 0, 0, 60, 10, 10), "s235")])
-    p.fixtures = [
-        Fixture(FixtureKind.FIXED, [ref(p, 0, (0, 5, 5))]),
-        Fixture(FixtureKind.FIXED, [ref(p, 0, (60, 5, 5))]),
+def test_reaction_of_a_fixed_face_that_ends_at_a_joint(kind, friction, force):
+    """A post flush with the fixed side of its base plate: the fixed face and the joint
+    share an edge, and what the joint carries there is no support force (the reaction
+    read 340 to 966 N, with the wrong sign, for a 1000 N load)."""
+    project = _project(_box(0, 0, 0, 60, 60, 20), _box(0, 10, 20, 20, 40, 60))
+    project.connections = [
+        Connection(
+            kind,
+            [_face(project, 0, (50, 5, 20))],
+            [_face(project, 1, (10, 30, 20))],
+            friction=friction,
+        )
     ]
-    p.loads = [Load(LoadKind.TEMPERATURE, magnitude=60.0)]
-    other = replace(STEEL, id="other", yield_strength=500.0)
-    r = solve_static(p, generate_mesh(p, "coarse"), materials(p))
-    assert swap_material(p, r, other)[0] is None  # thermal stress goes with E and α
+    project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, 0, (0, 30, 10))])]
+    project.loads = [Load(LoadKind.FORCE, [_face(project, 1, (10, 30, 80))], vector=force)]
+    mesh = generate_mesh(project, "coarse")
+    r = solve_static(project, mesh, _materials(project))
+    assert r.reactions[0] == pytest.approx(-np.array(force), abs=0.05)
+    if kind == ConnectionKind.BONDED:
+        project.plasticity = True
+        r = solve_nonlinear(project, mesh, _materials(project))
+        assert r.reactions[0] == pytest.approx(-np.array(force), abs=0.05)
 
 
-def test_material_swap_with_a_floor():
-    """Resting flat on the floor the swap is exact; a strip that is (or would be) bent
-    down onto it is not."""
-    softer = replace(STEEL, id="soft", youngs_modulus=70_000.0)
-    p = Project(parts=[Part(0, "block", _box(0, 0, 0, 40, 40, 20), "s235")])
-    p.floor = Floor(0.0, 0.3)
-    p.loads = [Load(LoadKind.FORCE, [ref(p, 0, (20, 20, 20))], vector=(0, 0, -5000.0))]
-    r = solve_static(p, generate_mesh(p, "coarse"), materials(p))
-    assert swap_material(p, r, softer)[0] is not None
+def test_two_attached_walls_share_the_corner_once():
+    from kstruct.model import Wall
 
-    p = Project(parts=[Part(0, "strip", _box(0, 0, 0.05, 100, 20, 4), "s235")])
-    p.fixtures = [Fixture(FixtureKind.FIXED, [ref(p, 0, (0, 10, 2.05))])]
-    p.floor = Floor(0.0, 0.0)
-    mesh = generate_mesh(p, "coarse")
-    for load in (60.0, 8.0):  # already down on the floor; only down with the softer one
-        p.loads = [Load(LoadKind.FORCE, [ref(p, 0, (50, 10, 4.05))], vector=(0, 0, -load))]
-        r = solve_static(p, mesh, materials(p))
-        assert r.gap_closed == (load > 50)
-        assert swap_material(p, r, softer)[0] is None
+    project = _project(_box(0, 0, 0, 40, 40, 30))
+    project.walls = [
+        Wall(axis=0, position=0.0, side=1, attached=True),
+        Wall(axis=1, position=0.0, side=1, attached=True),
+    ]
+    top = _face(project, 0, (20, 20, 30))
+    project.loads = [Load(LoadKind.FORCE, [top], vector=(0, 0, -1000.0))]
+    r = solve_static(project, generate_mesh(project, "coarse"), {0: STEEL})
+    assert sum(r.wall_reactions) == pytest.approx([0, 0, 1000.0], abs=1e-3)
+
+
+# --- soft parts under stiff ones ----------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [ConnectionKind.BONDED, ConnectionKind.CONTACT])
+def test_a_steel_block_on_a_rubber_strip_weighs_what_it_weighs(kind):
+    """Joint springs sized for the steel turned the round-off of the strip's deflection
+    into several per cent of the load."""
+    project = _project(_box(0, 0, 0, 60, 20, 10), _box(35, 0, 10, 25, 20, 10))
+    project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, 0, (0, 10, 5))])]
+    project.connections = [
+        Connection(kind, [_face(project, 0, (37, 10, 10))], [_face(project, 1, (37, 10, 10))])
+    ]
+    project.loads = [Load(LoadKind.GRAVITY, vector=(0, 0, -9810.0))]
+    rubber = Material("r", "r", "plastic", 50.0, 0.45, 1.2e-9, 20.0, 25.0)
+    mesh = generate_mesh(project, "coarse")
+    r = solve_static(project, mesh, {0: rubber, 1: STEEL})
+    weight = 9810.0 * (12000 * 1.2e-9 + 5000 * 7.85e-9)
+    limit = 1e-6 if kind == ConnectionKind.BONDED else 2e-3
+    assert r.reactions[0][2] == pytest.approx(weight, rel=limit)
+
+
+def test_modes_are_the_same_with_exact_and_penalty_ties(monkeypatch):
+    """Eliminating the ties against penalty equations, on parts of the same stiffness."""
+    from kstruct.fem.constraints import Constraints
+
+    project = _project(_box(0, 0, 0, 40, 20, 10), _box(0, 0, 10, 20, 20, 10))
+    project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, 0, (40, 10, 5))])]
+    project.connections = find_touching_faces(project)
+    mesh = generate_mesh(project, "coarse")
+    exact = solve_modal(project, mesh, _materials(project), 4).frequencies
+    monkeypatch.setattr(Constraints, "elimination", lambda self: None)
+    penalty = solve_modal(project, mesh, _materials(project), 4).frequencies
+    assert exact == pytest.approx(penalty, rel=1e-5)
+
+
+# --- curved faces -------------------------------------------------------------------
+
+
+def test_a_snug_pin_starts_without_interference():
+    """Pin and hole of the same radius in contact: a 1 N push is a 1 N push. Gaps measured
+    to the flat corner triangles pressed the pin 0.5 mm into the wall: 10 000 MPa."""
+    hole = BRepAlgoAPI_Cut(_box(-30, -30, 0, 60, 60, 20), _cylinder(0, 0, -5, 10, 40)).Shape()
+    project = _project(hole, _cylinder(0, 0, 0, 10, 20))
+    project.connections = find_touching_faces(project)
+    project.connections[0].kind = ConnectionKind.CONTACT
+    project.connections[0].friction = 0.3
+    project.fixtures = [
+        Fixture(FixtureKind.FIXED, [_face(project, 0, (0, -30, 10))]),
+        Fixture(FixtureKind.ROLLER, [_face(project, 1, (0, 0, 0))]),
+    ]
+    top = _face(project, 1, (0, 0, 20))
+    project.loads = [Load(LoadKind.FORCE, [top], vector=(0, 1.0, 0))]
+    r = solve_static(project, generate_mesh(project, "coarse"), _materials(project))
+    assert r.von_mises.max() < 0.1
+    assert sum(r.reactions) == pytest.approx([0, -1.0, 0], abs=1e-3)
+
+
+def test_stress_of_a_pin_on_a_plate_peaks_at_its_root():
+    """Second-order elements squeezed against the round edge all but collapse at a corner;
+    strains evaluated there showed 857 MPa in the middle of a pin that bends at 199 MPa."""
+    project = _project(_box(-60, -60, -20, 120, 120, 20), _cylinder(0, 0, 0, 8, 40))
+    project.connections = find_touching_faces(project)
+    project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, 0, (60, 0, -10))])]
+    tip = _face(project, 1, (0, 0, 40))
+    project.loads = [Load(LoadKind.FORCE, [tip], vector=(2000.0, 0, 0))]
+    mesh = generate_mesh(project, "coarse")
+    r = solve_static(project, mesh, _materials(project))
+    pin = mesh.part_nodes(1)
+    z = mesh.nodes[pin, 2]
+    beam = 2000 * (40 - z) * 8 / (np.pi * 16**4 / 64)
+    away = (z > 6) & (z < 34)
+    assert np.all(r.von_mises[pin][away] < 1.25 * beam[away] + 20)
+    assert z[np.argmax(r.von_mises[pin])] < 1.0
+
+
+def test_pressure_and_convection_act_on_the_curved_area():
+    """Cooling rod: Q = h · 2πrL · ΔT; pressure over a closed surface has no resultant."""
+    from kstruct.fem.static import _load_vector
+    from kstruct.geometry.tessellate import faces_of
+
+    r, length, h = 10.0, 40.0, 100.0
+    project = _project(_cylinder(0, 0, 0, r, length))
+    side = _face(project, 0, (r, 0, 20))
+    project.loads = [
+        Load(LoadKind.CONVECTION, [side], magnitude=h, ambient=20.0),
+        Load(LoadKind.FACE_TEMPERATURE, [side], magnitude=120.0),
+    ]
+    mesh = generate_mesh(project, "coarse")
+    t = solve_thermal(project, mesh, {0: STEEL})
+    assert t.heat_out == pytest.approx(h * 2 * np.pi * r * length * 1e-6 * 100.0, rel=2e-3)
+    count = len(faces_of(project.parts[0].shape))
+    project.loads = [Load(LoadKind.PRESSURE, [FaceRef(0, i) for i in range(count)], magnitude=10.0)]
+    f = _load_vector(project, mesh, {0: STEEL}).reshape(-1, 3)
+    assert np.abs(f.sum(axis=0)).max() < 1e-9 * np.abs(f).sum()
+
+
+def test_a_bearing_presses_a_shaft_on_the_far_side():
+    from kstruct.fem.loads import bearing_forces
+
+    project = _project(_cylinder(0, 0, 0, 20, 30))
+    side = _face(project, 0, (20, 0, 15))
+    load = Load(LoadKind.BEARING, [side], vector=(1000.0, 0, 0))
+    project.loads = [load]
+    mesh = generate_mesh(project, "coarse")
+    f = bearing_forces(project, mesh, load)
+    assert f.sum(axis=0) == pytest.approx([1000.0, 0, 0], abs=1e-6)
+    nodes = mesh.face_nodes([side])
+    x = mesh.nodes[nodes, 0]
+    assert f[nodes][x < -10, 0].sum() > 0.7 * 1000.0  # pushes inward from -x
+    assert np.abs(f[nodes][x > 12]).max() == 0.0
+    # a slightly tilted force keeps its axial part
+    load.vector = (1000.0, 0.0, 60.0)
+    assert bearing_forces(project, mesh, load).sum(axis=0) == pytest.approx(load.vector, abs=1e-6)
+
+
+# --- heat ---------------------------------------------------------------------------
+
+
+def test_heat_balance_with_films_and_joints_at_the_held_face():
+    """A hot base whose convecting sides start at its edge, and a held face that is itself
+    the joint: what goes in comes out."""
+    project = _project(_box(0, 0, 0, 40, 40, 20))
+    base = _face(project, 0, (20, 20, 0))
+    sides = [_face(project, 0, p) for p in ((0, 20, 10), (40, 20, 10), (20, 0, 10), (20, 40, 10))]
+    project.loads = [
+        Load(LoadKind.FACE_TEMPERATURE, [base], magnitude=200.0),
+        Load(LoadKind.CONVECTION, sides, magnitude=500.0, ambient=20.0),
+    ]
+    t = solve_thermal(project, generate_mesh(project, "coarse"), {0: STEEL})
+    assert t.heat_in > 0 and t.heat_in == pytest.approx(t.heat_out, rel=1e-9)
+
+    # two 20 mm steel blocks, 100 -> 20 °C film on top; the lower one is held at the joint
+    project = _project(_box(0, 0, 0, 20, 20, 20), _box(0, 0, 20, 20, 20, 20))
+    project.connections = find_touching_faces(project)
+    joint, top = _face(project, 0, (10, 10, 20)), _face(project, 1, (10, 10, 40))
+    project.loads = [
+        Load(LoadKind.FACE_TEMPERATURE, [joint], magnitude=100.0),
+        Load(LoadKind.CONVECTION, [top], magnitude=1000.0, ambient=20.0),
+    ]
+    t = solve_thermal(project, generate_mesh(project, "coarse"), _materials(project))
+    q = 80.0 / (0.02 / 50.0 + 1 / 1000.0) * 4e-4  # W through conduction and film in series
+    assert t.heat_in == pytest.approx(q, rel=1e-6)
+    assert t.heat_out == pytest.approx(q, rel=1e-6)
+
+
+def test_a_quenched_block_never_gets_hotter_than_it_was():
+    project = _project(_box(0, 0, 0, 60, 60, 60))
+    project.loads = [
+        Load(LoadKind.FACE_TEMPERATURE, [_face(project, 0, (30, 30, 0))], magnitude=20.0)
+    ]
+    project.initial_temperature, project.thermal_duration = 200.0, 5.0
+    t = solve_thermal(project, generate_mesh(project, "coarse"), {0: STEEL})
+    assert t.peak() == (200.0, 0.0)
+    assert t.history.min() >= 20.0
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        Load(LoadKind.CONVECTION, magnitude=0.0),
+        Load(LoadKind.CONVECTION, magnitude=-10.0),
+        Load(LoadKind.RADIATION, magnitude=80.0),
+        Load(LoadKind.FACE_TEMPERATURE, magnitude=-500.0),
+    ],
+)
+def test_impossible_thermal_values_are_refused(load):
+    project = _project(_box(0, 0, 0, 20, 20, 20))
+    load.faces = [_face(project, 0, (10, 10, 0))]
+    project.loads = [load, Load(LoadKind.HEAT_FLOW, [_face(project, 0, (10, 10, 20))], magnitude=1)]
+    with pytest.raises(SolverError):
+        solve_thermal(project, generate_mesh(project, "coarse"), {0: STEEL})
+
+
+# --- nonlinear ----------------------------------------------------------------------
+
+
+def _bar(length=100.0):
+    project = _project(_box(0, 0, 0, length, 10, 10))
+    project.plasticity = True
+    root, tip = _face(project, 0, (0, 5, 5)), _face(project, 0, (length, 5, 5))
+    return project, root, tip
+
+
+def test_heating_alone_loads_a_nonlinear_model():
+    """A bar between two walls heated by 50 K: -E α ΔT = -126 MPa. Without a mechanical
+    load the Newton iteration had nothing to measure its residual against."""
+    project, root, tip = _bar()
+    project.fixtures = [
+        Fixture(FixtureKind.ROLLER, [root, tip]),
+        Fixture(FixtureKind.ROLLER, [_face(project, 0, (50, 0, 5))]),
+        Fixture(FixtureKind.ROLLER, [_face(project, 0, (50, 5, 0))]),
+    ]
+    project.loads = [Load(LoadKind.TEMPERATURE, magnitude=50.0)]
+    r = solve_nonlinear(project, generate_mesh(project, "coarse"), {0: STEEL})
+    assert r.nonlinear.load_factor == 1.0
+    assert r.stress[:, 0] == pytest.approx(-E * 12e-6 * 50.0, rel=1e-4)
+
+
+def test_set_left_by_an_imposed_movement_is_that_of_the_same_force():
+    """Bar pulled 1 mm and let go: 1 - F L / (E A) remains. Driving the end back to where
+    it was instead of letting go left 0.003 mm."""
+    project, root, tip = _bar()
+    project.fixtures = [
+        Fixture(FixtureKind.ROLLER, [root]),
+        Fixture(FixtureKind.ROLLER, [_face(project, 0, (50, 0, 5))]),
+        Fixture(FixtureKind.ROLLER, [_face(project, 0, (50, 5, 0))]),
+        Fixture(FixtureKind.DISPLACEMENT, [tip], displacement=(1.0, None, None)),
+    ]
+    r = solve_nonlinear(project, generate_mesh(project, "coarse"), {0: STEEL})
+    force = r.reactions[3][0]
+    left = 1.0 - force * 100.0 / (E * 100.0)
+    assert left > 0.8
+    assert r.nonlinear.permanent[:, 0].max() == pytest.approx(left, rel=1e-3)
+
+
+def test_a_hopeless_overload_is_called_one():
+    project, root, tip = _bar()
+    project.fixtures = [Fixture(FixtureKind.FIXED, [root])]
+    project.loads = [Load(LoadKind.FORCE, [tip], vector=(0, 0, -3e6))]
+    with pytest.raises(SolverError, match="너무 큽니다"):
+        solve_nonlinear(project, generate_mesh(project, "coarse"), {0: STEEL})
+
+
+def test_weight_does_not_shake():
+    from kstruct.fem.harmonic import solve_harmonic
+
+    project, root, tip = _bar()
+    project.plasticity = False
+    project.fixtures = [Fixture(FixtureKind.FIXED, [root])]
+    project.loads = [Load(LoadKind.FORCE, [tip], vector=(0, 0, -5.0))]
+    mesh = generate_mesh(project, "coarse")
+    alone = solve_harmonic(project, mesh, {0: STEEL})
+    project.loads.append(Load(LoadKind.GRAVITY, vector=(0, 0, -9810.0)))
+    both = solve_harmonic(project, mesh, {0: STEEL})
+    assert both.von_mises.max() == pytest.approx(alone.von_mises.max(), rel=1e-9)
+    project.loads = project.loads[1:]
+    with pytest.raises(SolverError):
+        solve_harmonic(project, mesh, {0: STEEL})
+
+
+# --- several load cases, notes --------------------------------------------------------
+
+
+def test_an_error_names_its_load_case():
+    from kstruct.fem.static import solve_cases
+    from kstruct.model import LoadCase
+
+    project, root, tip = _bar()
+    project.fixtures = [Fixture(FixtureKind.FIXED, [root])]
+    project.cases = [
+        LoadCase("good", [Load(LoadKind.FORCE, [tip], vector=(0, 0, -10.0))]),
+        LoadCase("empty", [Load(LoadKind.FORCE, [tip], vector=(0, 0, 0.0))]),
+    ]
+    mesh = generate_mesh(project, "coarse")
+    for project.plasticity in (False, True):
+        with pytest.raises(SolverError) as caught:
+            solve_cases(project, mesh, {0: STEEL})
+        assert caught.value.case == "empty"
+
+
+def test_buckling_says_that_preload_and_heat_are_scaled_too():
+    from kstruct import standards
+    from kstruct.fem.buckling import solve_buckling
+    from kstruct.report.summary import summarize_buckling
+
+    project, root, tip = _bar(200.0)
+    project.plasticity = False
+    project.fixtures = [Fixture(FixtureKind.FIXED, [root])]
+    project.loads = [Load(LoadKind.FORCE, [tip], vector=(-1000.0, 0, 0))]
+    mesh = generate_mesh(project, "coarse")
+    pack = standards.effective_pack(project)
+
+    def notes():
+        return " ".join(
+            summarize_buckling(project, solve_buckling(project, mesh, {0: STEEL}, 1), pack).notes
+        )
+
+    assert "열하중까지" not in notes()
+    project.loads.append(Load(LoadKind.TEMPERATURE, magnitude=30.0))
+    before = notes()
+    project.loads[-1] = Load(LoadKind.FACE_TEMPERATURE, [root], magnitude=80.0)
+    assert "열하중까지" in before and "열하중까지" in notes()

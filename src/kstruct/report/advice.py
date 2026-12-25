@@ -25,7 +25,15 @@ from kstruct import standards
 from kstruct.fem.singularity import CONCAVE_EDGE, JOINT_EDGE, KIND_NAMES
 from kstruct.fem.static import FOS_CAP
 from kstruct.i18n import tr, tr_data
-from kstruct.model import THERMAL_LOADS, ConnectionKind, FixtureKind, LoadKind, Project
+from kstruct.model import (
+    THERMAL_LOADS,
+    ConnectionKind,
+    FixtureKind,
+    LoadKind,
+    Project,
+    with_case,
+)
+from kstruct.report.summary import BOLT_TARGET
 from kstruct.standards import Verdict
 from kstruct.units import fmt, system_of
 
@@ -36,6 +44,9 @@ GENEROUS = 3.0  # safety factor above this times the target: room to save materi
 
 def nonlinear_causes(project: Project, result) -> list[str]:
     """What in the model makes the stresses not proportional to the loads."""
+    if result.cases is not None:  # an envelope: every case in it has to be proportional
+        found = [nonlinear_causes(with_case(project, i), c) for i, c in enumerate(result.cases)]
+        return list(dict.fromkeys(cause for causes in found for cause in causes))
     causes = []
     if result.nonlinear is not None:
         causes.append(tr("항복·큰 변형"))
@@ -93,14 +104,13 @@ def _cylinder(face):
     return surface.Cylinder().Radius(), concave, u1 - u0
 
 
-def _location(project: Project, mesh, part_summary) -> dict:
-    """What the governing node sits on: hole / fillet radius, wall thickness."""
+def _location(project: Project, mesh, part_summary, node: int) -> dict:
+    """What the node sits on: hole / fillet radius, wall thickness."""
     from kstruct.geometry.tessellate import faces_of
     from kstruct.geometry.thickness import face_thickness
 
     part = project.part(part_summary.part_id)
     faces = faces_of(part.shape)
-    node = part_summary.governing_node
     out = {"hole": None, "fillet": None, "thickness": None}
     indices = _faces_at(mesh, node)
     for i in indices:
@@ -122,11 +132,18 @@ def _location(project: Project, mesh, part_summary) -> dict:
 
 
 def _margin(part) -> float:
-    """The smaller of the part's safety factors relative to the recommended one."""
+    """How far a part is from its target, over the static and the repeated load: below 1
+    it misses it."""
     fos = part.governing_fos
     if part.fatigue_fos is not None:
         fos = min(fos, part.fatigue_fos)
     return fos / part.target
+
+
+def _floor(x: float) -> str:
+    """Two decimals (three significant digits below 0.1), rounded down."""
+    digits = 2 if x >= 0.1 else 2 - math.floor(math.log10(x))
+    return f"{math.floor(x * 10**digits + 1e-9) / 10**digits:.{digits}f}"
 
 
 def design_advice(project: Project, result, summary) -> list[str]:
@@ -134,16 +151,20 @@ def design_advice(project: Project, result, summary) -> list[str]:
     useful to say)."""
     if not summary.parts or result.nonlinear is not None:
         return []
-    if summary.verdict == Verdict.OK:
+    weak_bolts = [b for b in summary.bolts if b.safety_factor < BOLT_TARGET]
+    if summary.verdict == Verdict.OK and not weak_bolts:
         return _save_material(project, result, summary)
     us = system_of(project)
+    # the check furthest below its target, over every part and the repeated load: that is
+    # the one a smaller load has to satisfy (parts may have different targets)
     worst = min(summary.parts, key=_margin)
     r = 1 / _margin(worst)
-    if r <= 1 or worst.governing_node < 0:
-        return []  # a bolt is the weak point: the explanation says what to do about it
     fatigue = worst.fatigue_fos is not None and worst.fatigue_fos < worst.governing_fos
+    node = worst.fatigue_node if fatigue else worst.governing_node
+    if r <= 1 or node < 0:
+        return _bolts(weak_bolts)
     harmonic = getattr(result, "harmonic", None) is not None
-    where = _location(project, result.mesh, worst)
+    where = _location(project, result.mesh, worst, node)
     name = tr_data(worst.name)
     lines = []
 
@@ -192,17 +213,18 @@ def design_advice(project: Project, result, summary) -> list[str]:
                 causes=", ".join(causes),
             )
         )
-        return lines
-    k = math.floor(100 / r + 1e-6) / 100  # rounded down: it has to be enough
+        return lines + _bolts(weak_bolts)
+    k = _floor(1 / r)  # rounded down: at the factor as printed the target is met
     lines.append(
-        tr("하중을 지금의 {k:.2f}배 이하로 줄이면 모든 부품이 권장 안전율을 만족합니다.", k=k)
+        tr("하중을 지금의 {k}배 이하로 줄이면 모든 부품이 권장 안전율을 만족합니다.", k=k)
         if not harmonic
         else tr(
-            "흔들리는 하중의 크기를 지금의 {k:.2f}배 이하로 줄이면 모든 부품이 권장 안전율을 "
+            "흔들리는 하중의 크기를 지금의 {k}배 이하로 줄이면 모든 부품이 권장 안전율을 "
             "만족합니다.",
             k=k,
         )
     )
+    lines += _bolts(weak_bolts)
     if harmonic:
         return lines  # thickness or material also move the natural frequencies
     if where["thickness"] is not None:
@@ -226,7 +248,11 @@ def _save_material(project: Project, result, summary) -> list[str]:
     """Everything holds with a wide margin: how much thinner the governing wall may be."""
     worst = min(summary.parts, key=_margin)
     r = 1 / _margin(worst)
-    if r > 1 / GENEROUS or worst.governing_node < 0:
+    # the wall where the smaller factor is, under the repeated load as well: thinned by the
+    # static one alone a plate with a fatigue factor of 3.1 came out at 0.8
+    fatigue = worst.fatigue_fos is not None and worst.fatigue_fos < worst.governing_fos
+    node = worst.fatigue_node if fatigue else worst.governing_node
+    if r > 1 / GENEROUS or node < 0:
         return []
     if any(b.safety_factor < GENEROUS for b in summary.bolts):
         return []
@@ -240,7 +266,7 @@ def _save_material(project: Project, result, summary) -> list[str]:
         ]
     if getattr(result, "harmonic", None) is not None or not linear_in_loads(project, result):
         return []
-    t = _location(project, result.mesh, worst)["thickness"]
+    t = _location(project, result.mesh, worst, node)["thickness"]
     if t is None:
         return []
     return [
@@ -254,6 +280,21 @@ def _save_material(project: Project, result, summary) -> list[str]:
     ]
 
 
+def _bolts(weak: list) -> list[str]:
+    if not weak:
+        return []
+    b = min(weak, key=lambda b: b.safety_factor)
+    return [
+        tr(
+            "볼트 {name}은(는) 따로 봐야 합니다(안전율 {fos:.2f}, 권장 {target:.1f}): 더 굵거나 "
+            "등급이 높은 볼트를 쓰거나 볼트를 더하세요.",
+            name=tr_data(b.name),
+            fos=b.safety_factor,
+            target=BOLT_TARGET,
+        )
+    ]
+
+
 def _strength(m, compression: bool) -> float:
     """The strength a material is judged against (MPa)."""
     if m.ductile:
@@ -262,7 +303,8 @@ def _strength(m, compression: bool) -> float:
 
 
 def _materials(project: Project, result, worst, r: float) -> list[str]:
-    """Materials strong enough for the same stresses (exact swaps only)."""
+    """Materials strong enough for the same stresses; when the swap changes the stresses
+    they are named with the advice to run it again."""
     from kstruct.whatif import why_not_exact
 
     pack = standards.effective_pack(project)
@@ -271,14 +313,14 @@ def _materials(project: Project, result, worst, r: float) -> list[str]:
     if current is None:
         return []
     needed = worst.capacity * r
-    fits = []
+    fits, near = [], []  # near: strong enough, but the stresses change with the swap
     nodes = result.mesh.part_nodes(worst.part_id)
     pull = max(float(result.principal[nodes, 0].max()), 0.0)
     push = max(float(-result.principal[nodes, 2].min()), 0.0)
     for m in standards.project_materials(project).values():
         if m.ductile != current.ductile or m.id == current.id:
             continue
-        if _strength(m, worst.crushing) < needed or why_not_exact(project, result, m) is not None:
+        if _strength(m, worst.crushing) < needed:
             continue
         # a brittle part breaks where it is pulled or crushed, whichever comes first
         target = pack.target(m)
@@ -286,7 +328,9 @@ def _materials(project: Project, result, worst, r: float) -> list[str]:
             _strength(m, False) < target * pull or _strength(m, True) < target * push
         ):
             continue
-        fits.append((_strength(m, worst.crushing), tr_data(pack.material_name(m))))
+        exact = why_not_exact(project, result, m) is None
+        found = fits if exact else near
+        found.append((_strength(m, worst.crushing), tr_data(pack.material_name(m))))
     strength = (
         tr("항복강도") if current.ductile else tr("압축 강도") if worst.crushing else tr("인장강도")
     )
@@ -296,6 +340,17 @@ def _materials(project: Project, result, worst, r: float) -> list[str]:
         need=fmt(us, "stress", needed, ",.0f"),
         now=fmt(us, "stress", worst.capacity, ",.0f"),
     )
+    if near and not fits:
+        near.sort()
+        return [
+            tr(
+                "{name}의 재료만 바꾼다면 {strength} {need} 이상이 필요합니다(지금 {now}). 후보: "
+                "{names}. 이 모델은 재료를 바꾸면 응력도 달라질 수 있으니 바꾼 뒤 다시 해석해 "
+                "확인하세요.",
+                names=", ".join(n for _, n in near[:3]),
+                **values,
+            )
+        ]
     if not fits:
         return [
             tr(

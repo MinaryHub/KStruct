@@ -74,11 +74,14 @@ def _clipped(panel) -> list[str]:
     return problems
 
 
-def test_nothing_is_cut_off_at_1280x720(qtbot, language):
+@pytest.mark.parametrize("size", ["normal", "larger"])
+def test_nothing_is_cut_off_at_1280x720(qtbot, language, size):
     window = _solved_window(qtbot)
     if window.width() < WIDTH:  # e.g. a CI desktop of 1024x768: the window cannot be 1280
         window.viewer.shutdown()
         pytest.skip(f"screen narrower than {WIDTH} px (window is {window.width()} px)")
+    if size != "normal":
+        window.set_text_size(size)
     problems = []
     for step, panel in enumerate(window.panels):
         window._go(step)
@@ -113,3 +116,58 @@ def test_the_start_page_is_not_cut_off(qtbot, language):
     problems = _clipped(window.pane.widget(0))
     window.viewer.shutdown()
     assert not problems, "\n".join(problems)
+
+
+def _contrast(a: str, b: str) -> float:
+    """WCAG contrast ratio of two #rrggbb colours."""
+
+    def luminance(c: str) -> float:
+        v = [int(c[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in v)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_text_is_readable_in_every_look():
+    """4.5:1 for all text (WCAG AA), 7:1 (AAA) with high contrast."""
+    from kstruct.ui import theme
+
+    looks = [(t, 4.5) for t in theme.THEMES.values()] + [(t, 7.0) for t in theme.CONTRAST.values()]
+    for t, least in looks:
+        pairs = [
+            (ink, back) for ink in (t.text, t.muted, t.accent) for back in (t.surface, t.window)
+        ] + [
+            (t.accent_text, t.accent),
+            (t.ok, t.ok_soft),
+            (t.warn, t.warn_soft),
+            (t.fail, t.fail_soft),
+            (t.accent, t.accent_soft),
+            (t.viewer_text, t.viewer_top),
+            (t.viewer_text, t.viewer_bottom),
+        ]
+        for ink, back in pairs:
+            assert _contrast(ink, back) >= least, (t.name, ink, back, _contrast(ink, back))
+
+
+def test_text_size_and_contrast_are_remembered(qtbot, language):
+    from PySide6.QtWidgets import QApplication
+
+    from kstruct.ui import prefs, theme
+    from kstruct.ui.main_window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    height = window.nav.height()
+    window.set_text_size("larger")
+    window.contrast_action.setChecked(True)
+    assert QApplication.font().pointSizeF() == pytest.approx(14.0)
+    assert window.nav.height() > height and window.theme is theme.CONTRAST["light"]
+    window.toggle_theme()
+    assert window.theme is theme.CONTRAST["dark"]
+    other = MainWindow()  # the next start
+    qtbot.addWidget(other)
+    assert (prefs.text_size(), prefs.contrast()) == ("larger", True)
+    assert other.theme is theme.CONTRAST["dark"]
+    theme.apply(QApplication.instance())

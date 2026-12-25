@@ -111,10 +111,24 @@ def materials() -> dict[str, Material]:
     return {m["id"]: material_from_record(m) for m in _read("materials.json")["materials"]}
 
 
+@cache
+def _grades(names: str) -> dict[str, Material]:
+    """Built-in materials whose equivalent under another country's standard has other
+    guaranteed strengths (S355 has 355 MPa, SM490A 325, A572 Gr.50 345): with that pack
+    chosen the user reads that name, so its values apply ("grades" in materials.json)."""
+    return {
+        m["id"]: material_from_record({**m, **m["grades"][names]})
+        for m in _read("materials.json")["materials"]
+        if names in m.get("grades", {})
+    }
+
+
 def project_materials(project: Project | None) -> dict[str, Material]:
-    """Built-in materials plus the project's own (user-defined) ones."""
+    """Built-in materials, with the strengths of the grade the project's standards pack
+    names, plus the project's own (user-defined) ones."""
     out = dict(materials())
     if project is not None:
+        out.update(_grades(pack(project.standard).names))
         out.update(project.custom_materials)
     return out
 

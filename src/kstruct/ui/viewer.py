@@ -71,10 +71,6 @@ VIEWS = [
     ("bottom", N_("아래에서 보기"), "Ctrl+7"),
 ]
 
-# medium weight: the variable font of the window is hair-thin here (VTK reads only its
-# default instance)
-LABEL_FONT = resources.files("kstruct.resources").joinpath("fonts/NotoSansKR-Label.ttf")
-
 # Netgen TRI6 (mid nodes on edges 12, 02, 01) -> VTK quadratic triangle (01, 12, 20)
 _TRI6_TO_VTK = [0, 1, 2, 5, 3, 4]
 # Netgen TET10 mid nodes 4..9 on edges 01 02 03 12 13 23 -> VTK quadratic tetra 01 12 20 03 13 23
@@ -134,7 +130,7 @@ class ModelViewer(QWidget):
 
         self._theme = theme.current()
         self.plotter.set_background(self._theme.viewer_bottom, top=self._theme.viewer_top)
-        self._triad = self.plotter.add_axes()
+        self._axes = self.plotter.add_axes()
         self.plotter.enable_anti_aliasing("ssaa")
 
         self._project: Project | None = None
@@ -299,6 +295,17 @@ class ModelViewer(QWidget):
         if not on and self._box_mode:
             self.set_box_mode(False)
 
+    @property
+    def measuring_enabled(self) -> bool:
+        return self.measure_action.isEnabled()
+
+    @measuring_enabled.setter
+    def measuring_enabled(self, on: bool) -> None:
+        """Off on the result view, where the marks would stand beside the deformed shape."""
+        if not on:
+            self.set_measure_mode(False)
+        self.measure_action.setEnabled(on)
+
     def _update_select_actions(self) -> None:
         on = self._selection_enabled
         faces = on and self._pick_mode == "face"
@@ -447,15 +454,15 @@ class ModelViewer(QWidget):
         """Recolour the background, the part edges and the scalar bar text (ui.theme.Theme)."""
         self._theme = t
         self.plotter.set_background(t.viewer_bottom, top=t.viewer_top)
-        for axis in "XYZ":  # the letters of the little axes in the corner
-            caption = getattr(self._triad, f"Get{axis}AxisCaptionActor2D")()
-            caption.GetCaptionTextProperty().SetColor(*pv.Color(t.viewer_text).float_rgb)
         for actors in self._actors.values():
             if len(actors) > 1:
                 actors[1].prop.color = t.viewer_text
         for bar in self.plotter.scalar_bars.values():
             for prop in (bar.GetTitleTextProperty(), bar.GetLabelTextProperty()):
                 prop.SetColor(*pv.Color(t.viewer_text).float_rgb)
+        for axis in "XYZ":  # the letters of the small axes: black by default
+            caption = getattr(self._axes, f"Get{axis}AxisCaptionActor2D")()
+            caption.GetCaptionTextProperty().SetColor(*pv.Color(t.viewer_text).float_rgb)
         self.plotter.render()
 
     def set_project(self, project: Project) -> None:
@@ -2102,9 +2109,15 @@ def section_surface(
     return clipped.extract_surface(algorithm="dataset_surface")
 
 
+def _font_file() -> str:
+    """The bundled font for text in the 3D view: VTK's own has no Hangul, and VTK reads the
+    variable NotoSansKR.ttf as hairlines (packaging/make_label_font.py)."""
+    return str(resources.files("kstruct.resources").joinpath("fonts/NotoSansKR-Label.ttf"))
+
+
 def _label_font(actor) -> None:
-    """Point labels (add_point_labels) in the bundled font: VTK's own has no Hangul."""
-    font = str(LABEL_FONT)
+    """Point labels (add_point_labels) in the bundled font."""
+    font = _font_file()
     try:
         hierarchy = actor.GetMapper().GetInputAlgorithm()
         prop = hierarchy.GetTextProperty()
@@ -2115,8 +2128,7 @@ def _label_font(actor) -> None:
 
 
 def _use_korean_font(scalar_bar) -> None:
-    """VTK's built-in fonts have no Hangul; render scalar bar text with the bundled font."""
-    font = str(LABEL_FONT)
+    font = _font_file()
     for prop in (scalar_bar.GetTitleTextProperty(), scalar_bar.GetLabelTextProperty()):
         prop.SetFontFamily(VTK_FONT_FILE)
         prop.SetFontFile(font)

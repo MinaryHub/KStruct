@@ -1,15 +1,11 @@
-"""Make the static font for text inside the 3D view (colour bar, labels).
+"""Make resources/fonts/NotoSansKR-Label.ttf, the font of the text in the 3D view.
 
-VTK draws text with FreeType, which only sees a variable font's default instance; the
-bundled Noto Sans KR defaults to Thin (100), so the colour bar and the labels came out as
-pale hairlines. This cuts one Medium (500) instance out of it, limited to the characters
-the 3D view can show (Latin, Greek, symbols and the 2,350 common Hangul syllables of
-KS X 1001), so it stays small.
-
-    uv run python packaging/make_label_font.py      # needs fontTools (comes with matplotlib)
+The bundled Noto Sans KR is a variable font and VTK reads its default instance, Thin
+(weight 100): hairlines that almost vanish on the 3D background. Qt can be told the weight,
+VTK cannot, so it gets a static Medium (500) instance with the characters the 3D view may
+have to show: Latin, Greek, symbols and every Hangul syllable. Run again after replacing the
+bundled font:  uv run python packaging/make_label_font.py
 """
-
-from __future__ import annotations
 
 from pathlib import Path
 
@@ -17,30 +13,29 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
-FONTS = Path(__file__).resolve().parents[1] / "src" / "kstruct" / "resources" / "fonts"
+FONTS = Path(__file__).parent.parent / "src" / "kstruct" / "resources" / "fonts"
 WEIGHT = 500
-
-
-def characters() -> set[int]:
-    chars = set(range(0x20, 0x250)) | set(range(0x370, 0x400))  # Latin, Greek
-    chars |= set(range(0x2010, 0x2050)) | set(range(0x2070, 0x20A0))  # punctuation, ⁻⁶
-    chars |= set(range(0x2190, 0x2200)) | set(range(0x2200, 0x2270))  # arrows, operators
-    for lead in range(0xB0, 0xC9):  # KS X 1001 Hangul rows
-        for trail in range(0xA1, 0xFF):
-            chars.add(ord(bytes([lead, trail]).decode("euc-kr")))
-    return chars
+RANGES = [
+    (0x0020, 0x024F),  # Latin
+    (0x0370, 0x03FF),  # Greek
+    (0x2000, 0x22FF),  # punctuation, sub- and superscripts, units, arrows, operators
+    (0x25A0, 0x26FF),  # shapes, symbols
+    (0x3000, 0x303F),
+    (0x3131, 0x318E),  # Hangul letters
+    (0x3200, 0x33FF),  # enclosed characters, square units
+    (0xAC00, 0xD7A3),  # Hangul syllables
+    (0xFF00, 0xFFEF),
+]
 
 
 def main() -> None:
-    font = instancer.instantiateVariableFont(
-        TTFont(FONTS / "NotoSansKR.ttf"), {"wght": WEIGHT}, updateFontNames=False
-    )
-    options = subset.Options()
-    options.layout_features = ["kern"]
-    options.name_IDs = ["*"]
-    cutter = subset.Subsetter(options)
-    cutter.populate(unicodes=characters())
-    cutter.subset(font)
+    font = TTFont(FONTS / "NotoSansKR.ttf")
+    instancer.instantiateVariableFont(font, {"wght": WEIGHT}, inplace=True)
+    # name_IDs: the copyright and licence (OFL) stay in the file
+    options = subset.Options(layout_features=[], hinting=False, notdef_outline=True, name_IDs=["*"])
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(unicodes=[c for lo, hi in RANGES for c in range(lo, hi + 1)])
+    subsetter.subset(font)
     out = FONTS / "NotoSansKR-Label.ttf"
     font.save(out)
     print(f"{out} ({out.stat().st_size / 1e6:.1f} MB)")

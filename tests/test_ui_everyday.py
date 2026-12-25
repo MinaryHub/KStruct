@@ -123,19 +123,21 @@ def test_larger_text_and_high_contrast(window, qtbot):
 
     normal = QApplication.font().pointSizeF()
     try:
-        window.set_appearance("contrast", "larger")
+        window.set_text_size("larger")
+        window.set_contrast(True)
         qtbot.wait(50)
         assert QApplication.font().pointSizeF() == pytest.approx(
             normal * theme.TEXT_SIZES["larger"], rel=0.06
         )
-        assert theme.current() is theme.CONTRAST
+        assert theme.current() is theme.CONTRAST["light"]
         for step in (mw.STEP_OPEN, mw.STEP_LOAD, mw.STEP_SOLVE):
             window._go(step)
             qtbot.wait(20)
             panel = window.panels[step]
             assert panel.minimumSizeHint().width() <= window.stack.widget(step).viewport().width()
     finally:
-        window.set_appearance("light", "normal")
+        window.set_text_size("normal")
+        window.set_contrast(False)
     assert QApplication.font().pointSizeF() == pytest.approx(normal)
 
 
@@ -164,8 +166,10 @@ def test_a_copied_material_keeps_what_the_form_does_not_show(qtbot):
     dialog.k.setValue(dialog.k.value() + 5)
     dialog.uts.setValue(dialog.uts.value() + 50)
     changed = dialog.material()
-    assert not changed.conductivity_table  # its values would belong to another material
-    assert changed.tangent_modulus is None and changed.compressive_strength is None
+    # the curve over temperature follows the value typed, the plastic slope is not known
+    ratio = changed.thermal_conductivity / base.thermal_conductivity
+    assert changed.conductivity_table[1] == pytest.approx((400.0, 40.0 * ratio))
+    assert changed.tangent_modulus is None and changed.compressive_strength == 700.0
     stress = quantity(system, "stress")
     assert stress.show(changed.tensile_strength) == pytest.approx(dialog.uts.value())
 

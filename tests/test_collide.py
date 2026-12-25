@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from kstruct.geometry.assembly import rotation
+from kstruct.geometry.assembly import drop_distance, rotation
 from kstruct.geometry.collide import body, intersects, limit, overlapping, travel, turned
 from kstruct.geometry.samples import _box
-from kstruct.model import Part, Project
+from kstruct.model import Floor, Part, Project
 
 TOL = 1e-6
 
@@ -80,6 +80,78 @@ def test_a_turned_part_overlaps_only_once_it_reaches_another():
     assert intersects(body(_box(-50, 5, 5, 120, 10, 10)), body(_box(5, -50, 0, 10, 120, 20)), 1e-4)
 
 
+@pytest.fixture(scope="module")
+def pin_and_plate():
+    """A pin and a plate with a hole of exactly the pin's size."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def cylinder(z, length, reference):
+        axes = gp_Ax2(gp_Pnt(0, 0, z), gp_Dir(0, 0, 1), gp_Dir(*reference))
+        return BRepPrimAPI_MakeCylinder(axes, 10.0, length).Shape()
+
+    # (the seam of the pin is elsewhere: its polygon is turned against the hole's)
+    hole = cylinder(-1, 22, (1, 0, 0))
+    plate = BRepAlgoAPI_Cut(_box(-50, -50, 0, 100, 100, 20), hole).Shape()
+    return body(cylinder(30, 40, (1.0, 0.3, 0.0))), body(plate)
+
+
+def test_a_pin_goes_into_a_hole_of_its_own_size(pin_and_plate):
+    pin, plate = pin_and_plate
+    down, tol = np.array([0.0, 0.0, -1.0]), 1e-4
+    assert travel(pin, [plate], down, 100.0, tol) == pytest.approx(100.0)
+    assert travel(plate, [pin], -down, 100.0, tol) == pytest.approx(100.0)
+    # off the hole's axis it stands on the plate, and inside the hole it does not go sideways
+    aside = pin.moved(np.array([0.5, 0.0, 0.0]))
+    assert travel(aside, [plate], down, 100.0, tol) == pytest.approx(10.0, abs=1e-6)
+    inside = pin.moved(35.0 * down)
+    assert travel(inside, [plate], [1.0, 0.0, 0.0], 100.0, tol) < 0.1
+
+
+def test_a_pin_in_its_hole_can_be_turned_about_its_axis_only(pin_and_plate):
+    pin, plate = pin_and_plate
+    inside = pin.moved(np.array([0.0, 0.0, -35.0]))
+    # (the last one turns its polygon exactly onto the hole's)
+    for degrees in (*range(0, 95, 5), -np.degrees(np.arctan(0.3))):
+        about = turned(inside, rotation((0, 0, 1), np.radians(degrees)))
+        assert not intersects(about, plate, 1e-4), degrees
+    assert intersects(turned(inside, rotation((1, 0, 0), np.radians(5))), plate, 1e-4)
+    assert intersects(inside.moved(np.array([0.5, 0.0, 0.0])), plate, 1e-4)
+
+
+def test_a_square_peg_in_its_hole_only_touches():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+
+    plate = body(
+        BRepAlgoAPI_Cut(_box(-50, -50, 0, 100, 100, 20), _box(0, 0, -1, 20, 20, 22)).Shape()
+    )
+    peg = body(_box(0, 0, -5, 20, 20, 40))
+    assert not intersects(peg, plate, 1e-4)
+    assert intersects(turned(peg, rotation((0, 0, 1), np.radians(3), (10, 10, 0))), plate, 1e-4)
+    assert travel(peg, [plate], [0.0, 0.0, 1.0], 100.0, 1e-4) == pytest.approx(100.0)
+
+
+def test_equal_parts_in_the_same_place_overlap(pin_and_plate):
+    for b in (*pin_and_plate, body(_box(0, 0, 0, 20, 20, 20))):
+        assert intersects(b, b, 1e-4)
+        beside = b.moved(np.array([b.hi[0] - b.lo[0], 0.0, 0.0]))
+        assert not intersects(b, beside, 1e-4)
+
+
+def test_a_round_bar_lying_on_a_block_rolls_off_its_edge():
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    axes = gp_Ax2(gp_Pnt(-20, 0, 30), gp_Dir(1, 0, 0))
+    bar = body(BRepPrimAPI_MakeCylinder(axes, 10.0, 40.0).Shape())
+    block = body(_box(-10, -10, 0, 20, 20, 20))
+    for side in (-1.0, 1.0):  # it comes over one edge and leaves over the other
+        coming = bar.moved(np.array([0.0, -20.0 * side, 0.0]))
+        assert travel(coming, [block], [0.0, side, 0.0], 100.0, 1e-4) == pytest.approx(100.0)
+    assert travel(bar, [block], [0.0, 0.0, -1.0], 100.0, 1e-4) == pytest.approx(0.0, abs=1e-6)
+
+
 def test_the_floor_and_walls_stop_a_part_like_another_part():
     cube = body(_box(0, 0, 5, 20, 20, 20))  # 5 mm above the floor, 10 mm from the wall
     planes = [
@@ -94,3 +166,53 @@ def test_the_floor_and_walls_stop_a_part_like_another_part():
     # a part already through the floor (placed with the check off) can come out
     sunk = body(_box(0, 0, -3, 20, 20, 20))
     assert limit(sunk, [], np.zeros(3), [0.0, 0.0, 5.0], TOL, planes) == pytest.approx([0, 0, 5])
+
+
+@pytest.mark.parametrize("offset", [0.0, 3.7, 12.5])
+def test_long_bars_that_cross_stop_exactly_where_their_edges_meet(offset):
+    """No corner of either is near the other, and points sampled along the edges miss."""
+    a = _box(-500 + offset, -2.5, 150, 1000, 5, 5)
+    b = _box(-2.5, -487, 0, 5, 1000, 5)
+    down = np.array([0.0, 0.0, -1.0])
+    assert travel(body(a), [body(b)], down, 400.0, 1e-3) == pytest.approx(145.0)
+    project = Project(parts=[Part(0, "a", a), Part(1, "b", b)], floor=Floor(0.0))
+    assert drop_distance(project, 0) == pytest.approx(145.0)
+    for lower, overlap in ((145.0, False), (147.0, True)):
+        assert intersects(body(a).moved(lower * down), body(b), 1e-3) is overlap
+
+
+@pytest.mark.parametrize(
+    ("moving", "still", "gap"),
+    [
+        ((0, 0, 30, 50, 50, 20), (0, 0, 0, 50, 50, 20), 10.0),  # the same outline
+        ((0, 0, 30, 6, 1, 5), (4, 0, 0, 6, 1, 5), 25.0),  # two sides flush, half over it
+        ((-10, 0, 30, 40, 5, 5), (0, 0, 0, 20, 5, 5), 25.0),  # a bar across, as deep
+        ((0, 0, 30, 6, 6, 5), (6, 0, 0, 6, 6, 5), np.inf),  # alongside, side by side
+        ((0, 0, 30, 6, 6, 5), (6, 6, 0, 6, 6, 5), np.inf),  # corner to corner
+    ],
+)
+def test_parts_with_flush_sides_do_not_pass_through_each_other(moving, still, gap):
+    a, b = body(_box(*moving)), body(_box(*still))
+    assert travel(a, [b], [0, 0, -1], 200.0, TOL) == pytest.approx(min(gap, 200.0))
+    assert travel(b, [a], [0, 0, 1], 200.0, TOL) == pytest.approx(min(gap, 200.0))
+
+
+def test_travel_of_random_boxes_is_exact():
+    """Corners on a coarse grid: flush sides, common corners and overlaps all occur."""
+    rng = np.random.default_rng(1)
+    for _ in range(60):
+        lo, hi = (np.sort(rng.integers(0, 6, (2, 2, 3)), axis=1)[:, k] for k in range(2))
+        hi = np.maximum(hi, lo + 1)
+        a, b = (
+            body(_box(*map(float, low), *map(float, high - low)))
+            for low, high in zip(lo, hi, strict=True)
+        )
+        for axis in range(3):
+            for sign in (1, -1):
+                over = all(
+                    lo[0][k] < hi[1][k] and lo[1][k] < hi[0][k] for k in range(3) if k != axis
+                )
+                gap = lo[1][axis] - hi[0][axis] if sign > 0 else lo[0][axis] - hi[1][axis]
+                expected = float(gap) if over and gap >= 0 else 20.0
+                u = np.eye(3)[axis] * sign
+                assert travel(a, [b], u, 20.0, TOL) == pytest.approx(expected, abs=1e-6)

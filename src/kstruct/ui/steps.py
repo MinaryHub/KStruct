@@ -4,6 +4,7 @@ MainWindow (passed in as `app`) and emits `changed` when the project was modifie
 from __future__ import annotations
 
 import html
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -40,6 +41,7 @@ from kstruct.fem.bolts import sizes as bolt_sizes
 from kstruct.fem.carried import part_mass
 from kstruct.fem.constraints import ConstraintError
 from kstruct.fem.fatigue import RELIABILITY_FACTORS, SURFACE_FACTORS
+from kstruct.fem.thermal import thermal_value_error
 from kstruct.geometry import faces_of
 from kstruct.geometry.assembly import (
     RESTING_FRICTION,
@@ -64,6 +66,7 @@ from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import (
     AXIS_LOADS,
     GRAVITY,
+    THERMAL_LOADS,
     AnalysisKind,
     Bolt,
     ConnectionKind,
@@ -87,12 +90,19 @@ from kstruct.report.describe import (
     load_label,
 )
 from kstruct.ui import theme
-from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
+from kstruct.ui.dialogs import (
+    MaterialDialog,
+    adopt_material,
+    load_user_library,
+    offered_materials,
+    save_user_library,
+)
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
 from kstruct.ui.response_curve import ResponseCurve
 from kstruct.ui.shelf import ItemShelf
-from kstruct.ui.unit_spin import UnitSpinBox
+from kstruct.ui.unit_spin import UnitSpinBox, same
 from kstruct.ui.widgets import Chips, SafetyGauge, Section
+from kstruct.unitparse import convert
 from kstruct.units import fmt, quantity, system_of
 
 if TYPE_CHECKING:
@@ -131,6 +141,8 @@ LOAD_QUANTITY = {
     LoadKind.REMOTE: "force",
     LoadKind.MOMENT: "torque",
 }
+DURATION_UNITS = ("s", "min", "h")
+PLAIN_LOAD_UNITS = {LoadKind.HEAT_FLOW: "W", LoadKind.CONVECTION: "W/m²·K"}
 FIXTURE_LABELS = {
     FixtureKind.FIXED: (N_("완전 고정 — 볼트·용접으로 붙어 꼼짝 못 함"), "fixture.fixed"),
     FixtureKind.ROLLER: (N_("미끄럼 지지 — 얹혀 있어 옆으로는 미끄러짐"), "fixture.roller"),
@@ -428,7 +440,7 @@ class BoltBox(Section):
         self.preload = UnitSpinBox()
         self.preload.setRange(0, 1e7)
         self.preload.setDecimals(0)
-        self.preload.setSuffix(" N")
+        self.preload.set_unit("N")
         self.auto = QCheckBox(tr("권장 체결력 자동"))
         self.auto.setChecked(True)
         for w in (self.size, self.grade):
@@ -458,10 +470,6 @@ class BoltBox(Section):
         layout.addWidget(self.remove_btn)
         self._update_preload()
 
-    def _force(self):
-        project = self.app.project
-        return quantity(system_of(project) if project is not None else "SI", "force")
-
     def _picking(self, on: bool) -> None:
         """Bolt holes are faces: while this is on, clicks in the 3D view pick faces instead
         of whole parts (step 1 otherwise works with parts)."""
@@ -476,14 +484,27 @@ class BoltBox(Section):
         if self.pick_btn.isChecked():
             self.pick_btn.setChecked(False)
 
+    def _force(self):
+        project = self.app.project
+        return quantity(system_of(project) if project is not None else "SI", "force")
+
     def _update_preload(self) -> None:
         self.preload.setEnabled(not self.auto.isChecked())
         force = self._force()
-        self.preload.setSuffix(f" {force.unit}")
+        if self.preload.unit() != force.unit:  # another project, or its units were changed
+            typed = convert(self.preload.value(), self.preload.unit(), force.unit)
+            self.preload.set_unit(force.unit)
+            self.preload.setValue(typed)
         if self.auto.isChecked():
             self.preload.setValue(
                 force.show(recommended_preload(self.size.currentData(), self.grade.currentData()))
             )
+
+    def _preload(self) -> float:
+        """Newtons: the recommended value exactly, or what was typed."""
+        if self.auto.isChecked():
+            return recommended_preload(self.size.currentData(), self.grade.currentData())
+        return self._force().parse(self.preload.value())
 
     def hole_pair(self, refs: list[FaceRef]):
         if len(refs) != 2 or refs[0].part_id == refs[1].part_id:
@@ -508,14 +529,7 @@ class BoltBox(Section):
             )
             return
         self.app.project.bolts.append(
-            self._bolt(
-                refs[0],
-                refs[1],
-                self.size.currentData(),
-                recommended_preload(self.size.currentData(), self.grade.currentData())
-                if self.auto.isChecked()
-                else self._force().parse(self.preload.value()),
-            )
+            self._bolt(refs[0], refs[1], self.size.currentData(), self._preload())
         )
         self.app.viewer.set_selection([])
         self.stop_picking()
@@ -538,7 +552,7 @@ class BoltBox(Section):
             preload = (
                 recommended_preload(size, self.grade.currentData())
                 if self.auto.isChecked()
-                else self._force().parse(self.preload.value())
+                else self._preload()
             )
             self.app.project.bolts.append(self._bolt(pair.hole_a, pair.hole_b, size, preload))
         self.panel.changed.emit()
@@ -802,7 +816,7 @@ class OpenStep(StepPanel):
         row.addWidget(with_help(self.friction, "connection.friction"), 1)
         conn.addWidget(self.friction_row)
         detect = QPushButton(tr("맞닿은 면 다시 찾기"))
-        detect.clicked.connect(self.app.detect_connections)
+        detect.clicked.connect(lambda: self.app.detect_connections())
         self.connection_remove = QPushButton(tr("연결 삭제"))
         self.connection_remove.clicked.connect(self._remove_connection)
         conn.addWidget(_row(detect, self.connection_remove))
@@ -1314,11 +1328,22 @@ class OpenStep(StepPanel):
             self.refresh()
 
     def delete_selected(self) -> None:
-        # the bolt list when it has the keyboard focus, else the connection list
+        """The Del key: an entry of the list that has the keyboard focus. Otherwise the
+        part picked in the 3D view (which asks first)."""
         if self.bolt_box.list.hasFocus():
             self.bolt_box.remove_bolt()
-        else:
+        elif self.connections.hasFocus():
             self._remove_connection()
+        elif self.walls.hasFocus():
+            self._remove_wall()
+        elif self.parts.hasFocus() and self.parts.currentItem() is not None:
+            self.app.remove_part(self.parts.currentItem().data(Qt.ItemDataRole.UserRole))
+        elif len(self.app.viewer.selected_parts) == 1:
+            self.app.remove_part(self.app.viewer.selected_parts[0])
+        else:
+            self.app.statusBar().showMessage(
+                tr("지울 항목을 목록에서 고르거나 지울 부품 하나를 클릭한 뒤 Del을 누르세요."), 8000
+            )
 
     def _parts_menu(self, pos) -> None:
         """Right-click on the part list: the 3D view's show / hide commands (screen only;
@@ -1417,7 +1442,6 @@ class MaterialStep(StepPanel):
         self.custom_remove.clicked.connect(self._remove_custom)
         self.custom_box.add(_row(self.custom_add, self.custom_edit, self.custom_remove))
         self.add(self.custom_box)
-        self._library_for: int | None = None  # the project the user's library went into
 
         self.standard_box = Section(tr("적용 기준·단위"), "material.standard")
         self.standard = QComboBox()
@@ -1485,6 +1509,7 @@ class MaterialStep(StepPanel):
         part = self._current_part()
         if part is None:
             return
+        adopt_material(self.app.project, material_id)
         part.material_id = material_id
         self.changed.emit()
         self.refresh()
@@ -1500,16 +1525,10 @@ class MaterialStep(StepPanel):
         return standards.effective_pack(self.app.project)
 
     def _materials(self) -> dict:
-        return standards.project_materials(self.app.project)
+        return offered_materials(self.app.project)
 
     def refresh(self) -> None:
         project = self.app.project
-        if self._library_for != id(project):
-            # materials the user defined in earlier projects are offered here too; the ones
-            # actually used travel inside the .kst file
-            for mid, m in load_user_library().items():
-                project.custom_materials.setdefault(mid, m)
-            self._library_for = id(project)
         self.standard.blockSignals(True)
         self.standard.setCurrentIndex(max(0, self.standard.findData(project.standard)))
         self.standard.blockSignals(False)
@@ -1537,9 +1556,8 @@ class MaterialStep(StepPanel):
         self.standard_box.set_status(
             f"{tr_data(self._pack().label)} · {quantity(system_of(project), 'length').unit}"
         )
-        self.custom_box.set_status(
-            tr("{n}개", n=len(project.custom_materials)) if project.custom_materials else ""
-        )
+        own = sum(self._own(mid) for mid in mats)
+        self.custom_box.set_status(tr("{n}개", n=own) if own else "")
         self._show_part()
 
     def _fill_materials(self) -> None:
@@ -1549,7 +1567,7 @@ class MaterialStep(StepPanel):
         by_cat: dict[str, list] = {}
         for m in standards.materials().values():
             by_cat.setdefault(m.category, []).append(m)
-        custom = list(self.app.project.custom_materials.values())
+        custom = [m for m in self._materials().values() if self._own(m.id)]
         if custom:
             by_cat["custom"] = custom
         for cat, mats in by_cat.items():
@@ -1562,13 +1580,17 @@ class MaterialStep(StepPanel):
                     f"   {tr_data(pack.material_name(m))} — {tr_data(m.name)}", m.id
                 )
 
+    def _own(self, mid: str | None) -> bool:
+        """Whether a material was defined by the user (here or in the library)."""
+        return mid is not None and mid not in standards.materials()
+
     def _edit_custom(self, new: bool) -> None:
         project = self.app.project
         current = self._materials().get(self.material.currentData())
-        if not new and (current is None or current.id not in project.custom_materials):
+        if not new and (current is None or not self._own(current.id)):
             self.app.warn(tr("편집할 사용자 재료를 목록에서 먼저 고르세요."))
             return
-        dialog = MaterialDialog(current, system_of(project), self.window())
+        dialog = MaterialDialog(current, system_of(project), self.window(), new=new)
         if new and current is not None:
             dialog.name.setText(tr("{name} (수정)", name=current.name))
         if dialog.exec() != MaterialDialog.DialogCode.Accepted:
@@ -1587,10 +1609,10 @@ class MaterialStep(StepPanel):
     def _remove_custom(self) -> None:
         project = self.app.project
         mid = self.material.currentData()
-        if mid not in project.custom_materials:
+        if not self._own(mid):
             self.app.warn(tr("삭제할 사용자 재료를 목록에서 먼저 고르세요."))
             return
-        del project.custom_materials[mid]
+        project.custom_materials.pop(mid, None)
         library = load_user_library()
         library.pop(mid, None)
         save_user_library(library)
@@ -1642,7 +1664,7 @@ class MaterialStep(StepPanel):
             return
         mass = self.mass.exact(quantity(system_of(self.app.project), "mass"))
         new = mass if mass > 0 else None
-        if new != part.mass:
+        if new != part.mass and not (new and part.mass and same(new, part.mass)):
             part.mass = new
             self.changed.emit()
             self._show_mass(part)
@@ -1665,7 +1687,7 @@ class MaterialStep(StepPanel):
         names = " · ".join(
             f"{k.upper()} {tr_data(v)}" for k, v in m.designations.items() if k != "iso"
         )
-        if m.id in self.app.project.custom_materials:
+        if self._own(m.id):
             names = tr("사용자 정의 재료")
         # what the strength means: the weight a bar of 1 cm² (1 in²) holds
         if us == "US":
@@ -1723,6 +1745,7 @@ class MaterialStep(StepPanel):
         mid = self.material.currentData()
         if mid is None:
             return
+        adopt_material(self.app.project, mid)
         for part in self.app.project.parts:
             part.material_id = mid
         self.changed.emit()
@@ -1860,7 +1883,7 @@ def _template_box(app: MainWindow) -> Section:
     """Save the fixtures and loads as a template / put a template on this model."""
     box = Section(tr("자주 쓰는 조건 묶음"), "fixture.template")
     save = QPushButton(tr("저장…"))
-    save.clicked.connect(app.save_template)
+    save.clicked.connect(lambda: app.save_template())  # (not with `checked` as its name)
     use = QPushButton(tr("불러오기…"))
     use.clicked.connect(app.choose_template)
     box.add(_hint(tr("지금의 고정·하중을 이름 붙여 저장해 두고, 비슷한 모델에 한 번에 넣습니다.")))
@@ -2077,7 +2100,7 @@ class LoadStep(_FaceListStep):
         self.case.currentIndexChanged.connect(self._case_chosen)
         self.case.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         case_add = QPushButton(tr("추가"))
-        case_add.clicked.connect(self._add_case)
+        case_add.clicked.connect(lambda: self._add_case())
         case_rename = QPushButton(tr("이름"))
         case_rename.clicked.connect(self._rename_case)
         self.case_remove = QPushButton(tr("삭제"))
@@ -2302,7 +2325,7 @@ class LoadStep(_FaceListStep):
         if self.app.project is not None:
             unit = quantity(system_of(self.app.project), "length").unit
             for spin in self.offset:
-                spin.setSuffix(f" {unit}")
+                spin.set_unit(unit)
         for widget in (self.direction, self.direction.parentWidget(), self.direction_label):
             widget.setVisible(show_direction)
         for widget in (self.axis, self.axis.parentWidget(), self.axis_label):
@@ -2325,8 +2348,8 @@ class LoadStep(_FaceListStep):
             LoadKind.GRAVITY: (tr("배수 (g)"), 1.0),
             LoadKind.TEMPERATURE: (tr("온도 변화"), 50.0),
             LoadKind.FACE_TEMPERATURE: (tr("온도"), 100.0),
-            LoadKind.HEAT_FLOW: (tr("열량 (W)"), 10.0),
-            LoadKind.CONVECTION: (tr("열전달계수 h (W/m²·K)"), 10.0),
+            LoadKind.HEAT_FLOW: (tr("열량"), 10.0),
+            LoadKind.CONVECTION: (tr("열전달계수 h"), 10.0),
             LoadKind.RADIATION: (tr("방사율 ε (0~1)"), 0.8),
             LoadKind.TORQUE: (tr("토크"), 10_000.0),  # N·mm = 10 N·m
             LoadKind.BEARING: (tr("힘"), 1000.0),
@@ -2338,19 +2361,21 @@ class LoadStep(_FaceListStep):
         q = self._quantity(kind)
         if q is not None:
             default = round(q.show(default), 3)
+        # in the box, not in the label: that is what makes "10 kN" or "100 kg" typed there work
+        self.value.set_unit(
+            q.unit if q is not None else PLAIN_LOAD_UNITS.get(kind, ""),
+            difference=kind == LoadKind.TEMPERATURE,
+        )
         self.value_label.setText(label)
-        # the unit stands in the box, so "10 kN" or "100 kg" can be typed there
-        self.value.setSuffix(f" {q.unit}" if q is not None else "")
-        self.value.difference = kind == LoadKind.TEMPERATURE  # a change: 18 °F is 10 °C
         system = system_of(self.app.project) if self.app.project else "SI"
         if system != self._shown_system:
             reset = True  # the typed number would mean something else in the new units
         self._shown_system = system
         t = quantity(system, "temperature")
+        self.ambient.set_unit(t.unit)
         self.ambient_label.setText(
             tr("주변 온도") if kind == LoadKind.RADIATION else tr("주변 공기 온도")
         )
-        self.ambient.setSuffix(f" {t.unit}")
         if reset:
             self.value.setValue(default)
             self.ambient.setValue(round(t.show(20.0), 1))
@@ -2394,7 +2419,11 @@ class LoadStep(_FaceListStep):
 
     def _add_case(self, name: str | None = None) -> None:
         project = self.app.project
-        name = name or tr("하중 케이스 {n}", n=len(project.cases) + 1)
+        if name is None:  # (a case may have been removed: the next free number)
+            taken = {case.name for case in project.cases}
+            n = len(project.cases) + 1
+            while (name := tr("하중 케이스 {n}", n=n)) in taken:
+                n += 1
         project.cases.append(LoadCase(name))
         project.active_case = len(project.cases) - 1
         self.changed.emit()
@@ -2405,8 +2434,12 @@ class LoadStep(_FaceListStep):
         name, ok = QInputDialog.getText(
             self.window(), tr("케이스 이름"), tr("이름"), text=case.name
         )
-        if ok and name.strip():
-            case.name = name.strip()
+        name = name.strip()
+        if ok and name:
+            if any(c.name == name for c in self.app.project.cases if c is not case):
+                self.app.warn(tr("'{name}' 케이스가 이미 있습니다. 다른 이름을 쓰세요.", name=name))
+                return
+            case.name = name
             self.changed.emit()
             self.refresh()
 
@@ -2538,6 +2571,8 @@ class LoadStep(_FaceListStep):
         project = self.app.project
         if kind in FACE_LOADS and not refs:
             return None, tr("하중을 전달할 면을 3D 화면에서 먼저 고르세요.")
+        if v == 0 and kind not in (LoadKind.TEMPERATURE, *THERMAL_LOADS):
+            return None, tr("크기가 0인 하중은 아무 작용도 하지 않습니다. 크기를 입력하세요.")
         axis = self._direction_vector()
         slanted = self.direction.currentIndex() == CUSTOM
         if slanted and axis is None and self.direction.isVisibleTo(self):
@@ -2590,8 +2625,11 @@ class LoadStep(_FaceListStep):
             return Load(kind, vector=tuple(v * GRAVITY * c for c in axis or (0, 0, -1))), None
         if kind == LoadKind.TEMPERATURE:
             return Load(kind, magnitude=v), None
-        t = quantity(system_of(project), "temperature")
-        return Load(kind, refs, magnitude=v, ambient=self.ambient.exact(t)), None
+        ambient = self.ambient.exact(quantity(system_of(project), "temperature"))
+        reason = thermal_value_error(kind, v, ambient)
+        if reason is not None:
+            return None, reason
+        return Load(kind, refs, magnitude=v, ambient=ambient), None
 
     def _add(self) -> None:
         kind = self._current_kind()
@@ -2601,10 +2639,10 @@ class LoadStep(_FaceListStep):
             return
         if kind in SINGLE_LOADS:
             loads = self.app.project.loads
-            same = [i for i, ld in enumerate(loads) if ld.kind == kind and i != self.editing]
-            if self.editing is None and same:
-                self.editing = same.pop(0)  # it takes the old one's place
-            for i in reversed(same):
+            others = [i for i, ld in enumerate(loads) if ld.kind == kind and i != self.editing]
+            if self.editing is None and others:
+                self.editing = others.pop(0)  # it takes the old one's place
+            for i in reversed(others):
                 del loads[i]
                 if self.editing is not None and i < self.editing:
                     self.editing -= 1
@@ -2698,11 +2736,12 @@ class MeshStep(StepPanel):
         key = (self.app.project.mesh_quality, length.unit, id(self.app.project.parts[0].base_shape))
         if key != self._sized_for:
             self._sized_for = key
+            self.refine_size.set_unit(length.unit)
             self.refine_size.setDecimals(2 if length.unit == "mm" else 3)
-            self.refine_size.setSuffix(f" {length.unit}")
-            self.refine_size.setValue(round(length.show(self._suggested_size()), 3))
+            self.refine_size.setValue(float(f"{length.show(self._suggested_size()):.3g}"))
 
     def _suggested_size(self) -> float:
+        """mm"""
         from kstruct.fem.mesh import MESH_PRESETS
         from kstruct.geometry.tessellate import bounding_diagonal
 
@@ -2862,7 +2901,7 @@ class SolveStep(StepPanel):
         self.transient.toggled.connect(self._thermal_changed)
         hform.addRow(with_help(self.transient, "analysis.transient"))
         self.duration = UnitSpinBox()
-        self.duration.setRange(1, 1e7)
+        self.duration.setRange(0.01, 1e7)
         self.duration.setDecimals(0)
         self.duration_unit = QComboBox()
         self.duration_unit.addItem(tr("초"), 1.0)
@@ -3036,6 +3075,7 @@ class SolveStep(StepPanel):
             w.blockSignals(True)
         self.n_modes.setValue(project.n_modes)
         hz = project.operating_frequency
+        self.speed.set_unit(self.speed_unit.currentText(), shown=False)
         self.speed.setValue(hz * 60 if self.speed_unit.currentText() == "rpm" else hz)
         for w in (self.n_modes, self.speed, self.speed_unit):
             w.blockSignals(False)
@@ -3161,14 +3201,17 @@ class SolveStep(StepPanel):
         for w in widgets:
             w.blockSignals(True)
         self.transient.setChecked(over_time)
-        if over_time:
+        shown = self.duration.value() * self.duration_unit.currentData()
+        if over_time and not math.isclose(shown, project.thermal_duration, rel_tol=1e-9):
+            # (another value than the boxes hold: do not change the unit under the typing)
             seconds = project.thermal_duration
             unit = 2 if seconds >= 3600 and seconds % 3600 == 0 else 1 if seconds >= 60 else 0
             self.duration_unit.setCurrentIndex(unit)
             self.duration.setValue(seconds / self.duration_unit.currentData())
-        elif self.duration.value() <= 1:
+        elif not over_time and self.duration.value() <= 1:
             self.duration_unit.setCurrentIndex(1)
             self.duration.setValue(10)  # a sensible start: 10 minutes
+        self.duration.set_unit(DURATION_UNITS[self.duration_unit.currentIndex()], shown=False)
         self.initial.setSuffix(f" {temperature.unit}")
         self.initial.show_exact(project.initial_temperature, temperature)
         for w in widgets:
@@ -3179,11 +3222,13 @@ class SolveStep(StepPanel):
     def _thermal_changed(self) -> None:
         project = self.app.project
         temperature = quantity(system_of(project), "temperature")
-        project.thermal_duration = (
+        duration = (
             self.duration.value() * self.duration_unit.currentData()
             if self.transient.isChecked()
             else 0.0
         )
+        if not same(duration, project.thermal_duration):
+            project.thermal_duration = duration
         project.initial_temperature = self.initial.exact(temperature)
         self._show_thermal(project)
         self.changed.emit()
@@ -3194,6 +3239,7 @@ class SolveStep(StepPanel):
         project.damping_ratio = self.damping.value() / 100
         project.harmonic_range = (self.f_min.value(), self.f_max.value())
         self.changed.emit()
+        self.refresh()  # the checklist looks at the range
 
     def _modal_changed(self) -> None:
         project = self.app.project
@@ -3333,6 +3379,7 @@ class ResultStep(StepPanel):
         self.range_manual = QCheckBox(tr("색 범위 직접 정하기"))
         self.range_manual.toggled.connect(self._range_toggled)
         more.addRow("", with_help(self.range_manual, "result.range"))
+        self._range_for: tuple | None = None  # what the typed range belongs to
         self.range_min, self.range_max = UnitSpinBox(), UnitSpinBox()
         for spin in (self.range_min, self.range_max):
             spin.setRange(-1e12, 1e12)
@@ -3412,6 +3459,10 @@ class ResultStep(StepPanel):
         self.mesh_check_text = _hint("")
         self.mesh_check_text.setTextFormat(Qt.TextFormat.RichText)
         self.mesh_check_box.add(self.mesh_check_text)
+        self.cancel = QPushButton(tr("취소"))
+        self.cancel.setVisible(False)
+        self.cancel.clicked.connect(app.cancel_job)
+        self.mesh_check_box.add(self.cancel)
         self.add(self.mesh_check_box)
 
         # compare with a result kept as the reference (before / after a design change)
@@ -3455,6 +3506,11 @@ class ResultStep(StepPanel):
         disclaimer = _hint(topic("result.disclaimer").short)
         disclaimer.setProperty("role", "disclaimer")
         self.add(with_help(disclaimer, "result.disclaimer"))
+
+    def set_checking(self, on: bool) -> None:
+        """While the mesh check runs."""
+        self.mesh_check.setEnabled(not on)
+        self.cancel.setVisible(on)
 
     def set_fields(self, fields: list[tuple[str, str]]) -> None:
         """Repopulate the field selector for the current result type, keeping the choice."""
@@ -3524,13 +3580,7 @@ class ResultStep(StepPanel):
 
     def _field_changed(self) -> None:
         self.quick_fields.set_current(self.field.currentData())
-        # a typed colour range belongs to the field it was typed for
-        if self.range_manual.isChecked():
-            self.range_manual.blockSignals(True)
-            self.range_manual.setChecked(False)
-            self.range_manual.blockSignals(False)
-            self.range_row.setVisible(False)
-        self.app.show_result()
+        self.app.show_result()  # drops a typed colour range (manual_range)
 
     def _scale_changed(self) -> None:
         custom = self.scale.currentData() == "custom"
@@ -3550,8 +3600,16 @@ class ResultStep(StepPanel):
         self.range_row.setVisible(on)
         self.app.show_result()
 
-    def manual_range(self) -> tuple[float, float] | None:
-        """(min, max) of the colour scale typed by the user, in display units."""
+    def manual_range(self, what: tuple) -> tuple[float, float] | None:
+        """(min, max) of the colour scale typed by the user, in display units. `what` is
+        shown now (field, unit, …): a range typed for something else is dropped, or 60 MPa
+        would go on as 60 psi or 60 °C."""
+        if self.range_manual.isChecked() and what != self._range_for:
+            self.range_manual.blockSignals(True)
+            self.range_manual.setChecked(False)
+            self.range_manual.blockSignals(False)
+            self.range_row.setVisible(False)
+        self._range_for = what
         if not self.range_manual.isChecked():
             return None
         lo, hi = self.range_min.value(), self.range_max.value()

@@ -26,8 +26,8 @@ import numpy as np
 import scipy.sparse as sp
 
 from kstruct.fem.assembly import SolverError
-from kstruct.fem.constraints import _tri6_shape
 from kstruct.fem.mesh import FEMesh
+from kstruct.fem.tet10 import tri6_shape
 from kstruct.i18n import tr, tr_data
 from kstruct.model import (
     Connection,
@@ -273,7 +273,7 @@ def _on_structure(mesh: FEMesh, body: Carried, c: Connection) -> list[tuple]:
         some = split == s
         L = _samples(int(s))
         pts = np.einsum("ql,tld->tqd", L, corners[some])
-        shape = _tri6_shape(*L.T)
+        shape = tri6_shape(*L.T)
         t = len(pts)
         q = pts.reshape(-1, 3)
         if flat:

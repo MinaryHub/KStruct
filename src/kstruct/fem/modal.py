@@ -4,24 +4,28 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
-import scipy.sparse.linalg as spla
+from scipy.sparse.csgraph import connected_components
 
 from kstruct.fem.assembly import (
     SolverError,
-    inverse_operator,
+    make_solver,
     mass_matrix,
     rigid_body_modes,
     stiffness_matrix,
 )
 from kstruct.fem.bolts import bolt_stiffness_and_preload, build_bolts
 from kstruct.fem.constraints import build_constraints
+from kstruct.fem.eigen import BLOCK, NoConvergence, largest_eigenpairs
 from kstruct.fem.mesh import FEMesh
 from kstruct.i18n import tr
 from kstruct.model import Material, Project
 
 Progress = Callable[[float, str], None]
+MAX_MODES = 48  # when looking for modes up to the operating frequency
+RESONANCE_MARGIN = 1.25  # times the operating frequency (the verdict looks at ±20 %)
 RIGID_HZ = 1e-2  # modes below this are rigid-body motion of an unheld part
 
 
@@ -42,16 +46,22 @@ class ModalResult:
 
 @dataclass
 class ModalSystem:
-    """Stiffness and mass restricted to the free DOFs, shared by the modal and the
-    harmonic (frequency response) analyses."""
+    """Stiffness and mass restricted to the unconstrained unknowns û (u = T û), shared by
+    the modal and the harmonic (frequency response) analyses."""
 
-    K: object  # full (3N, 3N) stiffness, constraints' penalty and springs included
+    K: object  # full (3N, 3N) stiffness with springs and bolts, no penalty terms
     M: object
-    free: np.ndarray
-    Kf: object  # csc, free DOFs
+    T: object  # (3N, n) csr, see Constraints.reduction
+    unknowns: np.ndarray  # DOF each unknown stands for
+    Kf: object  # csr, Tᵀ K T (plus the penalty terms where T is not exact)
     Mf: object
     constraints: object  # fem.constraints.Constraints
-    scale: float  # penalty stiffness scale (for the penalty equations' forces)
+    solve: object = None  # factorized K - σM, kept for a second call of eigenmodes
+
+    @cached_property
+    def groups(self) -> int:
+        """Number of bodies nothing connects (each has six rigid motions of its own)."""
+        return connected_components(self.Kf, directed=False)[0]
 
 
 def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material]) -> ModalSystem:
@@ -66,26 +76,43 @@ def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material])
         c = Constraints(fixed=np.zeros(n_dof, dtype=bool))
         for conn in project.connections:
             add_bonded(c, mesh, conn)
-    K = stiffness_matrix(mesh, materials)
-    scale = K.diagonal().max()
-    K = K + c.penalty_matrix(n_dof, scale) + c.spring_matrix()
-    K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
+    K, T, unknowns, Kf = constrained_stiffness(project, mesh, materials, c)
     M = mass_matrix(mesh, materials)
     if project.carried:  # what stands on it swings with it
         from kstruct.fem.carried import carried_mass
 
         extra = carried_mass(project, mesh)
         M = M if extra is None else (M + extra).tocsr()
-    free = np.flatnonzero(~c.fixed)
-    return ModalSystem(K, M, free, K[free][:, free].tocsc(), M[free][:, free].tocsc(), c, scale)
+    return ModalSystem(K, M, T, unknowns, Kf, _reduced(M, T, unknowns), c)
+
+
+def constrained_stiffness(project: Project, mesh: FEMesh, materials, c):
+    """(K with the elastic supports and bolts, T, unknowns, Tᵀ K T) under the constraints c:
+    eliminated exactly where possible. (Tying a steel part to a soft one with penalty
+    springs shifted the frequencies of a rubber-mounted block by 0.4 %.)"""
+    n_dof = mesh.n_nodes * 3
+    K0 = stiffness_matrix(mesh, materials)
+    K = K0 + c.spring_matrix()
+    K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
+    T, unknowns, exact = c.reduction()
+    held = K if exact else K + c.penalty_matrix(n_dof, K0.diagonal())
+    return K, T, unknowns, _reduced(held, T, unknowns)
+
+
+def _reduced(A, T, unknowns):
+    if T.nnz == len(unknowns):  # nothing tied: T only drops the fixed DOFs
+        return A[unknowns][:, unknowns].tocsr()
+    return (T.T.tocsr() @ (A @ T)).tocsr()
 
 
 def eigenmodes(
-    system: ModalSystem, mesh: FEMesh, k: int, loose: bool = False
+    system: ModalSystem, mesh: FEMesh, k: int, multiplicity: int = 1, loose: bool = False
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The k lowest eigenpairs (ω², φ over the free DOFs), ascending. loose: nothing holds
-    the parts, so the lowest ones are rigid motions."""
-    k = min(k, len(system.free) - 2)
+    """The k lowest eigenpairs (ω², φ over the unknowns), ascending. `multiplicity`: how
+    many of them may share one value (zero, for bodies that float free). loose: nothing
+    holds the parts, so the lowest ones are rigid motions."""
+    n = len(system.unknowns)
+    k = min(k, n - 2)
     # shift slightly below zero so rigid-body (zero) modes don't make K - σM singular
     sigma = -1.0 * (2 * np.pi) ** 2
     if loose:
@@ -93,14 +120,20 @@ def eigenmodes(
         # the rigid motions then drown the others and a made-up mode appeared at 2 kHz
         sigma = min(sigma, -1e-10 * _stiffest(system))
     Kf, Mf = system.Kf, system.Mf
+    # K - σM = K + |σ|M is positive definite even for a free-floating part
+    if system.solve is None:
+        system.solve = make_solver(
+            (Kf - sigma * Mf).tocsr(), rigid_body_modes(mesh.nodes)[system.unknowns]
+        )
+    # a block finds at most as many copies of a repeated value as it has vectors
+    block = max(BLOCK, multiplicity + 2)
     try:
-        # K - σM = K + |σ|M is positive definite even for a free-floating part
-        OPinv = inverse_operator(Kf - sigma * Mf, rigid_body_modes(mesh.nodes)[system.free])
-        omega2, phi = spla.eigsh(Kf, k=k, M=Mf, sigma=sigma, which="LM", OPinv=OPinv)
-    except (RuntimeError, spla.ArpackNoConvergence) as e:
+        # M φ = θ (K - σM) φ: the largest θ = 1/(ω² - σ) are the lowest frequencies
+        theta, phi = largest_eigenpairs(system.solve, lambda x: Mf @ x, n, k, block=block)
+    except NoConvergence as e:
         raise SolverError("not converged") from e
-    order = np.argsort(omega2)
-    return omega2[order], phi[:, order]
+    phi = phi / np.sqrt(np.einsum("ij,ij->j", phi, Mf @ phi))  # mass-normalised
+    return 1.0 / theta + sigma, phi
 
 
 def _stiffest(system: ModalSystem) -> float:
@@ -121,8 +154,7 @@ def rigid_modes(
     doubtful = np.flatnonzero(~rigid & (omega2 < round_off))
     if len(doubtful) == 0:
         return rigid
-    shape = np.zeros((mesh.n_nodes * 3, len(doubtful)))
-    shape[system.free] = phi[:, doubtful]
+    shape = system.T @ phi[:, doubtful]
     left_over = np.zeros(len(doubtful))
     for pid in np.unique(mesh.tet_part):
         nodes = mesh.part_nodes(int(pid))
@@ -132,20 +164,6 @@ def rigid_modes(
         left_over += ((shape[rows] - fit) ** 2).sum(axis=0)
     rigid[doubtful] = left_over < 1e-6 * (shape**2).sum(axis=0)
     return rigid
-
-
-def _loose_bodies(project: Project) -> int:
-    """Groups of parts joined to each other: each moves freely in 6 ways when nothing
-    holds it."""
-    group = {p.id: p.id for p in project.parts}
-    links = [(c.faces_a, c.faces_b) for c in project.connections]
-    links += [([b.hole_a], [b.hole_b]) for b in project.bolts]
-    for a, b in links:
-        joined = {group[r.part_id] for r in [*a, *b] if r.part_id in group}
-        for pid, g in group.items():
-            if g in joined:
-                group[pid] = min(joined)
-    return len(set(group.values()))
 
 
 def solve_modal(
@@ -163,24 +181,33 @@ def solve_modal(
     report(0.05, tr("경계조건 준비 중"))
     report(0.15, tr("강성·질량 행렬 조립 중"))
     system = modal_system(project, mesh, materials)
-    M, free = system.M, system.free
+    M = system.M
 
     report(0.4, tr("고유진동수 계산 중"))
-    extra = 0 if project.fixtures else 6 * _loose_bodies(project)
+    loose = not project.fixtures
+    extra = 6 * system.groups if loose else 0
+    # far enough to say whether the machine's own frequency meets a mode
+    beyond = RESONANCE_MARGIN * project.operating_frequency
+    wanted = n_modes
     while True:
-        omega2, phi = eigenmodes(system, mesh, n_modes + extra, loose=not project.fixtures)
+        omega2, phi = eigenmodes(system, mesh, wanted + extra, max(extra, 1), loose)
         freq = np.sqrt(np.clip(omega2, 0, None)) / (2 * np.pi)
         keep = ~rigid_modes(system, mesh, omega2, phi)
         rigid = int((~keep).sum())
-        if project.fixtures or rigid <= extra or len(freq) < n_modes + extra:
+        if not loose and rigid:
+            raise SolverError("unstable")
+        if rigid > extra and len(freq) >= wanted + extra:
+            extra = rigid  # more mechanisms than expected: ask for as many modes again
+            continue
+        freq, phi = freq[keep][:wanted], phi[:, keep][:, :wanted]
+        if len(freq) < wanted or freq[-1] > beyond or wanted >= MAX_MODES:
             break
-        extra = rigid  # more mechanisms than expected: ask for as many modes again
-    if project.fixtures and rigid:
-        raise SolverError("unstable")
-    freq, phi = freq[keep][:n_modes], phi[:, keep][:, :n_modes]
+        wanted = min(MAX_MODES, 2 * wanted)
+        report(0.6, tr("운전 진동수까지 더 높은 진동수 계산 중"))
+    count = max(n_modes, int(np.searchsorted(freq, beyond)) + 1)
+    freq, phi = freq[:count], phi[:, :count]
 
-    shapes = np.zeros((len(freq), n_dof))
-    shapes[:, free] = phi.T
+    shapes = (system.T @ phi).T
     # effective modal mass fraction per direction: (φᵀ M r)² / (φᵀ M φ) / total mass
     participation = np.zeros((len(freq), 3))
     total = np.zeros(3)

@@ -1,8 +1,9 @@
 """Minimal FBX geometry reader (binary 7.x and ASCII).
 
 Only what structural analysis needs: mesh vertices and polygons of every Geometry, placed
-with its Model's local transforms (translation / rotation XYZ / scaling, parent chain), in
-the file's unit (GlobalSettings.UnitScaleFactor, centimetres by default).
+once for each Model that uses it with the full local transforms (translation, rotation
+with its order, pre- and post-rotation, pivots, scaling, geometric offset, parent chain),
+in the file's unit (GlobalSettings.UnitScaleFactor, centimetres by default), with Z up.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from kstruct.geometry.polygon import triangulate
 from kstruct.i18n import tr
 
 BINARY_MAGIC = b"Kaydara FBX Binary  \x00"
@@ -81,7 +83,7 @@ def _read_binary(data: bytes) -> Node:
         pos += 1
         if end == 0:
             return None, pos
-        if not pos < end <= len(data):  # an offset pointing backwards would loop for ever
+        if not pos <= end <= len(data):  # an offset pointing backwards would loop for ever
             raise FbxError("FBX node ends outside the file", internal=True)
         name = data[pos : pos + name_len].decode("ascii", "replace")
         pos += name_len
@@ -177,23 +179,79 @@ def _properties70(node: Node | None) -> dict[str, list]:
     return out
 
 
-def _rotation(deg) -> np.ndarray:
-    rx, ry, rz = np.radians(deg)
+# RotationOrder: the axis named first turns first (spherical XYZ is read as XYZ)
+_ORDERS = ("xyz", "xzy", "yzx", "yxz", "zxy", "zyx", "xyz")
+
+
+def _rotation(deg, order: str = "xyz") -> np.ndarray:
+    rx, ry, rz = np.radians(np.asarray(deg, dtype=float))
     cx, sx, cy, sy, cz, sz = np.cos(rx), np.sin(rx), np.cos(ry), np.sin(ry), np.cos(rz), np.sin(rz)
-    Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-    Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    return Rz @ Ry @ Rx  # FBX default rotation order XYZ (applied X first)
+    about = {
+        "x": np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]),
+        "y": np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]),
+        "z": np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]),
+    }
+    first, second, third = order
+    return about[third] @ about[second] @ about[first]
+
+
+def _turn(deg, order: str = "xyz") -> np.ndarray:
+    m = np.eye(4)
+    m[:3, :3] = _rotation(deg, order)
+    return m
+
+
+def _shift(v) -> np.ndarray:
+    m = np.eye(4)
+    m[:3, 3] = np.asarray(v, dtype=float)
+    return m
 
 
 def _local_matrix(model: Node) -> np.ndarray:
+    """T · Roff · Rp · Rpre · R · Rpost⁻¹ · Rp⁻¹ · Soff · Sp · S · Sp⁻¹ (FBX SDK)."""
     p = _properties70(model)
-    T = np.eye(4)
-    T[:3, 3] = p.get("Lcl Translation", [0, 0, 0])
-    R = np.eye(4)
-    R[:3, :3] = _rotation(p.get("Lcl Rotation", [0, 0, 0]))
-    S = np.diag([*p.get("Lcl Scaling", [1, 1, 1]), 1.0])
-    return T @ R @ S
+
+    def vec(name: str, default: float = 0.0) -> np.ndarray:
+        return np.asarray(p.get(name, [default] * 3), dtype=float)[:3]
+
+    order, before, after = "xyz", np.eye(4), np.eye(4)
+    if p.get("RotationActive", [0])[0]:  # else these three are not in force
+        index = int(p.get("RotationOrder", [0])[0])
+        order = _ORDERS[index] if 0 <= index < len(_ORDERS) else "xyz"
+        before = _turn(vec("PreRotation"))
+        after = _turn(vec("PostRotation")).T
+    pivot, spivot = vec("RotationPivot"), vec("ScalingPivot")
+    return (
+        _shift(vec("Lcl Translation") + vec("RotationOffset") + pivot)
+        @ before
+        @ _turn(vec("Lcl Rotation"), order)
+        @ after
+        @ _shift(-pivot + vec("ScalingOffset") + spivot)
+        @ np.diag([*vec("Lcl Scaling", 1.0), 1.0])
+        @ _shift(-spivot)
+    )
+
+
+def _geometric_matrix(model: Node) -> np.ndarray:
+    """Moves the mesh of this node only (3ds Max object offset), not its children."""
+    p = _properties70(model)
+    return (
+        _shift(p.get("GeometricTranslation", [0, 0, 0])[:3])
+        @ _turn(p.get("GeometricRotation", [0, 0, 0])[:3])
+        @ np.diag([*p.get("GeometricScaling", [1, 1, 1])[:3], 1.0])
+    )
+
+
+def _upright(settings: dict[str, list]) -> np.ndarray:
+    """Turns the file's up axis (Y in most files) to Z, where gravity and the floor are."""
+    m = np.eye(4)
+    up = int(settings.get("UpAxis", [2])[0])
+    s = 1.0 if int(settings.get("UpAxisSign", [1])[0]) >= 0 else -1.0
+    if up == 1:
+        m[:3, :3] = [[1, 0, 0], [0, 0, -s], [0, s, 0]]
+    elif up == 0:
+        m[:3, :3] = [[0, s, 0], [0, 0, 1], [s, 0, 0]]
+    return m
 
 
 def _object_name(node: Node) -> str:
@@ -232,23 +290,20 @@ def _read(data: bytes) -> list[FbxMesh]:
 
     settings = _properties70(root.find("GlobalSettings"))
     to_mm = 10.0 * float(settings.get("UnitScaleFactor", [1.0])[0])
-    # stand the model up: gravity and the floor are along Z here, most FBX files use Y
-    stand = np.eye(4)
-    up = int(settings.get("UpAxis", [2])[0])
-    if up == 1:
-        stand[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
-    elif up == 0:
-        stand[:3, :3] = [[0, 1, 0], [0, 0, 1], [1, 0, 0]]
+    upright = _upright(settings)
 
     objects = root.find("Objects")
     if objects is None:
         raise FbxError(tr("FBX 파일에 형상이 없습니다."))
     models = {m.props[0]: m for m in objects.all("Model")}
     parent: dict[int, int] = {}
+    users: dict[int, list[int]] = {}  # a geometry can be shown by several models
     conns = root.find("Connections")
     for c in conns.all("C") if conns else []:
         if c.props[0] == "OO":
             parent.setdefault(c.props[1], c.props[2])
+            if c.props[2] in models:
+                users.setdefault(c.props[1], []).append(c.props[2])
 
     meshes = []
     for geom in objects.all("Geometry"):
@@ -258,32 +313,37 @@ def _read(data: bytes) -> list[FbxMesh]:
         verts = np.asarray(verts_node.props[0], dtype=float).reshape(-1, 3)
         index = np.asarray(index_node.props[0], dtype=np.int64)
 
-        world = np.eye(4)
-        # the name is that of the mesh's own node (the nearest named ancestor), not of
-        # the group at the top of the hierarchy, which every mesh under it shares
-        node_id, name, own = parent.get(geom.props[0]), _object_name(geom), ""
-        while node_id in models:
-            model = models[node_id]
-            own = own or _object_name(model)
-            world = _local_matrix(model) @ world
-            node_id = parent.get(node_id)
-        name = own or name
-        world = stand @ world
-        verts = (np.c_[verts, np.ones(len(verts))] @ world.T)[:, :3] * to_mm
-
-        tris, poly = [], []
-        for idx in index:
-            if idx < 0:
-                poly.append(~idx)
-                tris.extend((poly[0], poly[k], poly[k + 1]) for k in range(1, len(poly) - 1))
-                poly = []
-            else:
-                poly.append(idx)
-        if tris:
-            tris = np.array(tris, dtype=np.int64)
-            if tris.min() < 0 or tris.max() >= len(verts):
-                raise FbxError(tr("FBX 파일의 면이 없는 꼭짓점을 가리킵니다(파일 손상)."))
-            meshes.append(FbxMesh(name or "Mesh", verts, tris))
+        corners = np.where(index < 0, ~index, index)
+        if len(corners) and corners.max() >= len(verts):
+            raise FbxError(tr("FBX 파일의 면이 없는 꼭짓점을 가리킵니다(파일 손상)."))
+        tris, start = [], 0
+        for end in np.flatnonzero(index < 0) + 1:
+            poly = corners[start:end]
+            tris.extend((poly[a], poly[b], poly[c]) for a, b, c in triangulate(verts[poly]))
+            start = end
+        if not tris:
+            continue
+        tris = np.array(tris, dtype=np.int64)
+        for user in users.get(geom.props[0]) or [None]:
+            world = _geometric_matrix(models[user]) if user is not None else np.eye(4)
+            # the name is that of the mesh's own node (the nearest named ancestor), not of
+            # the group at the top of the hierarchy, which every mesh under it shares
+            node_id, own, seen = user, "", set()
+            while node_id in models and node_id not in seen:
+                seen.add(node_id)
+                model = models[node_id]
+                own = own or _object_name(model)
+                world = _local_matrix(model) @ world
+                node_id = parent.get(node_id)
+            placed = (np.c_[verts, np.ones(len(verts))] @ (upright @ world).T)[:, :3] * to_mm
+            mirrored = np.linalg.det(world[:3, :3]) < 0  # keep the outside outside
+            meshes.append(
+                FbxMesh(
+                    own or _object_name(geom) or "Mesh",
+                    placed,
+                    tris[:, ::-1] if mirrored else tris,
+                )
+            )
     if not meshes:
         raise FbxError(tr("FBX 파일에 메시 형상이 없습니다."))
     return meshes

@@ -59,8 +59,8 @@ def test_csv_and_vtu_export(tmp_path):
     project, mesh, result = _beam()
     summary = summarize(project, result, standards.effective_pack(project))
     csv = export_csv(tmp_path / "r.csv", project, result, summary)
-    assert csv.read_bytes().startswith(b"\xef\xbb\xbf")  # Excel shows Korean names right
     lines = csv.read_text("utf-8-sig").splitlines()
+    assert csv.read_bytes().startswith(b"\xef\xbb\xbf")  # Excel needs it for "°C"
     header = lines[0].split(",")
     assert header[:3] == ["x [mm]", "y [mm]", "z [mm]"]
     assert "von Mises [MPa]" in header and "safety factor [-]" in header
@@ -71,8 +71,8 @@ def test_csv_and_vtu_export(tmp_path):
 
     vtu = export_vtu(tmp_path / "r.vtu", project, result, summary)
     grid = pv.read(str(vtu))
-    assert grid.n_cells == len(mesh.tets) and "von Mises" in grid.point_data
-    assert np.asarray(grid.point_data["safety factor"]).min() == pytest.approx(
+    assert grid.n_cells == len(mesh.tets) and "von Mises [MPa]" in grid.point_data
+    assert np.asarray(grid.point_data["safety factor [-]"]).min() == pytest.approx(
         result.safety_factor.min(), rel=1e-6
     )
 
@@ -81,6 +81,14 @@ def test_csv_and_vtu_export(tmp_path):
     cols = dict(result_columns(project, result))
     assert "|u| [in]" in cols and cols["von Mises [psi]"].max() == pytest.approx(
         result.von_mises.max() * 145.0377, rel=1e-4
+    )
+    # ... and the points are in the unit of the displacements ("warp by vector" is right)
+    vtu = export_vtu(tmp_path / "us", project, result)  # the extension is added
+    assert vtu.name == "us.vtu"
+    grid = pv.read(str(vtu))
+    assert np.asarray(grid.points) == pytest.approx(mesh.nodes / 25.4, abs=1e-5)
+    assert np.asarray(grid.point_data["displacement [in]"]) == pytest.approx(
+        result.displacement / 25.4
     )
 
 

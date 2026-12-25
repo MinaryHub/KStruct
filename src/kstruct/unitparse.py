@@ -52,7 +52,7 @@ _add("length", 10.0, "cm")
 _add("length", 1000.0, "m")
 _add("length", 1e-3, "µm", "um")
 _add("length", _IN, "in", "inch", '"')
-_add("length", 12 * _IN, "ft")
+_add("length", 12 * _IN, "ft", "'")
 _add("force", 1.0, "N")
 _add("force", 1e3, "kN")
 _add("force", 1e6, "MN")
@@ -65,7 +65,7 @@ _WEIGHTS = {"kg": 9.80665, "t": 9806.65, "ton": 9806.65, "g": 9.80665e-3, "lb": 
 _add("mass", 1.0, "kg")
 _add("mass", 1e-3, "g")
 _add("mass", 1e3, "t", "ton")
-_add("mass", 0.45359237, "lb")
+_add("mass", 0.45359237, "lb", "lbs", "lbm")
 _add("stress", 1.0, "MPa", "N/mm²")
 _add("stress", 1e-6, "Pa")
 _add("stress", 1e-3, "kPa")
@@ -81,10 +81,10 @@ _add("temperature", 1.0, "K", offset=-273.15)
 _add("torque", 1.0, "N·mm", "Nmm")
 _add("torque", 1e3, "N·m", "Nm")
 _add("torque", 1e6, "kN·m", "kNm")
-_add("torque", 98.0665, "kgf·cm")
-_add("torque", 9806.65, "kgf·m")
-_add("torque", _LBF * _IN, "lbf·in", "lbfin", "lb·in", "in·lb")
-_add("torque", _LBF * 12 * _IN, "lbf·ft", "lbfft", "lb·ft", "ft·lb")
+_add("torque", 98.0665, "kgf·cm", "kgfcm")
+_add("torque", 9806.65, "kgf·m", "kgfm")
+_add("torque", _LBF * _IN, "lbf·in", "lbfin", "lb·in", "in·lb", "in·lbf")
+_add("torque", _LBF * 12 * _IN, "lbf·ft", "lbfft", "lb·ft", "ft·lb", "ft·lbf")
 _add("stiffness", 1.0, "N/mm")
 _add("stiffness", 1e-3, "N/m")
 _add("stiffness", 1e3, "kN/mm")
@@ -92,6 +92,7 @@ _add("stiffness", _LBF / _IN, "lbf/in")
 _add("frequency", 1.0, "Hz")
 _add("frequency", 1e3, "kHz")
 _add("frequency", 1 / 60, "rpm")
+_add("frequency", 1 / (2 * math.pi), "rad/s")
 _add("time", 1.0, "s", "sec")
 _add("time", 60.0, "min")
 _add("time", 3600.0, "h")
@@ -105,8 +106,19 @@ _OPS = {
     ast.Div: operator.truediv,
     ast.Pow: operator.pow,
 }
-# what a plain expression is made of (no names, no hexadecimal numbers)
-_PLAIN = re.compile(r"[0-9.eE+\-*/() ]+")
+# what a plain expression is made of (Python also reads 0x10, 1_000 and True)
+_PLAIN = re.compile(r"[\d.,+\-*/×÷^()\s]*(?:[eE][+-]?\d[\d.,+\-*/×÷^()\s]*)*")
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d*)?")
+_THOUSANDS = re.compile(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?")
+_DECIMAL_COMMA = re.compile(r"\d+,\d+")
+# "1 000" and "12 500.5" (a space between the thousands)
+_SPACED = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?: \d{3})+(?![\d,])")
+_LEADING_ZEROS = re.compile(r"(?<![\d.,])0+(?=\d)")
+_MIXED = re.compile(r"^([+-]?)\s*(\d+)([ -])\s*(\d+)\s*/\s*(\d+)$")
+_INCHES = ("in", "inch", '"', "ft", "'")
+_FEET_INCHES = re.compile(
+    r"^([+-]?)\s*(\d+(?:\.\d+)?)\s*(?:'|ft)\s*-?\s*(\d.*?)\s*(?:\"|''|inch|in)$"
+)
 
 
 def _evaluate(node: ast.AST) -> float:
@@ -125,28 +137,53 @@ def _evaluate(node: ast.AST) -> float:
     raise ValueError("not arithmetic")
 
 
-def _commas(text: str) -> str:
-    """Thousands separators out ("1,500"), a decimal comma to a point ("0,5")."""
-    text = re.sub(
-        r"(?<![\d.,])[1-9]\d{0,2}(?:,\d{3})+(?![\d,])", lambda m: m[0].replace(",", ""), text
-    )
-    return re.sub(r"(?<![\d.,])(\d+),(\d+)(?![\d.,])", r"\1.\2", text)
+def _commas(match: re.Match) -> str:
+    """A number with commas: "1,500" has a thousands comma and "1,5" a decimal one
+    (dropping it made that 15). Anything else is refused."""
+    number = match[0]
+    if "," not in number:
+        return number
+    if _THOUSANDS.fullmatch(number):
+        return number.replace(",", "")
+    if _DECIMAL_COMMA.fullmatch(number):
+        return number.replace(",", ".")
+    raise ValueError(f"unclear commas in {number!r}")
+
+
+def _plain(text: str) -> str:
+    """Wide digits, fixed-width spaces and the typographic minus as a keyboard has them."""
+    return unicodedata.normalize("NFKC", text).replace("\u2212", "-").strip()
 
 
 def arithmetic(text: str) -> float:
-    """Value of a plain arithmetic expression (× and ÷ accepted, commas as thousands)."""
-    text = unicodedata.normalize("NFKC", text).replace("\u2212", "-")  # minus sign
-    text = _commas(text.replace("×", "*").replace("÷", "/").replace("^", "**")).strip()
-    text = re.sub(r"(?<![\w.])0+(?=\d)", "", text)  # "0500" is 500, not a syntax error
+    """Value of a plain arithmetic expression (× and ÷ accepted; "1,500" and "1,5")."""
+    text = _plain(text)
     if not _PLAIN.fullmatch(text):
         raise ValueError("not arithmetic")
+    text = _SPACED.sub(lambda m: m[0].replace(" ", ""), text)
+    text = _LEADING_ZEROS.sub("", _NUMBER.sub(_commas, text))
+    text = text.replace("×", "*").replace("÷", "/").replace("^", "**")
+    if not text:
+        raise ValueError("empty")
     try:
         value = _evaluate(ast.parse(text, mode="eval"))
     except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as e:
         raise ValueError(str(e)) from e
+    # a root of a negative number is complex, and "1e400" is infinite
     if isinstance(value, complex) or not math.isfinite(value):
-        raise ValueError("not a number")
+        raise ValueError("not a finite number")
     return value
+
+
+def _mixed(text: str, unit: str) -> float | None:
+    """ "1 1/2", and in inches also "1-1/2" (how drawings write it), as 1.5."""
+    match = _MIXED.match(text.strip())
+    if match is None or (match[3] == "-" and unit not in _INCHES):
+        return None
+    if not 0 < int(match[4]) < int(match[5]):
+        return None  # no fraction: "1 500/2" is half of 1500
+    value = int(match[2]) + int(match[4]) / int(match[5])
+    return -value if match[1] == "-" else value
 
 
 def convert(value: float, source: str, target: str, difference: bool = False) -> float:
@@ -169,15 +206,25 @@ def convert(value: float, source: str, target: str, difference: bool = False) ->
     return (value * f_s + o_s - o_t) / f_t
 
 
+def _number(text: str, unit: str, formula: bool) -> float:
+    value = None if formula else _mixed(text, unit)
+    return arithmetic(text) if value is None else value
+
+
 def parse(text: str, unit: str = "", difference: bool = False) -> float:
     """Number typed into a box that shows `unit` ("" for a plain number)."""
-    text = text.strip()
-    if text.startswith("="):
-        text = text[1:]
+    text = _plain(text)
+    formula = text.startswith("=")
+    if formula:
+        text = text[1:].strip()
     try:
-        return arithmetic(text)  # no unit ("1e2" is a number, not 1 of unit "e2")
+        return _number(text, unit, formula)  # no unit ("1e2" is a number, not 1 of "e2")
     except ValueError:
         pass
+    feet = _FEET_INCHES.match(text)
+    if feet is not None:  # 5' 6" and 5' 6 1/2"
+        value = 12 * float(feet[2]) + _number(feet[3], "in", False)
+        return convert(-value if feet[1] == "-" else value, "in", unit, difference)
     # the longest ending that is a unit after something that is a number
     for i in range(1, len(text)):
         typed = text[i:]
@@ -186,7 +233,7 @@ def parse(text: str, unit: str = "", difference: bool = False) -> float:
         ):
             continue
         try:
-            value = arithmetic(text[:i])
+            value = _number(text[:i], _known(typed) or typed, formula)
         except ValueError:
             continue
         return convert(value, typed, unit, difference)

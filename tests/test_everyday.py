@@ -218,8 +218,8 @@ def test_an_autosave_is_offered_only_when_its_program_is_gone(tmp_path, monkeypa
     assert mine.exists()
     # another window of the program, still running, with work of its own
     code = (
-        "import sys, pathlib; from kstruct.ui import prefs; p = prefs.autosave_path();"
-        "prefs._hold(p); p.write_bytes(b'x'); print(p, flush=True); sys.stdin.read()"
+        "import sys; from kstruct.ui import prefs; p = prefs.autosave_path();"
+        "p.write_bytes(b'x'); print(p, flush=True); sys.stdin.read()"
     )
     other = subprocess.Popen(
         [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
@@ -233,6 +233,8 @@ def test_an_autosave_is_offered_only_when_its_program_is_gone(tmp_path, monkeypa
     finally:
         other.kill()  # crashed
         other.wait()
+    prefs._lock[1].unlock()  # this one ends too; the next start finds the crashed one's
+    prefs._lock = None
     assert str(prefs.pending_autosave()["path"]) == path
 
 
@@ -294,9 +296,9 @@ def test_only_the_last_few_runs_are_kept():
 
 
 def test_connections_a_user_changed_are_kept_when_parts_move():
-    from kstruct.geometry.step_import import _solids
+    from kstruct.geometry.step_import import _bodies
 
-    solids, loose = _solids(two_plates())
+    solids, loose = _bodies(two_plates())
     assert loose == 0
     project = _project(*solids)
     (c,) = project.connections = reconnect(project)
