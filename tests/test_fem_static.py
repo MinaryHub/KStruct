@@ -223,20 +223,33 @@ def _pinned_plate() -> Project:
     return project
 
 
-def test_multigrid_solver_matches_the_factorization(monkeypatch):
-    """Large models are solved by p-multigrid CG with the constraints eliminated instead
-    of penalised. Forced onto small models here: bonded parts (ties), a pin (two coupled
-    equations per node) and an unheld part (falls back and is diagnosed)."""
+@pytest.mark.parametrize("method", ["multigrid", "factorization"])
+def test_exact_constraints_match_the_penalty_solution(monkeypatch, method):
+    """Large models are solved with the constraints eliminated instead of penalised, by a
+    PARDISO factorization or (very large, or without MKL) by p-multigrid CG. Forced onto
+    small models here: bonded parts (ties), a pin (two coupled equations per node) and an
+    unheld part (falls back and is diagnosed)."""
+    import kstruct.fem.assembly as assembly
     import kstruct.fem.static as static
+
+    if method == "multigrid":
+        monkeypatch.setattr(assembly, "PARDISO_PREFERRED_DOF", 0)
+    elif not assembly.pardiso.available():
+        pytest.skip("no MKL here")
 
     def both(project, materials):
         mesh = generate_mesh(project, "coarse")
-        monkeypatch.setattr(static, "ITERATIVE_MIN_DOF", 10**9)
-        direct = static.solve_static(project, mesh, materials)
-        monkeypatch.setattr(static, "ITERATIVE_MIN_DOF", 0)
+        with monkeypatch.context() as m:
+            m.setattr(static, "_exact_solver", lambda st: None)
+            direct = static.solve_static(project, mesh, materials)
+        monkeypatch.setattr(static, "EXACT_MIN_DOF", 0)
         shared = static._stiffness(project, mesh, materials)
         iterative = static.solve_static(project, mesh, materials, shared=shared)
-        assert shared.exact and 0 < shared.iterations < 60
+        assert shared.exact
+        if method == "multigrid":
+            assert 0 < shared.iterations < 60
+        else:
+            assert shared.iterations == 0
         return direct, iterative
 
     # two bonded blocks pulled apart: the exact tie against the penalty tie
@@ -272,6 +285,6 @@ def test_multigrid_solver_matches_the_factorization(monkeypatch):
     project = _project(lower, upper)
     project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, (5, 5, 0), 0)])]
     project.loads = [Load(LoadKind.FORCE, [_face(project, (5, 5, 100), 1)], vector=(0, 0, 1.0))]
-    monkeypatch.setattr(static, "ITERATIVE_MIN_DOF", 0)
+    monkeypatch.setattr(static, "EXACT_MIN_DOF", 0)
     with pytest.raises(SolverError, match="unstable"):
         _solve(project)

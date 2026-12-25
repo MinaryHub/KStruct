@@ -69,6 +69,22 @@ def signed_von_mises(result: StaticResult) -> np.ndarray:
     return np.where(hydro < 0, -1.0, 1.0) * result.von_mises
 
 
+def estimated_fatigue_limit(m) -> float:
+    """MPa, fully reversed, polished specimen, for a material without a value of its own:
+    the usual fractions of the tensile strength (Norton, Machine Design; for plastics the
+    low end of 0.2-0.4). Only steel and titanium reach one half, and steel levels off."""
+    su = m.tensile_strength
+    if m.category == "cast_iron":
+        return min(0.4 * su, 160.0)
+    if m.category == "aluminum":
+        return min(0.4 * su, 130.0)
+    if m.category == "copper":
+        return min(0.4 * su, 100.0)
+    if m.category == "plastic":
+        return 0.2 * su
+    return min(0.5 * su, 700.0)
+
+
 def fatigue_check(
     result: StaticResult, cycle: LoadCycle, settings: FatigueSettings | None = None
 ) -> FatigueResult:
@@ -91,15 +107,16 @@ def fatigue_check(
         else:
             factors[pid] = settings.factors(su)
             factor = factors[pid]["total"]
-        se = factor * (m.fatigue_limit or 0.5 * su)
+        se = factor * (m.fatigue_limit or estimated_fatigue_limit(m))
         endurance[pid] = se
         a, mt = amp[nodes], np.maximum(mean[nodes], 0.0)  # compressive mean: no benefit taken
-        with np.errstate(divide="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             demand = a / se + mt / su
             fos[nodes] = np.minimum(np.where(demand > 0, 1.0 / demand, FOS_CAP), FOS_CAP)
             # equivalent fully reversed amplitude (Goodman), then Basquin life
             ar = np.where(mt < su, a / (1.0 - mt / su), np.inf)
-            b = np.log10(0.9 * su / se) / np.log10(HIGH_CYCLES / LOW_CYCLES)
+            # (an entered fatigue limit may be next to the strength: no slope at all then)
+            b = max(np.log10(0.9 * su / se), 1e-3) / np.log10(HIGH_CYCLES / LOW_CYCLES)
             cycles = LOW_CYCLES * (0.9 * su / ar) ** (1.0 / b)
         cycles = np.where(ar <= se, INFINITE_LIFE, np.clip(cycles, 1.0, INFINITE_LIFE))
         life[nodes] = np.where(ar >= 0.9 * su, np.minimum(cycles, LOW_CYCLES), cycles)

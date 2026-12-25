@@ -62,6 +62,18 @@ def test_a_floor_too_large_for_contact_points_to_fixing_the_faces_on_it():
     assert not solve_estimate(project, _mesh(200_000, 120_000))[1]
 
 
+def test_a_wall_to_lean_on_is_a_contact_run_too():
+    from kstruct.model import Wall
+
+    mesh = _mesh(30_000, 18_000)
+    project = Project(floor=Floor())
+    floor = solve_estimate(project, mesh)
+    project.floor, project.walls = None, [Wall(axis=0, position=0.0, side=1)]
+    assert solve_estimate(project, mesh) == floor
+    project.walls[0].attached = True  # holds like a fixture: nothing to iterate
+    assert solve_estimate(project, mesh) != floor
+
+
 def test_messages_for_a_run_that_is_too_large_or_runs_out_of_memory():
     from kstruct.ui.main_window import friendly_error
 

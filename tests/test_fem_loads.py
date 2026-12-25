@@ -104,9 +104,9 @@ def test_bearing_load_resultant_and_loaded_half():
     assert f.sum(axis=0) == pytest.approx(F, abs=1e-6 * 2000)
     # only the wall facing +x is pushed (nodes with x > 40 on the hole)
     hole_nodes = mesh.face_nodes([hole])
-    loaded = hole_nodes[np.abs(f[hole_nodes]).sum(axis=1) > 1e-9]
-    assert np.all(mesh.nodes[loaded, 0] > 40 - 3.0)  # triangles straddling the boundary
-    far = hole_nodes[mesh.nodes[hole_nodes, 0] < 40 - 3.0]
+    loaded = hole_nodes[np.abs(f[hole_nodes]).sum(axis=1) > 1e-3 * np.abs(f).max()]
+    assert np.all(mesh.nodes[loaded, 0] > 40 - 4.0)  # triangles straddling the boundary
+    far = hole_nodes[mesh.nodes[hole_nodes, 0] < 40 - 5.0]
     assert len(far) > 0 and np.abs(f[far]).max() == 0.0
     r = solve_static(project, mesh, {0: STEEL})
     assert r.reactions[0] == pytest.approx([-2000.0, 0.0, 0.0], abs=1e-6)

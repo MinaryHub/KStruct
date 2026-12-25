@@ -173,7 +173,7 @@ def test_prescribed_displacement_on_the_iterative_and_contact_paths(monkeypatch)
     end = _face(project, (5, 5, L))
     project.fixtures.append(Fixture(FixtureKind.DISPLACEMENT, [end], (None, None, delta)))
     mesh = generate_mesh(project, "coarse")
-    monkeypatch.setattr(static, "ITERATIVE_MIN_DOF", 0)
+    monkeypatch.setattr(static, "EXACT_MIN_DOF", 0)
     shared = static._stiffness(project, mesh, {0: STEEL})
     r = solve_static(project, mesh, {0: STEEL}, shared=shared)
     assert shared.exact

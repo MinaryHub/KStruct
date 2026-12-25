@@ -37,7 +37,7 @@ SPD = 2
 _PHASE_ANALYZE_FACTOR = 12
 _PHASE_SOLVE = 33
 _PHASE_RELEASE = -1
-MKL_CBWR_COMPATIBLE = 2  # bit-reproducible across runs and thread counts
+MKL_CBWR_AUTO = 2  # the CPU's own code path, bit-reproducible from run to run
 
 
 class PardisoError(RuntimeError):
@@ -75,7 +75,7 @@ def _library():
             continue
         try:
             lib.MKL_CBWR_Set.restype = ctypes.c_int
-            lib.MKL_CBWR_Set(MKL_CBWR_COMPATIBLE)
+            lib.MKL_CBWR_Set(MKL_CBWR_AUTO)
         except AttributeError:
             log.warning("MKL without CBWR control: results may vary in the last digits")
         log.info("PARDISO from %s", path)

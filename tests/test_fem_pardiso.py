@@ -62,11 +62,11 @@ def test_pardiso_matches_superlu_and_is_reproducible():
 def test_singular_and_indefinite_matrices_are_left_to_superlu(monkeypatch):
     monkeypatch.setattr(assembly, "PARDISO_MIN_DOF", 10)
     singular = _laplacian(3000, 0.0)  # constant vector in the null space: a free body
-    assert assembly._pardiso_solver(singular) is None
+    assert assembly.factorized(singular) is None
     indefinite = sp.diags(np.r_[np.ones(2999), -1.0]).tocsr()
-    assert assembly._pardiso_solver(indefinite) is None
+    assert assembly.factorized(indefinite) is None
     held = _laplacian(3000, 1e-9)  # like the contact stabilising springs: still accepted
-    assert assembly._pardiso_solver(held) is not None
+    assert assembly.factorized(held) is not None
 
 
 def _bracket(load=-2000.0) -> Project:

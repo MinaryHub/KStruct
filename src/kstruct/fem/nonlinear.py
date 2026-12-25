@@ -27,19 +27,22 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import scipy.sparse as sp
 
 from kstruct.fem import multigrid, tet10
 from kstruct.fem.assembly import (
-    CHUNK,
     SolverError,
+    chunks,
     direct_limit,
+    direct_preferred,
     element_dofs,
     element_materials,
     make_solver,
+    nodal_average,
+    node_pattern,
     part_property,
     require_direct,
     rigid_body_modes,
@@ -47,7 +50,7 @@ from kstruct.fem.assembly import (
 from kstruct.fem.constraints import Constraints, build_constraints
 from kstruct.fem.contact import Anderson, stabilizer_springs
 from kstruct.fem.mesh import FEMesh
-from kstruct.fem.plasticity import elasticity, point_material, return_map
+from kstruct.fem.plasticity import point_material, radial_return
 from kstruct.i18n import tr
 from kstruct.model import ConnectionKind, Material, Project
 
@@ -86,6 +89,7 @@ class NonlinearInfo:
     increments: int
     iterations: int
     limit_reason: str = ""  # why the load was not carried in full
+    unloaded: bool = True  # False: taking the load away did not work out (permanent None)
 
     @property
     def completed(self) -> bool:
@@ -95,6 +99,8 @@ class NonlinearInfo:
     def yielded(self) -> bool:
         return bool(self.plastic_strain.max() > 0)
 
+
+CACHED = 128  # elements whose tangents fit the processor cache together (6x faster so)
 
 # --- element routine ------------------------------------------------------------------
 
@@ -120,73 +126,75 @@ class _Elements:
             else:
                 self.thermal.append(alpha * (dT_nodes[mesh.tets] @ tet10.shape_functions(p)))
         self.n = len(mesh.tets)
-        self._pattern = None
-        self._elastic = None  # tangent values of the unyielded body (small strain)
-
-    def pattern(self, mesh: FEMesh):
-        """(indptr, indices, slot of every element entry) of the tangent's CSR pattern,
-        built once: the pattern never changes, so each Newton iteration only sums the
-        element values into place instead of building and adding sparse matrices
-        (that sorting and conversion took a third of a 38k-DOF run)."""
-        if self._pattern is None:
-            n_dof = mesh.n_nodes * 3
-            dofs = element_dofs(mesh.tets).astype(np.int64)
-            rows = np.repeat(dofs, 30, axis=1).ravel()
-            cols = np.tile(dofs, (1, 30)).ravel()
-            keys, slot = np.unique(rows * n_dof + cols, return_inverse=True)
-            indptr = np.zeros(n_dof + 1, dtype=np.int64)
-            np.cumsum(np.bincount(keys // n_dof, minlength=n_dof), out=indptr[1:])
-            dtype = np.int32 if len(keys) < 2**31 else np.int64
-            self._pattern = (indptr, (keys % n_dof).astype(dtype), slot.astype(dtype))
-        return self._pattern
+        self._elastic = None  # tangent blocks of the unyielded body (small strain)
 
 
 def _elastic_values(el: _Elements, mesh: FEMesh) -> np.ndarray:
-    """Values (in the pattern of el.pattern) of the small-strain elastic stiffness: the
+    """Node blocks (in the mesh's NodePattern) of the small-strain elastic stiffness: the
     tangent of every point that is not yielding right now, assembled once."""
     if el._elastic is None:
-        _, indices, slot = el.pattern(mesh)
-        values = np.zeros(len(indices))
-        for start in range(0, el.n, CHUNK):
-            sl = slice(start, min(start + CHUNK, el.n))
-            mat = el.mat.subset(sl)
-            D = elasticity(mat.E, mat.nu)
-            Ke = np.zeros((sl.stop - sl.start, 30, 30))
-            for g in range(4):
-                B = tet10.strain_matrix(el.dN[g][sl])
-                Ke += (B.transpose(0, 2, 1) @ (D @ B)) * el.dv[g][sl][:, None, None]
-            values += np.bincount(
-                slot[sl.start * 900 : sl.stop * 900], weights=Ke.ravel(), minlength=len(values)
-            )
+        pattern = node_pattern(mesh)
+        values = np.zeros((len(pattern.indices), 3, 3))
+        for sl in chunks(el.n):
+            grads, dv = (np.stack([x[sl] for x in points]) for points in (el.dN, el.dv))
+            pattern.add(values, sl, tet10.isotropic_blocks(grads, dv, el.mat.E[sl], el.mat.nu[sl]))
         el._elastic = values
     return el._elastic
 
 
 def _deformation_gradient(ue: np.ndarray, dN: np.ndarray) -> np.ndarray:
     """F = I + Σ_a u_a ⊗ ∇N_a, (E, 3, 3)."""
-    return np.eye(3) + np.einsum("eai,eaj->eij", ue, dN)
+    return np.eye(3) + ue.transpose(0, 2, 1) @ dN
 
 
-def _strain_and_B(ue, dN, large: bool):
-    """Voigt strain (E, 6) and its derivative B (E, 6, 30) with respect to the element
-    displacements."""
-    if not large:
-        B = tet10.strain_matrix(dN)
-        return (B @ ue.reshape(len(ue), 30, 1))[:, :, 0], B, None
+def _strain(ue: np.ndarray, dN: np.ndarray, large: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Voigt strain (E, 6) and F: the identity for small strain, whose equations then are
+    those of large strain with F = I."""
     F = _deformation_gradient(ue, dN)
-    C = np.einsum("eki,ekj->eij", F, F)
+    if large:
+        C = F.transpose(0, 2, 1) @ F  # Green-Lagrange: E = (C − I)/2, shear 2 E_km = C_km
+    else:
+        C = F + F.transpose(0, 2, 1) - np.eye(3)
+        F = np.broadcast_to(np.eye(3), F.shape)
     strain = np.empty((len(ue), 6))
-    strain[:, 0] = 0.5 * (C[:, 0, 0] - 1)
-    strain[:, 1] = 0.5 * (C[:, 1, 1] - 1)
-    strain[:, 2] = 0.5 * (C[:, 2, 2] - 1)
+    for i in range(3):
+        strain[:, i] = 0.5 * (C[:, i, i] - 1)
     for row, (k, m) in zip((3, 4, 5), _SHEAR_PAIRS, strict=True):
-        strain[:, row] = C[:, k, m]  # engineering shear 2 E_km
-    B = np.zeros((len(ue), 6, 10, 3))
+        strain[:, row] = C[:, k, m]
+    return strain, F
+
+
+def _strain_matrix(dN: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """B (E, 6, 30): the derivative of the Voigt strain by the element displacements."""
+    B = np.zeros((len(dN), 6, 10, 3))
     for k in range(3):  # δE_kk = Σ F_ik ∂N_a/∂X_k δu_ai
         B[:, k] = dN[:, :, k, None] * F[:, None, :, k]
     for row, (k, m) in zip((3, 4, 5), _SHEAR_PAIRS, strict=True):
         B[:, row] = dN[:, :, m, None] * F[:, None, :, k] + dN[:, :, k, None] * F[:, None, :, m]
-    return strain, B.reshape(len(ue), 6, 30), F
+    return B.reshape(len(dN), 6, 30)
+
+
+def _large_strain_blocks(dN, F, S, dv, E, nu) -> np.ndarray:
+    """Tangent of whole elements for large strain and the elastic material, as node blocks
+    (n, 10, 10, 3, 3). All four Gauss points at once: dN (n, 4, 10, 3), F and S
+    (n, 4, 3, 3), dv (n, 4). With g_a = F ∇N_a and d_ab = ∇N_a·∇N_b each contributes
+    λ g_a g_bᵀ + μ g_b g_aᵀ + μ d_ab F Fᵀ, plus the initial stress ∇N_a·S·∇N_b I."""
+    n = len(dN)
+    lam = (E * nu / ((1 + nu) * (1 - 2 * nu)))[:, None, None, None, None]
+    mu = (E / (2 * (1 + nu)))[:, None, None, None, None]
+    Nt = dN.transpose(0, 1, 3, 2)
+    g = (dN @ F.transpose(0, 1, 3, 2)).reshape(n, 4, 30) * np.sqrt(dv)[:, :, None]
+    H = (g.transpose(0, 2, 1) @ g).reshape(n, 10, 3, 10, 3)
+    d = (dN @ Nt).reshape(n, 4, 100) * dv[:, :, None]
+    b = (F @ F.transpose(0, 1, 3, 2)).reshape(n, 4, 9)
+    K = (d.transpose(0, 2, 1) @ b).reshape(n, 10, 10, 3, 3)
+    K += H.transpose(0, 1, 3, 4, 2)
+    K *= mu
+    K += lam * H.transpose(0, 1, 3, 2, 4)
+    initial = ((dN @ S @ Nt) * dv[:, :, None, None]).sum(axis=1)
+    for i in range(3):
+        K[..., i, i] += initial
+    return K
 
 
 def _evaluate(
@@ -199,63 +207,62 @@ def _evaluate(
 ):
     """Internal forces, tangent stiffness (or None) and the trial plastic state for the
     displacement u. state = (plastic strain (E, 4, 6), alpha (E, 4)), committed."""
-    n_dof = mesh.n_nodes * 3
     eps_p, alpha = state
     new_eps_p, new_alpha = eps_p.copy(), alpha.copy()
-    f_int = np.zeros(n_dof)
-    # Small strain: B is fixed and a point that is not yielding has the elastic tangent,
-    # so the tangent is the elastic matrix (assembled once) plus Bᵀ(D_t − D_e)B on the
-    # yielding points only. The full B ᵀ D B of every point was most of a Newton step.
-    elastic_base = want_matrix and not large
+    forces = np.empty((el.n, 10, 3))
+    # The tangent is that of the elastic body (small strain: assembled once, it does not
+    # change) plus Bᵀ(D_t − D_e)B on the points that are yielding: the full BᵀDB of every
+    # point was most of a Newton step.
     if want_matrix:
-        indptr, indices, slot = el.pattern(mesh)
-        values = _elastic_values(el, mesh).copy() if elastic_base else np.zeros(len(indices))
+        pattern = node_pattern(mesh)
+        values = (
+            np.zeros((len(pattern.indices), 3, 3)) if large else _elastic_values(el, mesh).copy()
+        )
     S_points = np.zeros((el.n, 4, 6))
-    for start in range(0, el.n, CHUNK):
-        sl = slice(start, min(start + CHUNK, el.n))
+    for sl in chunks(el.n):
         tets = mesh.tets[sl]
-        dofs = element_dofs(tets)
-        ue = u[dofs].reshape(len(tets), 10, 3)
-        fe = np.zeros((len(tets), 30))
-        Ke = np.zeros((len(tets), 30, 30)) if want_matrix else None
+        ue = u[element_dofs(tets)].reshape(len(tets), 10, 3)
+        fe = np.zeros((len(tets), 10, 3))
+        points = []  # (gradients, F, S) for the large-strain tangent
+        plastic = np.zeros((len(tets), 30, 30)) if want_matrix else None
+        yielded = np.zeros(len(tets), dtype=bool)
         mat = el.mat.subset(sl)
-        D_e = elasticity(mat.E, mat.nu) if elastic_base else None
-        corrected = np.zeros(len(tets), dtype=bool)
         for g in range(4):
             dN, dv = el.dN[g][sl], el.dv[g][sl]
-            strain, B, _ = _strain_and_B(ue, dN, large)
+            strain, F = _strain(ue, dN, large)
             if el.thermal[g] is not None:
                 strain = strain - np.outer(el.thermal[g][sl], _THERMAL)
-            S, D, ep, a = return_map(strain, eps_p[sl, g], alpha[sl, g], mat, want_matrix)
+            S, i, dD, ep, a = radial_return(strain, eps_p[sl, g], alpha[sl, g], mat, want_matrix)
             new_eps_p[sl, g], new_alpha[sl, g] = ep, a
             S_points[sl, g] = S
-            fe += np.einsum("eji,ej->ei", B, S) * dv[:, None]
-            if elastic_base:
-                yielding = a > alpha[sl, g]
-                if np.any(yielding):
-                    i = np.flatnonzero(yielding)
-                    Bi = B[i]
-                    dD = D[i] - D_e[i]
-                    Ke[i] += (Bi.transpose(0, 2, 1) @ (dD @ Bi)) * dv[i][:, None, None]
-                    corrected[i] = True
-            elif want_matrix:
-                Ke += (B.transpose(0, 2, 1) @ (D @ B)) * dv[:, None, None]
-                if large:  # initial stress stiffness: ∇N_a · S · ∇N_b on each axis
-                    St = _tensor(S)
-                    Gab = np.einsum("eai,eij,ebj->eab", dN, St, dN) * dv[:, None, None]
-                    for k in range(3):
-                        Ke[:, k::3, k::3] += Gab
-        f_int += np.bincount(dofs.ravel(), weights=fe.ravel(), minlength=n_dof)
-        if elastic_base:
-            if np.any(corrected):
-                i = np.flatnonzero(corrected)
-                entries = slot[sl.start * 900 : sl.stop * 900].reshape(-1, 900)[i]
-                values += np.bincount(entries.ravel(), weights=Ke[i].ravel(), minlength=len(values))
-        elif want_matrix:
-            entries = slot[sl.start * 900 : sl.stop * 900]
-            values += np.bincount(entries, weights=Ke.ravel(), minlength=len(values))
-    K = sp.csr_matrix((values, indices, indptr), shape=(n_dof, n_dof)) if want_matrix else None
-    return f_int, K, (new_eps_p, new_alpha), S_points
+            St = _tensor(S)
+            fe += (dN @ St @ F.transpose(0, 2, 1)) * dv[:, None, None]
+            if want_matrix and large:
+                points.append((dN, F, St, dv))
+            if want_matrix and len(i):
+                B = _strain_matrix(dN[i], F[i])
+                plastic[i] += (B.transpose(0, 2, 1) @ (dD @ B)) * dv[i][:, None, None]
+                yielded[i] = True
+        forces[sl] = fe
+        if points:
+            stacked = [np.stack(x, axis=1) for x in zip(*points, strict=True)]
+            stacked += [mat.E, mat.nu]
+            Ke = np.empty((len(tets), 10, 10, 3, 3))
+            for start in range(0, len(tets), CACHED):
+                part = slice(start, start + CACHED)
+                Ke[part] = _large_strain_blocks(*(x[part] for x in stacked))
+            pattern.add(values, sl, Ke)
+        if yielded.any():
+            i = np.flatnonzero(yielded)
+            blocks = plastic[i].reshape(-1, 10, 3, 10, 3).transpose(0, 1, 3, 2, 4)
+            pattern.add(values, sl, blocks, i)
+    f_int = np.empty((mesh.n_nodes, 3))
+    for i in range(3):
+        f_int[:, i] = np.bincount(
+            mesh.tets.ravel(), weights=forces[:, :, i].ravel(), minlength=mesh.n_nodes
+        )
+    K = pattern.blocks(values) if want_matrix else None
+    return f_int.ravel(), K, (new_eps_p, new_alpha), S_points
 
 
 def _tensor(s: np.ndarray) -> np.ndarray:
@@ -278,12 +285,12 @@ class _Space:
         self,
         c: Constraints,
         mesh: FEMesh,
-        scale: float,
+        diagonal: np.ndarray,  # of the elastic stiffness
         bolts: sp.csr_matrix | None = None,
         contacts: _Contacts | None = None,
         stab: np.ndarray | None = None,
     ):
-        self.c, self.mesh, self.scale = c, mesh, scale
+        self.c, self.mesh, self.diagonal = c, mesh, diagonal
         self.bolts, self.contacts = bolts, contacts
         # parts held only by contact (or by bolts through contact) are free to slide
         # along it: tiny springs on their DOFs keep the tangent regular (like the linear
@@ -295,19 +302,9 @@ class _Space:
         self.anchor = np.zeros(mesh.n_nodes * 3)
         self.n_dof = mesh.n_nodes * 3
         self.u_set = c.prescribed()
-        eliminated = c.elimination()
-        if eliminated is not None:
-            self.T, self.unknowns = eliminated
-            self.TT = self.T.T.tocsr()
-            self.P = None
-        else:
-            free = np.flatnonzero(~c.fixed)
-            self.T = sp.csr_matrix(
-                (np.ones(len(free)), (free, np.arange(len(free)))), shape=(self.n_dof, len(free))
-            )
-            self.TT = self.T.T.tocsr()
-            self.unknowns = free
-            self.P = c.penalty_matrix(self.n_dof, scale)
+        self.T, self.unknowns, exact = c.reduction()
+        self.TT = self.T.T.tocsr()
+        self.P = None if exact else c.penalty_matrix(self.n_dof, diagonal)
         self.springs = c.spring_matrix() if c.springs else None
         self.near_null = rigid_body_modes(mesh.nodes)[self.unknowns]
 
@@ -341,8 +338,8 @@ class _Space:
         return (self.TT @ self.full(K) @ self.T).tocsr()
 
     def solver(self, A: sp.csr_matrix):
-        """Solve A x = b for the reduced tangent: p-multigrid CG for large exact systems,
-        a factorization otherwise. A singular / indefinite tangent means the structure
+        """Solve A x = b for the reduced tangent: a factorization, or p-multigrid CG for
+        exact systems too large for one (assembly.direct_preferred). A singular / indefinite tangent means the structure
         can no longer carry an increase of the load. The tangent repeats exactly while
         nothing yields and no contact changes (small strain): then the last
         factorization is used again."""
@@ -362,7 +359,7 @@ class _Space:
 
     def _new_solver(self, A: sp.csr_matrix):
         # penalty contact or bolt springs: multigrid does not converge with them
-        direct = self.contacts is not None or self.bolts is not None
+        direct = self.contacts is not None or self.bolts is not None or direct_preferred(A.shape[0])
         if self.exact and not direct and A.shape[0] >= ITERATIVE_MIN_DOF:
             from kstruct.fem.static import _coarse_dofs
 
@@ -421,8 +418,8 @@ class _Contacts:
         f = np.zeros(self.n_dof)
         for cs in self.sets:
             act = cs.active
-            g = cs.gap(u)[act]
-            np.add.at(f, cs.dofs[act].ravel(), (self.alpha * cs.coefs[act] * g[:, None]).ravel())
+            pull = self.alpha * cs.share[act] * cs.gap(u)[act]
+            np.add.at(f, cs.dofs[act].ravel(), (cs.coefs[act] * pull[:, None]).ravel())
         return f
 
     def update(self, u: np.ndarray) -> bool:
@@ -502,10 +499,12 @@ def solve_nonlinear(
         build_bolts,
         evaluate,
     )
-    from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact
+    from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact, soften
     from kstruct.fem.static import (
+        NO_EXPANSION,
         StaticResult,
         _load_vector,
+        _thermal_load,
         temperature_change,
     )
     from kstruct.fem.thermal import has_thermal_loads, solve_thermal
@@ -566,13 +565,18 @@ def solve_nonlinear(
     connectors = build_bolts(project, mesh)
     K_bolts = bolt_stiffness_and_preload(connectors, n_dof)[0] if connectors else None
     contact_links = [x for x in project.connections if x.kind == ConnectionKind.CONTACT]
-    contact_sets = [build_contact(mesh, x) for x in contact_links]
+    contact_sets = [build_contact(mesh, x, project) for x in contact_links]
     contact_sets += [cs for _, cs in supports]
+    soften(contact_sets, mesh, materials)
     contacts = (
         _Contacts(contact_sets, CONTACT_PENALTY_FACTOR * scale, n_dof) if contact_sets else None
     )
-    stab = stabilizer_springs(project, mesh, K0, c.wall_dofs) if contacts is not None else None
-    space = _Space(c, mesh, scale, K_bolts, contacts, stab)
+    stab = (
+        stabilizer_springs(project, mesh, materials, K0, c.wall_dofs)
+        if contacts is not None
+        else None
+    )
+    space = _Space(c, mesh, K0.diagonal(), K_bolts, contacts, stab)
     preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
     if preload.any():
         joined = {
@@ -585,6 +589,9 @@ def solve_nonlinear(
     if not np.any(f_mech) and not np.any(space.u_set) and dT is None and not preload.any():
         raise SolverError(tr("하중이 없습니다. 힘, 압력, 중력 또는 온도 하중을 추가하세요."))
     size = float(np.ptp(mesh.nodes, axis=0).max())
+    # past this the part is running away (collapse): half its size beyond what the fixtures
+    # themselves move it, with large deformations (a strip curling up) twice its size
+    runaway = (2.0 if large else 0.5) * size + float(np.abs(space.u_set).max())
     max_newton = MAX_NEWTON + (CONTACT_EXTRA_ITERATIONS if contacts is not None else 0)
 
     # thermal strain also ramps with λ: it is part of the load
@@ -592,6 +599,15 @@ def solve_nonlinear(
         for g in range(4):
             if el.thermal[g] is not None:
                 el.thermal[g] = base_thermal[g] * lam
+
+    # size of the forces a held part's thermal strain exerts (on the supports as well: in a
+    # part clamped all round nothing else is left to measure the balance against)
+    thermal_push = 0.0
+    if dT is not None:
+        thermal_push = float(np.linalg.norm(_thermal_load(mesh, materials, dT)))
+        if not thermal_push and not np.any(f_mech) and not np.any(space.u_set):
+            if not preload.any() and np.any(dT):
+                raise SolverError(tr(NO_EXPANSION))
 
     base_thermal = [t.copy() if t is not None else None for t in el.thermal]
 
@@ -612,12 +628,18 @@ def solve_nonlinear(
         du_set[moved] = (path.moved(target) - path.moved(lam_start)) * space.u_set[moved]
         thermal_scale(path.heat(target))
         A = space.tangent(K)
-        # linearised residual at the end of the increment (thermal strain enters through
-        # the internal forces of the next evaluation, not the predictor)
+        if dT is not None:  # the thermal strain of the increment pushes too
+            f_int, _, _, _ = _evaluate(el, mesh, u_start, committed, large, False)
+        # linearised residual at the end of the increment
         Kfull = space.full(K)
         r_pred = space.TT @ (space.internal(f_int, u_start) + Kfull @ du_set - f_ext)
         u = u_start + du_set + space.T @ space.solver(A)(-r_pred)
-        reference = max(np.linalg.norm(space.TT @ f_ext), np.linalg.norm(r_pred), 1e-30)
+        reference = max(
+            np.linalg.norm(space.TT @ f_ext),
+            np.linalg.norm(r_pred),
+            abs(path.heat(target)) * thermal_push,
+            1e-30,
+        )
         previous = np.inf
         accel, passes, first = Anderson(STAB_DEPTH), 0, None
         for _ in range(max_newton + STAB_PASSES):
@@ -664,7 +686,7 @@ def solve_nonlinear(
                 step_du = 0.5 * step_du
             u = trial_u
             counts["iterations"] += 1
-            if np.abs(u).max() > 0.5 * size:
+            if np.abs(u).max() > runaway:
                 raise NotCarried("runaway displacement")
         raise NotCarried("no convergence")
 
@@ -761,10 +783,18 @@ def solve_nonlinear(
         loading, u, state, stress_points, 0.3 if preload.any() else 0.1, 0.85
     )
     if counts["increments"] == before:
+        if not limit_reason:
+            raise SolverError("unstable")
+        if _held(space, K0, loading.force(1.0), size):
+            raise SolverError(
+                tr(
+                    "하중이 너무 큽니다. 적용한 하중의 {pct:g} %도 버티지 못하고 무너집니다. "
+                    "하중의 크기와 단위, 재료와 치수를 확인하세요.",
+                    pct=100 * MIN_STEP * 2,
+                )
+            )
         raise SolverError(
             tr("처음 하중 단계부터 풀리지 않습니다. 부품이 충분히 고정되었는지 확인하세요.")
-            if limit_reason
-            else "unstable"
         )
 
     if any((cs.gap(u) < -cs.tol).any() for cs in idle_planes):
@@ -784,9 +814,10 @@ def solve_nonlinear(
     peeq = np.maximum(_nodal(mesh, state[1][:, :, None])[:, 0], 0.0)
     f_int, _, _, _ = _evaluate(el, mesh, u, state, large, False)
     # equilibrium residual without the penalty springs: at the fixed DOFs it is the support
-    # force; on the free DOFs it is what the constraint equations carry
+    # force (and what a tie ending there carries); on the free DOFs, what the constraint
+    # equations carry
     residual = space.internal(f_int, u, penalty=False) - loading.force(lam)
-    reactions = _reactions(c, space, residual, u)
+    support, reactions, _ = c.support_forces(residual, u)
     floor_state = floor_reaction = None
     walls = getattr(project, "walls", [])
     wall_states: list = [None] * len(walls)
@@ -798,13 +829,13 @@ def solve_nonlinear(
         # pressing: minus the closed pairs' spring forces along the normal (they are part
         # of the internal forces, so the residual there is ~0); sideways: the residual at
         # the held DOFs
-        spring = contacts.alpha * cs.gap(u)[cs.active]
+        spring = contacts.alpha * (cs.share * cs.gap(u))[cs.active]
         force = np.zeros(3)
         force[plane.axis] = -plane.sign * float(spring.sum())
         rows = cs.dofs[:, list(plane.tangents)].ravel()
         rows = rows[c.fixed[rows] & ~held_by_fixtures[rows]]
         held_by_fixtures[rows] = True  # a DOF two planes hold counts toward the first
-        np.add.at(force, rows % 3, residual[rows])
+        np.add.at(force, rows % 3, support[rows])
         plane_state = (st[0], first, 0)
         if plane.wall is None:
             floor_state, floor_reaction = plane_state, force
@@ -812,19 +843,35 @@ def solve_nonlinear(
             wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
     for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
         force = np.zeros(3)
-        np.add.at(force, dofs % 3, residual[dofs])
+        np.add.at(force, dofs % 3, support[dofs])
         wall_reactions[i] = force
 
-    permanent = None
+    permanent, unloaded = None, True
     if plastic and state[1].max() > 0 and lam >= 1.0 - 1e-9:
         report(0.94, tr("하중을 뺀 뒤 남는 변형 계산 중"))
+        moved_dofs = np.flatnonzero(space.u_set)
+        if len(moved_dofs):
+            # an imposed movement is let go of, not driven back to zero (which would bend
+            # the part the other way): its DOFs are set free under the force that holds
+            # them there, and that force is taken away with the other loads
+            c = replace(c, fixed=c.fixed.copy(), values=None)
+            c.fixed[moved_dofs] = False
+            space = _Space(c, mesh, K0.diagonal(), K_bolts, contacts, stab)
+            pushed = f_base + f_mech
+            pushed[moved_dofs] += support[moved_dofs]
+            loading = _Path(f_base, pushed, 0.0, 0.0, 0.0, 1.0)
         try:
             for start, target in ((1.0, 0.5), (0.5, 0.0)):
+                if contacts is not None:
+                    contacts.new_increment()
                 u, state, _ = increment(target, u, state, start, loading)
+            if np.abs(u).max() > max(size, runaway):
+                raise NotCarried("runaway displacement")
             # with bolts: what remains of the working load, the bolts still tight
             permanent = (u - (u_tight if u_tight is not None else 0.0)).reshape(-1, 3)
-        except NotCarried:
+        except (NotCarried, SolverError):  # nothing else holds the part, for example
             log.info("nonlinear: unloading did not converge; no permanent deformation")
+            unloaded = False
     thermal_scale(lam)  # leave the element data as loaded
 
     info = NonlinearInfo(
@@ -833,6 +880,7 @@ def solve_nonlinear(
         load_factor=lam,
         plastic_strain=peeq,
         permanent=permanent,
+        unloaded=unloaded,
         increments=counts["increments"],
         iterations=counts["iterations"],
         limit_reason=limit_reason,
@@ -888,51 +936,18 @@ def _cauchy(S_points: np.ndarray, el: _Elements, mesh: FEMesh, u: np.ndarray) ->
     return out
 
 
-# Gauss point values -> a linear field per element: values at the corners are A⁻¹ g with
-# A[g, c] the barycentric coordinate of Gauss point g for corner c
-_GP_BARY = np.column_stack(
-    [1 - tet10.GAUSS_POINTS.sum(axis=1), tet10.GAUSS_POINTS[:, 0], tet10.GAUSS_POINTS[:, 1],
-     tet10.GAUSS_POINTS[:, 2]]
-)  # fmt: skip
-_TO_CORNERS = np.linalg.inv(_GP_BARY)
+def _held(space: _Space, K: sp.csr_matrix, f: np.ndarray, size: float) -> bool:
+    """True when the elastic structure can carry f at all (its supports hold it)."""
+    b = space.TT @ f
+    try:
+        A = space.tangent(K)
+        x = make_solver(A, space.near_null)(b)
+    except SolverError:
+        return False
+    fits = np.linalg.norm(A @ x - b) <= 1e-6 * np.linalg.norm(b)
+    return bool(fits and np.abs(x).max() < 1e4 * size)
 
 
 def _nodal(mesh: FEMesh, values: np.ndarray) -> np.ndarray:
-    """(E, 4, k) Gauss point values -> (N, k) nodal averages (linear extrapolation within
-    each element, mid-side nodes halfway between their corners)."""
-    corners = np.einsum("cg,egk->eck", _TO_CORNERS, values)
-    nodal = np.concatenate(
-        [
-            corners,
-            0.5
-            * (corners[:, [i for i, _ in tet10.EDGES]] + corners[:, [j for _, j in tet10.EDGES]]),
-        ],
-        axis=1,
-    )  # (E, 10, k)
-    k = values.shape[2]
-    n_entries = mesh.tets.size
-    scatter = sp.csr_matrix(
-        (np.ones(n_entries), (mesh.tets.ravel(), np.arange(n_entries))),
-        shape=(mesh.n_nodes, n_entries),
-    )
-    count = np.asarray(scatter.sum(axis=1)).ravel()
-    return (scatter @ nodal.reshape(-1, k)) / np.maximum(count, 1)[:, None]
-
-
-def _reactions(c: Constraints, space: _Space, residual: np.ndarray, u: np.ndarray):
-    """Per fixture (3,) support force from the equilibrium residual."""
-    multipliers = c.multiplier_forces(residual) if space.exact else None
-    out = []
-    spring_force = {i: -(Ks @ u) for i, Ks in c.springs}
-    for i, (dofs, equations) in enumerate(zip(c.fixture_dofs, c.fixture_equations, strict=True)):
-        r = np.zeros(3)
-        np.add.at(r, dofs % 3, residual[dofs])
-        if i in spring_force:
-            r += spring_force[i].reshape(-1, 3).sum(axis=0)
-        elif len(equations):
-            if multipliers is not None:
-                r += multipliers[equations.start : equations.stop].sum(axis=0)
-            else:
-                r += c.penalty_forces(u, equations, space.scale)
-        out.append(r)
-    return out
+    """(E, 4, k) Gauss point values -> (N, k) nodal averages."""
+    return nodal_average(mesh, tet10.to_nodes(values))

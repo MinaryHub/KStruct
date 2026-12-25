@@ -11,22 +11,23 @@ from dataclasses import dataclass
 
 import numpy as np
 import scipy.sparse as sp
-import scipy.sparse.linalg as spla
 
 from kstruct.fem import tet10
 from kstruct.fem.assembly import (
-    CHUNK,
     SolverError,
+    chunks,
     d_matrices,
+    definite_solver,
     element_dofs,
-    inverse_operator,
+    make_solver,
+    node_pattern,
     part_property,
     rigid_body_modes,
-    stiffness_matrix,
 )
-from kstruct.fem.bolts import bolt_stiffness_and_preload, build_bolts
 from kstruct.fem.constraints import build_constraints
+from kstruct.fem.eigen import NoConvergence, largest_eigenpairs
 from kstruct.fem.mesh import FEMesh
+from kstruct.fem.modal import constrained_stiffness
 from kstruct.fem.static import THERMAL_STRAIN, StaticResult, solve_static, temperature_change
 from kstruct.i18n import N_, tr
 from kstruct.model import Material, Project
@@ -36,6 +37,20 @@ NO_COMPRESSION = N_(
     "이 하중으로는 좌굴이 생기지 않습니다(누르는 힘이 없음). "
     "좌굴은 압축을 받는 가늘거나 얇은 부품에서 확인하세요."
 )
+NOT_BELOW = N_(
+    "하중을 {n:,.0f}배로 키워도 좌굴이 생기지 않습니다. 좌굴은 압축을 받는 가늘거나 얇은 "
+    "부품에서 확인하세요."
+)
+NOT_FOUND = N_(
+    "좌굴 하중을 찾지 못했습니다. 하중이 부품을 주로 당기고 있어 누르는 쪽의 좌굴이 훨씬 큰 "
+    "하중에서만 생기는 모델일 수 있습니다. 누르는 하중만 남긴 하중 케이스로 다시 확인하세요."
+)
+HIGHEST = 1000.0  # load factor beyond which buckling is not looked for
+STEP, STEPS = 4.0, 12  # going down from there
+# modes whose load factor is this many times beyond that of the reversed load are no
+# buckling under the load at all (a bar in tension has some of them: the sideways squeeze
+# at its clamped end), and there is no end of them to look for
+IRRELEVANT = 1e-4
 
 
 @dataclass
@@ -47,11 +62,11 @@ class BucklingResult:
 
 
 def _geometric_stiffness(mesh: FEMesh, materials: dict[int, Material], u, dT) -> sp.csr_matrix:
-    n = mesh.n_nodes * 3
+    """(N, N) initial-stress stiffness ∫∇N_a·σ·∇N_b dV; it acts alike on x, y and z."""
     alpha = part_property(mesh, materials, "thermal_expansion")
-    total = sp.csr_matrix((n, n))
-    for start in range(0, len(mesh.tets), CHUNK):
-        sl = slice(start, start + CHUNK)
+    pattern = node_pattern(mesh)
+    values = np.zeros(len(pattern.indices))
+    for sl in chunks(len(mesh.tets)):
         tets = mesh.tets[sl]
         X = mesh.nodes[tets]
         ue = u[element_dofs(tets)]
@@ -59,25 +74,32 @@ def _geometric_stiffness(mesh: FEMesh, materials: dict[int, Material], u, dT) ->
         G = np.zeros((len(tets), 10, 10))
         for p, w in zip(tet10.GAUSS_POINTS, tet10.GAUSS_WEIGHTS, strict=True):
             dNdx, det = tet10.gradients(X, p)
-            eps = np.einsum("eij,ej->ei", tet10.strain_matrix(dNdx), ue)
+            eps = (tet10.strain_matrix(dNdx) @ ue[:, :, None])[:, :, 0]
             if dT is not None:
                 dT_gp = dT[tets] @ tet10.shape_functions(p)
                 eps = eps - np.outer(alpha[sl] * dT_gp, THERMAL_STRAIN)
-            s = np.einsum("eij,ej->ei", D, eps)
-            S = np.empty((len(tets), 3, 3))
-            S[:, 0, 0], S[:, 1, 1], S[:, 2, 2] = s[:, 0], s[:, 1], s[:, 2]
-            S[:, 0, 1] = S[:, 1, 0] = s[:, 3]
-            S[:, 1, 2] = S[:, 2, 1] = s[:, 4]
-            S[:, 0, 2] = S[:, 2, 0] = s[:, 5]
-            G += np.einsum("eai,eij,ebj,e->eab", dNdx, S, dNdx, det * w)
-        Kg = np.zeros((len(tets), 30, 30))
-        for k in range(3):
-            Kg[:, k::3, k::3] = G
-        dofs = element_dofs(tets)
-        rows = np.repeat(dofs, 30, axis=1).ravel()
-        cols = np.tile(dofs, (1, 30)).ravel()
-        total = total + sp.csr_matrix((Kg.ravel(), (rows, cols)), shape=(n, n))
-    return total
+            s = (D @ eps[:, :, None])[:, :, 0]
+            S = s[:, [0, 3, 5, 3, 1, 4, 5, 4, 2]].reshape(-1, 3, 3)
+            G += (dNdx @ S @ dNdx.transpose(0, 2, 1)) * (det * w)[:, None, None]
+        pattern.add(values, sl, G)
+    return pattern.scalar(values)
+
+
+def _just_below(K: sp.csr_matrix, Kg: sp.csr_matrix):
+    """(λ₀, solver of K + λ₀ K_G) with λ₀ below the lowest buckling factor by at most
+    a factor STEP: K + λ K_G stays positive definite exactly up to that factor, so a
+    factorization tells. In the pencil −K_G φ = θ (K + λ₀ K_G) φ, θ = 1/(λ − λ₀), the wanted
+    modes then stand out and those of the reversed load do not. Raises when nothing buckles
+    up to HIGHEST."""
+    factor = HIGHEST
+    if definite_solver((K + factor * Kg).tocsr()) is not None:
+        raise SolverError(tr(NOT_BELOW, n=HIGHEST))
+    for _ in range(STEPS):
+        factor /= STEP
+        solve = definite_solver((K + factor * Kg).tocsr())
+        if solve is not None:
+            return factor, solve
+    raise SolverError(tr(NOT_FOUND))
 
 
 def solve_buckling(
@@ -101,48 +123,38 @@ def solve_buckling(
     dT = temperature_change(project, mesh, thermal)
     Kg = _geometric_stiffness(mesh, materials, u, dT)
     c = build_constraints(project, mesh)
-    K = stiffness_matrix(mesh, materials)
-    K = K + c.penalty_matrix(n_dof, K.diagonal().max()) + c.spring_matrix()
-    K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
-    free = np.flatnonzero(~c.fixed)
-    # CSR: ARPACK's buckling mode multiplies by K a few hundred times (CSC was slower)
-    Kf, Kgf = K[free][:, free].tocsr(), Kg[free][:, free].tocsr()
+    _, T, unknowns, Kf = constrained_stiffness(project, mesh, materials, c)
+    TT = T.T.tocsr()
+    solve = make_solver(Kf, rigid_body_modes(mesh.nodes)[unknowns])
 
     report(0.6, tr("좌굴 하중 계산 중"))
-    # K φ = λ (-Kg) φ with K positive definite and Kg indefinite: ARPACK "buckling" mode.
-    # Eigenvalues closest to the shift come first; negative ones (load reversal) are
-    # dropped. Ask for a few extra first and for many more only if the negative ones took
-    # too many places: every requested pair costs ~10 back-substitutions (2n+4 always
-    # was 150 of them, 14 s on a 94k-DOF bracket).
-    sigma = 1e-3
-    # buckling mode inverts K - σ(-Kg); with σ this small it stays positive definite
-    OPinv = inverse_operator(Kf + sigma * Kgf, rigid_body_modes(mesh.nodes)[free])
-    lam = phi = None
-    for k in dict.fromkeys((min(n_modes + 3, len(free) - 2), min(2 * n_modes + 4, len(free) - 2))):
+
+    # -K_G φ = θ K φ with K positive definite: the largest θ = 1/λ > 0 are the lowest
+    # buckling loads, the negative ones belong to the reversed load
+    def multiply(x: np.ndarray) -> np.ndarray:
+        full = T @ x
+        return -(TT @ (Kg @ full.reshape(mesh.n_nodes, -1)).reshape(n_dof, -1))
+
+    shift = 0.0
+    try:
+        theta, phi = largest_eigenpairs(solve, multiply, len(unknowns), n_modes, floor=IRRELEVANT)
+    except NoConvergence as e:
+        theta, phi = e.theta, e.x
+    if not len(theta):
+        # nothing yet proves nothing: where the reversed load buckles something far more
+        # easily (a thin strip in tension next to a column) those modes hide the others
+        Kg3 = (TT @ sp.kron(Kg, sp.identity(3), format="csr") @ T).tocsr()
+        shift, solve = _just_below(Kf, Kg3)
         try:
-            lam, phi = spla.eigsh(
-                Kf, k=k, M=-Kgf, sigma=sigma, mode="buckling", which="LM", maxiter=300,
-                OPinv=OPinv,
-            )  # fmt: skip
-        except spla.ArpackNoConvergence as e:
-            # no buckling mode anywhere near practical load levels (only tiny local
-            # compression)
-            lam, phi = e.eigenvalues, e.eigenvectors
-            if len(lam) == 0:
-                raise SolverError(tr(NO_COMPRESSION)) from e
-        except RuntimeError as e:
-            raise SolverError("not converged") from e
-        if np.count_nonzero(lam > 1e-9) >= n_modes:
-            break
-    positive = lam > 1e-9
-    if not positive.any():
-        raise SolverError(tr(NO_COMPRESSION))
-    lam, phi = lam[positive], phi[:, positive]
-    order = np.argsort(lam)[:n_modes]
-    factors = lam[order]
-    shapes = np.zeros((len(factors), n_dof))
-    shapes[:, free] = phi[:, order].T
-    shapes = shapes.reshape(len(factors), -1, 3)
+            theta, phi = largest_eigenpairs(
+                solve, multiply, len(unknowns), n_modes, floor=IRRELEVANT
+            )
+        except NoConvergence as e:
+            theta, phi = e.theta, e.x
+        if not len(theta):
+            raise SolverError(tr(NOT_FOUND))
+    factors = shift + 1.0 / theta  # ascending
+    shapes = (T @ phi).T.reshape(len(factors), -1, 3)
     peak = np.linalg.norm(shapes, axis=2).max(axis=1)
     shapes /= np.where(peak > 0, peak, 1.0)[:, None, None]
     report(1.0, tr("완료"))

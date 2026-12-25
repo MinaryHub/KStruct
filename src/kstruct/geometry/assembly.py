@@ -19,9 +19,17 @@ from OCP.gp import gp_Trsf
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Shape
 
-from kstruct.geometry.face_info import faces_centroid, outward_normal
-from kstruct.geometry.tessellate import faces_of, tessellate
-from kstruct.model import IDENTITY_PLACEMENT, FaceRef, Floor, Part, Project, Wall
+from kstruct.geometry.face_info import common_axis, faces_centroid, outward_normal
+from kstruct.geometry.tessellate import faces_of
+from kstruct.model import (
+    IDENTITY_PLACEMENT,
+    FaceRef,
+    Floor,
+    LoadKind,
+    Part,
+    Project,
+    Wall,
+)
 
 # --- placement matrices ------------------------------------------------------------------
 
@@ -103,6 +111,39 @@ def set_placement(part: Part, placement: tuple[float, ...]) -> None:
 def move_part(part: Part, m: np.ndarray) -> None:
     """Apply the rigid movement m (4x4, world coordinates) to a part."""
     set_placement(part, placement_of(m @ matrix(part.placement)))
+
+
+def move_conditions(project: Project, part_id: int, m: np.ndarray) -> None:
+    """Take the points and axes stored with loads along when `part_id` has been moved by m
+    (call it after moving the part). Faces are referred to by number and follow by
+    themselves, but the axis of a torque or of a spinning rotor and the point where a
+    remote force acts are coordinates: left behind, a 50 N·m torque on a shaft dragged
+    200 mm away also pushed it sideways with hundreds of newtons.
+
+    Directions chosen in global axes (forces, a torque about X) stay as they are; an axis
+    taken from a cylinder turns with it."""
+
+    def moved(point):
+        return tuple(float(c) for c in m[:3, :3] @ np.asarray(point, dtype=float) + m[:3, 3])
+
+    alone = [p.id for p in project.parts] == [part_id]
+    for case in project.cases:
+        for load in case.loads:
+            if load.point is None:
+                continue
+            on_part = bool(load.faces) and all(r.part_id == part_id for r in load.faces)
+            if load.kind == LoadKind.REMOTE and on_part:
+                load.point = moved(load.point)
+            elif load.kind == LoadKind.TORQUE and on_part:
+                load.point = moved(load.point)
+                turned = m[:3, :3] @ np.asarray(load.vector, dtype=float)
+                faces = faces_of(project.part(part_id).shape)
+                axis = common_axis([faces[r.face_index] for r in load.faces])
+                if axis is not None and abs(axis[1] @ turned) > 0.999 * np.linalg.norm(turned):
+                    load.vector = tuple(float(c) for c in turned)
+            elif load.kind == LoadKind.CENTRIFUGAL and alone:
+                load.point = moved(load.point)
+                load.vector = tuple(float(c) for c in m[:3, :3] @ np.asarray(load.vector))
 
 
 # --- extent ----------------------------------------------------------------------------
@@ -227,79 +268,33 @@ def mate(project: Project, moving: FaceRef, target: FaceRef) -> np.ndarray:
 # --- dropping --------------------------------------------------------------------------
 
 
-def _surface_triangles(shape: TopoDS_Shape) -> tuple[np.ndarray, np.ndarray]:
-    mesh = tessellate(shape, 2e-3)
-    if mesh.n_cells == 0:
-        return np.zeros((0, 3)), np.zeros((0, 3, 3))
-    points = np.asarray(mesh.points, dtype=float)
-    return points, points[mesh.faces.reshape(-1, 4)[:, 1:]]
-
-
-def _height_gaps(points: np.ndarray, triangles: np.ndarray, down: bool, tol: float) -> float:
-    """Smallest vertical distance from the points to triangles below them (down=True) or
-    above them (down=False); inf when no triangle lies under / over any point."""
-    if len(points) == 0 or len(triangles) == 0:
-        return np.inf
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    tri_lo = triangles[:, :, :2].min(axis=1) - tol
-    tri_hi = triangles[:, :, :2].max(axis=1) + tol
-    det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
-    flat = np.abs(det) > 1e-14  # triangles standing upright have no height to land on
-    a, b, c, det = a[flat], b[flat], c[flat], det[flat]
-    tri_lo, tri_hi = tri_lo[flat], tri_hi[flat]
-    best = np.inf
-    chunk = max(1, 2_000_000 // max(len(a), 1))
-    for start in range(0, len(points), chunk):
-        p = points[start : start + chunk, None, :]  # (R, 1, 3)
-        inside_box = np.all((p[:, :, :2] >= tri_lo) & (p[:, :, :2] <= tri_hi), axis=2)
-        if not inside_box.any():
-            continue
-        r, t = np.nonzero(inside_box)
-        q = points[start + r]
-        A, B, C, D = a[t], b[t], c[t], det[t]
-        l1 = (
-            (q[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1])
-        ) / D
-        l2 = (
-            (B[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1]) - (q[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-        ) / D
-        e = 1e-9
-        hit = (l1 >= -e) & (l2 >= -e) & (l1 + l2 <= 1 + e)
-        if not hit.any():
-            continue
-        z = A[:, 2] + l1 * (B[:, 2] - A[:, 2]) + l2 * (C[:, 2] - A[:, 2])
-        gap = (q[:, 2] - z) if down else (z - q[:, 2])
-        gap = gap[hit & ((q[:, 2] - z if down else z - q[:, 2]) >= -tol)]
-        if len(gap):
-            best = min(best, float(gap.min()))
-    return best
-
-
 def drop_distance(project: Project, part_id: int) -> float | None:
     """How far the part can move straight down (−Z) before it rests on another visible
     part or on the floor; None when nothing is under it."""
+    from kstruct.geometry import collide  # uses this module
+
     part = project.part(part_id)
-    points, triangles = _surface_triangles(part.shape)
     lo, hi = bounds([part.shape])
     tol = 1e-6 * max(1.0, float(np.max(hi - lo)))
+    others = [
+        o
+        for o in project.parts
+        if o.id != part_id
+        and o.visible
+        and np.all(bounds([o.shape])[0][:2] <= hi[:2] + tol)
+        and np.all(bounds([o.shape])[1][:2] >= lo[:2] - tol)
+    ]
     best = np.inf
     if project.floor is not None:
         best = max(float(lo[2]) - project.floor.height, 0.0)
-    for other in project.parts:
-        if other.id == part_id or not other.visible:
-            continue
-        olo, ohi = bounds([other.shape])
-        if np.any(olo[:2] > hi[:2] + tol) or np.any(ohi[:2] < lo[:2] - tol) or olo[2] > hi[2]:
-            continue  # not under this part at all
-        o_points, o_triangles = _surface_triangles(other.shape)
-        best = min(
-            best,
-            _height_gaps(points, o_triangles, True, tol),  # our corners onto their faces
-            _height_gaps(o_points, triangles, False, tol),  # their corners into our faces
-        )
-    if not np.isfinite(best):
-        return None
-    return max(best, 0.0)
+    if others:
+        down = np.array([0.0, 0.0, -1.0])
+        far = float(hi[2]) - min(float(bounds([o.shape])[0][2]) for o in others) + 1.0
+        moving = collide.body(part.shape)
+        gap = collide.travel(moving, [collide.body(o.shape) for o in others], down, far, tol)
+        if gap < far:
+            best = min(best, gap)
+    return float(max(best, 0.0)) if np.isfinite(best) else None
 
 
 # --- bolt holes that line up -----------------------------------------------------------
@@ -314,7 +309,8 @@ class HolePair:
 
 def _holes(project: Project, part: Part):
     """(face index, axis point, unit direction, radius, axial extent) of each hole face
-    (concave cylinder) of a part; faces of one hole split in halves give one entry."""
+    (concave cylinder) of a part; faces of one hole split in halves give one entry, the
+    holes through the two ears of a clevis one each."""
     out = []
     for i, face in enumerate(faces_of(part.shape)):
         surf = BRepAdaptor_Surface(face)
@@ -327,13 +323,15 @@ def _holes(project: Project, part: Part):
         d /= np.linalg.norm(d)
         if not _concave(face, point, d):  # a pin or boss, not a hole
             continue
-        s = _extent(face, point, d)
-        out.append((i, point, d, cyl.Radius(), (float(s.min()), float(s.max()))))
+        # the second parameter of a cylinder is the length along its axis (a bounding box
+        # is much longer than the hole when the hole is not square to the axes)
+        out.append((i, point, d, cyl.Radius(), (surf.FirstVParameter(), surf.LastVParameter())))
     merged = []
     for h in out:
         if any(
             abs(h[3] - m[3]) < 1e-6 * max(1.0, h[3])
             and _coaxial(h[1], h[2], m[1], m[2], 1e-4 * max(1.0, h[3]))
+            and _apart(_along(h, m), m[4]) < -1e-6 * max(1.0, h[3])
             for m in merged
         ):
             continue
@@ -341,13 +339,15 @@ def _holes(project: Project, part: Part):
     return merged
 
 
-def _extent(face, point: np.ndarray, d: np.ndarray) -> np.ndarray:
-    """Positions along the axis (point, d) of the corners of the face's bounding box."""
-    lo, hi = bounds([face])
-    corners = np.array(
-        [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
-    )
-    return (corners - point) @ d
+def _along(hole, other) -> tuple[float, float]:
+    """The axial extent of `hole` measured on the axis of `other` (both from `_holes`)."""
+    ends = [(hole[1] + v * hole[2] - other[1]) @ other[2] for v in hole[4]]
+    return float(min(ends)), float(max(ends))
+
+
+def _apart(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Gap between two intervals (negative: the length they share)."""
+    return max(a[0], b[0]) - min(a[1], b[1])
 
 
 def _concave(face, point: np.ndarray, d: np.ndarray) -> bool:
@@ -384,13 +384,14 @@ def aligned_holes(project: Project) -> list[HolePair]:
     pairs = []
     for i, pa in enumerate(parts):
         for pb in parts[i + 1 :]:
-            for fa, a_pt, a_d, a_r, a_ext in holes[pa.id]:
-                for fb, b_pt, b_d, b_r, _ in holes[pb.id]:
+            for a in holes[pa.id]:
+                fa, a_pt, a_d, a_r, a_ext = a
+                for b in holes[pb.id]:
+                    fb, b_pt, b_d, b_r, _ = b
                     if not _coaxial(a_pt, a_d, b_pt, b_d, max(tol, 0.05 * min(a_r, b_r))):
                         continue
                     # extents along a's axis must touch or overlap
-                    s = _extent(faces_of(pb.shape)[fb], a_pt, a_d)
-                    if s.min() > a_ext[1] + 10 * tol or s.max() < a_ext[0] - 10 * tol:
+                    if _apart(_along(b, a), a_ext) > 10 * tol:
                         continue
                     ra, rb = FaceRef(pa.id, fa), FaceRef(pb.id, fb)
                     if frozenset((ra, rb)) in bolted or ra in bolted_faces or rb in bolted_faces:

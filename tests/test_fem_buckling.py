@@ -41,3 +41,31 @@ def test_tension_does_not_buckle():
     project = _column(force=+1000.0)
     with pytest.raises(SolverError):
         solve_buckling(project, generate_mesh(project, "coarse"), {0: STEEL}, n_modes=2)
+
+
+def test_a_column_is_found_next_to_a_strip_that_would_buckle_the_other_way():
+    """A thin strip under tension buckles at 0.17 times the reversed load, 700 times
+    easier than the column beside it does at 120: the search used to end before it saw the
+    column and said that nothing is compressed."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+
+    P, H, a = 1000.0, 60.0, 10.0
+    strip = BRepAlgoAPI_Fuse(_box(0, 0, 0, 40, 20, 10), _box(10, 9, 10, 20, 2, 200)).Shape()
+    column = _box(60, 0, 0, a, a, H)
+    project = Project(parts=[Part(0, "strip", strip), Part(1, "column", column)])
+
+    def on(part, point):
+        return [FaceRef(part, face_at(project.parts[part].shape, point))]
+
+    feet = on(0, (20, 0, 5)) + on(1, (65, 5, 0))
+    project.fixtures = [Fixture(FixtureKind.FIXED, feet)]
+    project.loads = [
+        Load(LoadKind.FORCE, on(0, (20, 10, 210)), vector=(0, 0, P)),
+        Load(LoadKind.FORCE, on(1, (65, 5, H)), vector=(0, 0, -P)),
+    ]
+    r = solve_buckling(project, generate_mesh(project, "coarse"), {0: STEEL, 1: STEEL}, 2)
+    p_cr = np.pi**2 * 210_000 * (a**4 / 12) / (4 * H**2)
+    assert r.factors == pytest.approx([p_cr / P] * 2, rel=0.03)
+    # it is the column that moves
+    moving = np.linalg.norm(r.shapes[0], axis=1) > 0.5
+    assert np.all(r.mesh.nodes[moving, 0] > 59.0)

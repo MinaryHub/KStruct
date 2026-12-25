@@ -215,3 +215,49 @@ def test_a_large_model_just_above_the_floor_solves_unless_it_reaches_it(monkeypa
         else:
             with pytest.raises(TooLarge):
                 solve(project, mesh, {0: STEEL})
+
+
+def test_a_pushed_block_loads_the_floor_with_its_friction_and_no_more():
+    """Pushed with 60 N against a soft spring the block slides: the floor holds mu W, the
+    spring the rest. The stabilising springs had been let go of but were still counted: the
+    floor's share came out short, or pointing the other way."""
+    project = Project(parts=[Part(0, "block", _box(0, 0, 0, 100, 100, 60))])
+    block = project.parts[0].shape
+    project.floor = Floor(0.0, 0.3)
+    side = [FaceRef(0, face_at(block, (100, 50, 30)))]
+    project.fixtures = [Fixture(FixtureKind.ELASTIC, side, stiffness=5.0)]
+    push = Load(LoadKind.FORCE, [FaceRef(0, face_at(block, (0, 50, 30)))], vector=(60.0, 0.0, 0.0))
+    project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY)), push]
+    _, r = _solve(project)
+    grip = 0.3 * STEEL.density * GRAVITY * 100 * 100 * 60
+    assert r.floor_reaction[0] == pytest.approx(-grip, rel=2e-3)
+    assert r.reactions[0][0] == pytest.approx(grip - 60.0, rel=2e-3)
+    balance = r.floor_reaction + r.reactions[0] + r.applied_load
+    assert np.abs(balance).max() < 2e-3 * grip
+
+
+@pytest.mark.parametrize("distance", [0.1, 10.0])
+def test_dragging_a_block_takes_its_friction(distance):
+    """Nodes on the edge the fixture drags along rub on the floor too."""
+    project = Project(parts=[Part(0, "block", _box(0, 0, 0, 100, 100, 60))])
+    project.floor = Floor(0.0, 0.3)
+    side = [FaceRef(0, face_at(project.parts[0].shape, (100, 50, 30)))]
+    project.fixtures = [Fixture(FixtureKind.DISPLACEMENT, side, displacement=(distance, 0.0, None))]
+    project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY))]
+    _, r = _solve(project)
+    grip = 0.3 * STEEL.density * GRAVITY * 100 * 100 * 60
+    assert r.reactions[0][0] == pytest.approx(grip, rel=2e-3)
+    assert r.floor_reaction[0] == pytest.approx(-grip, rel=2e-3)
+
+
+def test_vibration_notes_do_not_claim_a_resting_block_floats():
+    from kstruct.report.summary import summarize_modal
+
+    project = _column(friction=0.0)
+    mesh = generate_mesh(project, "coarse")
+    notes = summarize_modal(project, solve_modal(project, mesh, {0: STEEL})).notes
+    assert any("붙잡히지 않은 움직임 3개" in note for note in notes)
+    assert not any("공중에" in note for note in notes)
+    project.floor = None
+    notes = summarize_modal(project, solve_modal(project, mesh, {0: STEEL})).notes
+    assert any("공중에 떠 있는" in note for note in notes)

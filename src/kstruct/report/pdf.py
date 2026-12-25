@@ -17,6 +17,7 @@ from kstruct.fem.mesh import MESH_PRESETS
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import THERMAL_LOADS, LoadKind, Project, active_project
+from kstruct.paths import replacing
 from kstruct.report.describe import (
     describe_connection,
     describe_fixture,
@@ -141,7 +142,7 @@ def _page(
 # --- static ---------------------------------------------------------------------------
 
 
-def _cases_html(project: Project, overview, us: str) -> str:
+def _cases_html(project: Project, overview, us: str, envelope: bool) -> str:
     if overview is None or len(overview.names) < 2:
         return ""
     rows = []
@@ -159,7 +160,14 @@ def _cases_html(project: Project, overview, us: str) -> str:
         "<table width='100%' border='1' cellspacing='0' cellpadding='4'>"
         f"<tr style='background:#eef1f5;'><th>{tr('케이스')}</th><th>{tr('안전율')}</th>"
         f"<th>{tr('최대 변형')}</th><th>{tr('판정')}</th></tr>{''.join(rows)}</table>"
-        + tr("<p>아래 상세 결과는 '{case}' 케이스의 것입니다.</p>", case=current)
+        + (
+            tr(
+                "<p>아래 상세 결과는 모든 케이스의 포락입니다: 곳마다 가장 불리한 케이스의 응력과 "
+                "가장 큰 변형을 모은 것으로, 어느 한 순간의 상태가 아닙니다.</p>"
+            )
+            if envelope
+            else tr("<p>아래 상세 결과는 '{case}' 케이스의 것입니다.</p>", case=current)
+        )
     )
 
 
@@ -175,8 +183,12 @@ def _static_html(
     esc = html.escape
     rows = []
     for s in summary.parts:
-        crit = tr("폰 미세스 응력") if s.ductile else tr("최대 주응력")
-        cap = tr("항복강도") if s.ductile else tr("인장강도")
+        if s.ductile:
+            crit, cap = tr("폰 미세스 응력"), tr("항복강도")
+        elif s.crushing:
+            crit, cap = tr("압축 주응력"), tr("압축강도")
+        else:
+            crit, cap = tr("최대 주응력"), tr("인장강도")
         rows.append(
             f"<tr><td>{esc(tr_data(s.name))}</td><td>{esc(tr_data(s.material))}</td>"
             f"<td>{fmt(us, 'stress', s.max_stress, ',.1f')} ({crit})</td>"
@@ -207,7 +219,16 @@ def _static_html(
             )
 
     fixtures = _list(supports(project))
-    load_items = _list(describe_load(project, ld) for ld in project.loads)
+    envelope = result.cases is not None
+    if envelope:
+        load_items = "".join(
+            f"<li><b>{esc(tr_data(c.name))}</b><ul>"
+            + _list(describe_load(project, ld) for ld in c.loads)
+            + "</ul></li>"
+            for c in project.cases
+        )
+    else:
+        load_items = _list(describe_load(project, ld) for ld in project.loads)
     reaction_rows = [
         (describe_fixture(project, f), r)
         for f, r in zip(project.fixtures, summary.reactions, strict=True)
@@ -222,6 +243,13 @@ def _static_html(
         f"X {fmt(us, 'force', r[0], '+,.1f')}, Y {fmt(us, 'force', r[1], '+,.1f')}, "
         f"Z {fmt(us, 'force', r[2], '+,.1f')}"
         for name, r in reaction_rows
+    )
+    title = tr("<b>반력</b> (고정면이 부품을 받치는 힘)")
+    # an envelope has none of its own: the forces belong to single cases
+    reactions = (
+        f"<p>{tr('반력은 케이스마다 다릅니다. 케이스를 골라 보고서를 만들면 나옵니다.')}</p>"
+        if envelope
+        else f"<p>{title}</p><ul>{reactions}</ul>"
     )
     bolt_rows = "".join(
         f"<tr><td>{esc(tr_data(b.name))}</td><td>{b.size} {b.grade}</td>"
@@ -284,7 +312,7 @@ def _static_html(
     body = f"""
 {f"<p><b>{tr('개선 방법')}</b></p><ul>{advice}</ul>" if summary.advice else ""}
 {f"<p><b>{tr('참고')}</b></p><ul>{notes}</ul>" if notes else ""}
-{_cases_html(project, overview, us)}
+{_cases_html(project, overview, us, envelope)}
 {harmonic}
 <h2>{tr("1. 부품별 결과")}</h2>
 <table width="100%" border="1" cellspacing="0" cellpadding="4">
@@ -298,9 +326,9 @@ def _static_html(
 
 <h2>{tr("2. 해석 조건")}</h2>
 <p><b>{tr("고정")}</b></p><ul>{fixtures}</ul>
-<p><b>{tr("하중")}</b>{f" ({esc(tr_data(project.case.name))})" if len(project.cases) > 1 else ""}</p><ul>{load_items}</ul>
+<p><b>{tr("하중")}</b>{f" ({esc(tr_data(project.case.name))})" if len(project.cases) > 1 and not envelope else ""}</p><ul>{load_items}</ul>
 {_connections_html(project)}
-<p>{tr("<b>반력</b> (고정면이 부품을 받치는 힘)")}</p><ul>{reactions}</ul>
+{reactions}
 
 <h2>{tr("3. 결과 그림")}</h2>
 {_pictures(images)}
@@ -308,7 +336,7 @@ def _static_html(
 <h2>{tr("4. 해석 방법과 한계")}</h2>
 <ul>
 <li>{method}</li>
-<li>{tr("연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도로 안전율을 계산")}</li>
+<li>{tr("연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도(눌리는 곳은 압축강도)로 안전율을 계산")}</li>
 <li>{tr("권장 안전율은 하중을 잘 아는 정적 조건의 일반적 기계설계 권장값이며, 피로·충격·고온 조건은 별도 검토 필요")}</li>
 <li>{tr("참고 기준: {refs}", refs=esc(", ".join(tr_data(x) for x in pack.references)))}</li>
 </ul>
@@ -482,17 +510,28 @@ def _thermal_html(project, result, summary, images, materials) -> str:
         summary.verdict,
         body,
         result.mesh,
-        N_("정상상태 열전도 유한요소해석"),
+        N_("과도(시간에 따른) 열전도 유한요소해석")
+        if result.times is not None
+        else N_("정상상태 열전도 유한요소해석"),
     )
 
 
 def _buckling_html(project, result, summary, images, materials) -> str:
     us = system_of(project)
     applied = float(np.linalg.norm(result.static.applied_load))
+    balanced = applied < 1e-3  # N: a clamp, a torque. "0 N" would read as buckling at once
     rows = "".join(
         f"<tr><td>{tr('{n}차', n=i + 1)}</td><td><b>{f:,.2f}</b></td>"
-        f"<td>{fmt(us, 'force', f * applied, ',.0f')}</td></tr>"
+        f"<td>{'—' if balanced else fmt(us, 'force', f * applied, ',.0f')}</td></tr>"
         for i, f in enumerate(result.factors)
+    )
+    total = (
+        tr("하중 배수 = 좌굴이 일어나는 하중 ÷ 현재 하중. 하중이 서로 평형이라 합계는 0입니다.")
+        if balanced
+        else tr(
+            "하중 배수 = 좌굴이 일어나는 하중 ÷ 현재 하중. 현재 하중 합계 {total}.",
+            total=fmt(us, "force", applied, ",.1f"),
+        )
     )
     fixtures = _list(supports(project))
     loads = _list(describe_load(project, ld) for ld in project.loads)
@@ -503,7 +542,7 @@ def _buckling_html(project, result, summary, images, materials) -> str:
 <table width="100%" border="1" cellspacing="0" cellpadding="4">
 <tr style="background:#eef1f5;"><th>{tr("차수")}</th><th>{tr("하중 배수")}</th><th>{tr("좌굴 시 하중 합계(추정)")}</th></tr>
 {rows}</table>
-<p>{tr("하중 배수 = 좌굴이 일어나는 하중 ÷ 현재 하중. 현재 하중 합계 {total}.", total=fmt(us, "force", applied, ",.1f"))}</p>
+<p>{total}</p>
 <h2>{tr("2. 해석 조건")}</h2>
 <p><b>{tr("재료")}</b></p><ul>{_materials_list(project, materials)}</ul>
 <p><b>{tr("고정")}</b></p><ul>{fixtures}</ul>
@@ -549,18 +588,24 @@ def build_html(
 
 
 def write_pdf(html_text: str, path: str | Path) -> Path:
+    """Raises OSError when the file cannot be written (read-only folder, full disk, or the
+    old report still open in a PDF viewer); Qt itself only prints a warning."""
     path = Path(path)
-    writer = QPdfWriter(str(path))
-    writer.setPageLayout(
-        QPageLayout(
-            QPageSize(QPageSize.PageSizeId.A4),
-            QPageLayout.Orientation.Portrait,
-            QMarginsF(15, 15, 15, 15),
+    with replacing(path) as tmp:
+        writer = QPdfWriter(str(tmp))
+        writer.setPageLayout(
+            QPageLayout(
+                QPageSize(QPageSize.PageSizeId.A4),
+                QPageLayout.Orientation.Portrait,
+                QMarginsF(15, 15, 15, 15),
+            )
         )
-    )
-    writer.setResolution(150)
-    doc = QTextDocument()
-    doc.setHtml(html_text)
-    doc.setPageSize(QSizeF(writer.width(), writer.height()))
-    doc.print_(writer)
+        writer.setResolution(150)
+        doc = QTextDocument()
+        doc.setHtml(html_text)
+        doc.setPageSize(QSizeF(writer.width(), writer.height()))
+        doc.print_(writer)
+        del writer  # closes the file
+        if not tmp.is_file() or b"%%EOF" not in tmp.read_bytes()[-64:]:
+            raise OSError(f"cannot write {path}")
     return path

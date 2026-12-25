@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 import platform
 import sys
 from pathlib import Path
@@ -119,6 +121,7 @@ def main() -> None:
 
     from PySide6.QtWidgets import QApplication
 
+    from kstruct.i18n import tr
     from kstruct.ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
@@ -131,11 +134,29 @@ def main() -> None:
     prewarm()  # the first mesh then does not wait for a worker process and Netgen
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    if args:
-        window.load(Path(args[0]))
-    elif window.offer_recovery():
-        pass
-    sys.exit(app.exec())
+    # work that was not saved comes first, also when a file was double-clicked
+    if not window.offer_recovery():
+        if args:
+            window.load(Path(args[0]))
+    elif args:
+        window.warn(
+            tr(
+                "복구한 작업을 먼저 열었습니다. '{file}' 파일은 이 작업을 저장한 뒤에 여세요.",
+                file=Path(args[0]).name,
+            )
+        )
+    code = app.exec()
+    from kstruct.ui import worker
+
+    if worker.running():
+        # The window is closed, but a factorization cannot be interrupted: end the program
+        # here instead of leaving it behind for minutes.
+        from kstruct.fem.mesh import drop_pool
+
+        drop_pool()
+        logging.shutdown()
+        os._exit(code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

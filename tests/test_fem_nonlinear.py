@@ -201,3 +201,28 @@ def test_small_strain_tangent_is_elastic_plus_yielding_points():
         (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_dof, n_dof)
     )
     assert abs(K - reference).max() < 1e-9 * abs(reference).max()
+
+
+def test_a_strip_may_bend_by_more_than_half_its_length():
+    """P L² / (E I) = 3: the elastica gives a tip deflection of 0.6033 L. More than half
+    the part's size counted as running away ("the load is not carried")."""
+    L, b, h = 100.0, 6.0, 3.0
+    project = _project(_box(0, 0, 0, L, b, h), large_deformation=True)
+    root, tip = _face(project, (0, b / 2, h / 2)), _face(project, (L, b / 2, h / 2))
+    fixed = Fixture(FixtureKind.FIXED, [root])
+    project.fixtures = [fixed]
+    P = 3.0 * E * (b * h**3 / 12) / L**2
+    project.loads = [Load(LoadKind.REMOTE, [tip], vector=(0, 0, -P), point=(L, b / 2, h / 2))]
+    mesh = generate_mesh(project, "coarse")
+    r = solve_nonlinear(project, mesh, {0: STEEL})
+    assert r.nonlinear.completed
+    down = -r.displacement[mesh.face_nodes([tip]), 2].mean() / L
+    assert down == pytest.approx(0.6033, rel=0.03)
+    # and a fixture may move it as far
+    project.loads = []
+    project.fixtures = [
+        fixed,
+        Fixture(FixtureKind.DISPLACEMENT, [tip], displacement=(None, None, -60.0)),
+    ]
+    r = solve_nonlinear(project, mesh, {0: STEEL})
+    assert r.nonlinear.completed

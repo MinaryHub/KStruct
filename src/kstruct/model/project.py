@@ -251,6 +251,9 @@ class Project:
     # the floor the assembly stands on (None: no floor, the parts are held by fixtures only)
     floor: Floor | None = None
     walls: list[Wall] = field(default_factory=list)  # upright walls beside the assembly
+    # what the import left out, in words for the user (about reading the file, not part of
+    # the document: neither saved nor undone)
+    import_notes: list[str] = field(default_factory=list)
 
     def part(self, part_id: int) -> Part:
         return next(p for p in self.parts if p.id == part_id)

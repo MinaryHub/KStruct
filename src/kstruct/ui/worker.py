@@ -6,17 +6,43 @@ import logging
 import threading
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 
 class Cancelled(Exception):
     """The user cancelled the job (raised at the job's next progress report)."""
 
 
-class _Signals(QObject):
-    progress = Signal(float, str)
-    done = Signal(object)
-    failed = Signal(object)  # the exception
+class _Relay(QObject):
+    """Carries calls from any thread to the UI thread. One for the whole life of the
+    program: a QObject per job, connected to closures that hold the window, kept closed
+    windows alive (a reference cycle through Qt)."""
+
+    call = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.call.connect(self._run, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def _run(self, fn: Callable[[], None]) -> None:
+        fn()
+
+
+_relay: _Relay | None = None
+_threads: list[threading.Thread] = []  # of the jobs still computing, given up or not
+
+
+def prepare() -> None:
+    """Create the relay (on the UI thread, before a thread uses `post`)."""
+    global _relay
+    if _relay is None:
+        _relay = _Relay()
+
+
+def post(fn: Callable[[], None]) -> None:
+    """Have the UI thread call fn() at its next turn; from any thread."""
+    _relay.call.emit(fn)
 
 
 class JobHandle:
@@ -26,8 +52,14 @@ class JobHandle:
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self._detached = False
 
     def cancel(self) -> None:
+        self._event.set()
+
+    def detach(self) -> None:
+        """Cancel, and call none of the callbacks any more (their window is gone)."""
+        self._detached = True
         self._event.set()
 
     @property
@@ -39,37 +71,6 @@ class JobHandle:
             raise Cancelled()
 
 
-class _Job(QRunnable):
-    def __init__(self, fn: Callable, signals: _Signals, handle: JobHandle) -> None:
-        super().__init__()
-        self.fn = fn
-        self.signals = signals
-        self.handle = handle
-
-    def run(self) -> None:
-        def progress(frac: float, msg: str) -> None:
-            self.handle.check()
-            self.signals.progress.emit(frac, msg)
-
-        progress.check = self.handle.check  # for loops that poll without reporting
-
-        try:
-            self.handle.check()
-            result = self.fn(progress)
-            self.handle.check()  # cancelled during the last stage: drop the result
-        except Cancelled as e:
-            logging.getLogger("kstruct.worker").info("background job cancelled")
-            self.signals.failed.emit(e)
-        except Exception as e:  # report everything to the UI; never kill the worker silently
-            logging.getLogger("kstruct.worker").exception("background job failed")
-            self.signals.failed.emit(e)
-        else:
-            self.signals.done.emit(result)
-
-
-_alive: set[_Signals] = set()
-
-
 def run_job(
     fn: Callable[[Callable[[float, str], None]], object],
     on_done: Callable[[object], None],
@@ -79,17 +80,54 @@ def run_job(
     """fn receives a progress callback; callbacks run on the UI thread. The progress
     callback raises Cancelled once the returned handle is cancelled; on_failed then
     receives that Cancelled."""
-    signals = _Signals()
+    prepare()
     handle = JobHandle()
-    _alive.add(signals)
+    before = _alive()
 
-    def finish(handler, value):
-        _alive.discard(signals)
-        handler(value)
+    def tell(callback: Callable, *args) -> None:
+        def deliver() -> None:
+            if not handle._detached:
+                callback(*args)
 
-    signals.done.connect(lambda r: finish(on_done, r))
-    signals.failed.connect(lambda e: finish(on_failed, e))
-    if on_progress:
-        signals.progress.connect(on_progress)
-    QThreadPool.globalInstance().start(_Job(fn, signals, handle))
+        post(deliver)
+
+    def progress(frac: float, msg: str) -> None:
+        handle.check()
+        if on_progress is not None:
+            tell(on_progress, frac, msg)
+
+    progress.check = handle.check  # for loops that poll without reporting
+
+    def run() -> None:
+        log = logging.getLogger("kstruct.worker")
+        try:
+            # a job given up may still be inside a factorization: two at once would need
+            # the memory twice
+            for earlier in before:
+                while earlier.is_alive():
+                    handle.check()
+                    earlier.join(0.1)
+            result = fn(progress)
+            handle.check()  # cancelled during the last stage: drop the result
+        except Cancelled as e:
+            log.info("background job cancelled")
+            tell(on_failed, e)
+        except Exception as e:  # report everything to the UI; never die silently
+            log.exception("background job failed")
+            tell(on_failed, e)
+        else:
+            tell(on_done, result)
+
+    thread = threading.Thread(target=run, name="kstruct-job")
+    _threads[:] = [*before, thread]
+    thread.start()
     return handle
+
+
+def _alive() -> list[threading.Thread]:
+    return [t for t in _threads if t.is_alive()]
+
+
+def running() -> bool:
+    """Whether a job is still computing (also one already given up)."""
+    return bool(_alive())

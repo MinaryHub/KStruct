@@ -29,11 +29,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from kstruct import __version__, update
 from kstruct.i18n import tr
 from kstruct.paths import data_dir
-from kstruct.ui import prefs
+from kstruct.ui import prefs, worker
 from kstruct.ui.help import with_help
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class _Task(QObject):
         self._cancel = threading.Event()
 
     def start(self) -> None:
+        worker.prepare()
         threading.Thread(target=self._run, daemon=True, name="kstruct-update").start()
 
     def cancel(self) -> None:
@@ -59,16 +61,25 @@ class _Task(QObject):
 
     def _run(self) -> None:
         try:
-            value = self._fn(self.progress.emit, self._cancel.is_set)
+            value = self._fn(lambda *a: self._tell("progress", *a), self._cancel.is_set)
         except update.Cancelled:
-            self.failed.emit("")
+            self._tell("failed", "")
         except update.UpdateError as e:
-            self.failed.emit(str(e))
+            self._tell("failed", str(e))
         except Exception as e:  # noqa: BLE001 (reported, never crashes the app)
             log.exception("update task failed")
-            self.failed.emit(tr("예상하지 못한 오류: {error}", error=e))
+            self._tell("failed", tr("예상하지 못한 오류: {error}", error=e))
         else:
-            self.done.emit(value)
+            self._tell("done", value)
+
+    def _tell(self, signal: str, *args) -> None:
+        """Emit on the UI thread, unless the window this belongs to is gone by then."""
+
+        def emit() -> None:
+            if isValid(self):
+                getattr(self, signal).emit(*args)
+
+        worker.post(emit)
 
 
 def open_url(url: str) -> bool:

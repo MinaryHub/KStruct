@@ -86,3 +86,16 @@ def test_fatigue_settings_round_trip(tmp_path):
     project.fatigue_reliability = "99"
     loaded = load_project(save_project(project, tmp_path / "f.kst"))
     assert (loaded.fatigue_surface, loaded.fatigue_reliability) == ("hot_rolled", "99")
+
+
+def test_a_fatigue_limit_next_to_the_strength_gives_finite_numbers():
+    """The S-N line then has no slope at all (its exponent was 1/0)."""
+    from dataclasses import replace
+
+    su = STEEL.tensile_strength
+    for limit in (0.9 * su / MARIN_FACTOR, su / MARIN_FACTOR):
+        result = _result([50.0, 0.95 * su, 2 * su])
+        result.materials = {0: replace(STEEL, fatigue_limit=limit)}
+        r = fatigue_check(result, LoadCycle.REVERSED)
+        assert np.isfinite(r.life).all() and np.isfinite(r.safety_factor).all()
+        assert r.life[0] == INFINITE_LIFE and r.life[2] <= 1e3

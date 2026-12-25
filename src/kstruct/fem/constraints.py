@@ -1,8 +1,10 @@
 """Boundary conditions: fixtures and bonded connections.
 
-Exact DOF elimination is used where the constrained direction is a global axis (fixed
-faces, axis-aligned rollers). Everything else (inclined rollers, pins, bonded ties between
-non-matching part meshes) is enforced with stiff penalty springs.
+Where the constrained direction is a global axis (fixed faces, axis-aligned rollers) the
+DOF is dropped. Everything else (inclined rollers, pins, bonded ties between non-matching
+part meshes) is an equation: eliminated exactly where that is possible (reduction()), a
+stiff penalty spring where it is not and in contact solves. The forces of the supports are
+taken from equilibrium in both cases (support_forces()).
 """
 
 from __future__ import annotations
@@ -23,7 +25,11 @@ from kstruct.geometry.tessellate import faces_of
 from kstruct.i18n import tr
 from kstruct.model import Connection, ConnectionKind, FaceRef, FixtureKind, Project
 
-PENALTY_FACTOR = 1e6  # relative to the largest stiffness diagonal
+# Stiffness of a penalty equation relative to the softest DOF it joins. Relative to the
+# stiffest DOF of the whole model (as it once was) a steel block bonded to a thin plastic
+# strip gave equations 1e10 times stiffer than the strip bends: what the rounding of its
+# displacement left in them was forces of several per cent of the load.
+PENALTY_FACTOR = 1e6
 AXIS_TOL = 1e-6
 
 
@@ -64,28 +70,73 @@ class Constraints:
         self.penalty_rows.append(np.asarray(dofs))
         self.penalty_coefs.append(np.asarray(coefs, dtype=float))
 
-    def penalty_forces(self, u: np.ndarray, equations: range, stiffness_scale: float) -> np.ndarray:
-        """(3,) total force the given penalty equations exert on the structure."""
-        alpha = PENALTY_FACTOR * stiffness_scale
-        total = np.zeros(3)
-        for i in equations:
-            dofs, c = self.penalty_rows[i], self.penalty_coefs[i]
-            force = -alpha * c * (c @ u[dofs])
-            np.add.at(total, dofs % 3, force)
-        return total
-
-    def equation_matrix(self) -> sp.csr_matrix:
-        """(m, 3N) one row per penalty equation, with the fixed DOFs' columns zeroed."""
+    def equation_matrix(self, fixed_too: bool = False) -> sp.csr_matrix:
+        """(m, 3N) one row per penalty equation; the fixed DOFs' columns are zeroed unless
+        fixed_too."""
         n_dof = len(self.fixed)
         if not self.penalty_rows:
             return sp.csr_matrix((0, n_dof))
         sizes = np.array([len(d) for d in self.penalty_rows])
         rows = np.repeat(np.arange(len(sizes)), sizes)
         cols = np.concatenate(self.penalty_rows)
-        vals = np.concatenate(self.penalty_coefs) * ~self.fixed[cols]
+        vals = np.concatenate(self.penalty_coefs)
+        if not fixed_too:
+            vals = vals * ~self.fixed[cols]
         C = sp.csr_matrix((vals, (rows, cols)), shape=(len(sizes), n_dof))
         C.eliminate_zeros()
         return C
+
+    def penalties(self, diagonal: np.ndarray) -> np.ndarray:
+        """(m,) stiffness of each penalty equation for a stiffness matrix with this
+        diagonal: PENALTY_FACTOR times the softest DOF it joins."""
+        if not self.penalty_rows:
+            return np.zeros(0)
+        starts = np.cumsum([0] + [len(d) for d in self.penalty_rows[:-1]])
+        d = np.asarray(diagonal, dtype=float)[np.concatenate(self.penalty_rows)]
+        softest = np.minimum.reduceat(np.where(d > 0, d, np.inf), starts)
+        return PENALTY_FACTOR * np.where(np.isfinite(softest), softest, np.max(diagonal))
+
+    def support_forces(
+        self, residual: np.ndarray, u: np.ndarray, links=None
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
+        """(what each DOF's support pushes with, (3N,); the force of each fixture, (3,);
+        the force of each link, (k,)).
+
+        residual: K u - f with the elements' (and bolts', elastic supports') stiffness
+        only. At a fixed DOF that is what everything outside the elements pushes with:
+        the support, but also a tie, a pin or a contact that ends there. Taking it all for
+        the support reported 340 N of a 1000 N load where a fixed side face ends at a
+        bonded joint. links: more such springs, (matrix (k, 3N), first guess (k,)): the
+        closed contact pairs; a third item (k,) marks the frictional ones.
+        """
+        C = self.equation_matrix(fixed_too=True)
+        m = C.shape[0]
+        guess = np.zeros(m)
+        if links is not None and links[0].shape[0]:
+            C = sp.vstack([C, links[0]], format="csr")
+            guess = np.concatenate([guess, links[1]])
+        support = residual
+        mu = np.zeros(C.shape[0], dtype=residual.dtype)
+        if C.shape[0]:
+            rubbing = np.zeros(len(guess), dtype=bool)
+            if links is not None and len(links) > 2:
+                rubbing[m:] = links[2]
+            mu = link_forces(C, self.fixed, residual, guess, rubbing)
+            support = residual - C.T @ mu
+        out = []
+        springs = dict(self.springs)
+        for i, (dofs, equations) in enumerate(
+            zip(self.fixture_dofs, self.fixture_equations, strict=True)
+        ):
+            r = support[dofs]
+            total = np.array([r[dofs % 3 == k].sum() for k in range(3)])
+            if i in springs:
+                total = total - (springs[i] @ u).reshape(-1, 3).sum(axis=0)
+            if len(equations):
+                rows = slice(equations.start, equations.stop)
+                total = total + (C[rows].T @ mu[rows]).reshape(-1, 3).sum(axis=0)
+            out.append(total)
+        return support, out, mu[m:]
 
     def elimination(self) -> tuple[sp.csr_matrix, np.ndarray] | None:
         """(T, unknowns): T (3N, k) with u = T û satisfying every constraint exactly, and
@@ -173,43 +224,73 @@ class Constraints:
         slaves = sp.csr_matrix((-X.data, (slave[X.row], X.col)), shape=(n_dof, k))
         return (identity + slaves).tocsr(), masters
 
-    def multiplier_forces(self, residual: np.ndarray) -> np.ndarray | None:
-        """(m, 3) force each penalty equation exerts on the structure when the constraints
-        hold exactly: K u - f = Cᵀ μ on the free DOFs, solved for μ in the least-squares
-        sense. None when the equations are dependent."""
-        C = self.equation_matrix()
-        m = C.shape[0]
-        if m == 0:
-            return np.zeros((0, 3))
-        r = residual * ~self.fixed
-        G = (C @ C.T).tocsc()
-        used = G.diagonal() > 0
-        mu = np.zeros(m)
-        try:
-            idx = np.flatnonzero(used)
-            mu[idx] = sp.linalg.spsolve(G[idx][:, idx], (C @ r)[idx])
-        except RuntimeError:
-            return None
-        if not np.all(np.isfinite(mu)):
-            return None
-        forces = np.zeros((m, 3))
-        Cc = C.tocoo()
-        np.add.at(forces, (Cc.row, Cc.col % 3), Cc.data * mu[Cc.row])
-        return forces
+    def reduction(self) -> tuple[sp.csr_matrix, np.ndarray, bool]:
+        """(T, unknowns, exact) with u = T û: the constraints eliminated where they can be
+        (exact), else T only drops the fixed DOFs and the caller adds penalty_matrix()."""
+        eliminated = self.elimination()
+        if eliminated is not None:
+            return *eliminated, True
+        free = np.flatnonzero(~self.fixed)
+        shape = (len(self.fixed), len(free))
+        T = sp.csr_matrix((np.ones(len(free)), (free, np.arange(len(free)))), shape=shape)
+        return T, free, False
 
-    def penalty_matrix(self, n_dof: int, stiffness_scale: float) -> sp.csr_matrix:
+    def penalty_matrix(self, n_dof: int, diagonal: np.ndarray) -> sp.csr_matrix:
+        """The penalty equations as springs, for a stiffness matrix with this diagonal."""
         if not self.penalty_rows:
             return sp.csr_matrix((n_dof, n_dof))
-        rows, cols, vals = [], [], []
-        for dofs, c in zip(self.penalty_rows, self.penalty_coefs, strict=True):
-            rows.append(np.repeat(dofs, len(dofs)))
-            cols.append(np.tile(dofs, len(dofs)))
-            vals.append(np.outer(c, c).ravel())
-        alpha = PENALTY_FACTOR * stiffness_scale
-        return sp.csr_matrix(
-            (alpha * np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-            shape=(n_dof, n_dof),
-        )
+        C = self.equation_matrix(fixed_too=True)
+        return (C.T @ sp.diags(self.penalties(diagonal)) @ C).tocsr()
+
+
+def link_forces(
+    C: sp.csr_matrix,
+    fixed: np.ndarray,
+    residual: np.ndarray,
+    guess: np.ndarray,
+    rubbing: np.ndarray | None = None,
+) -> np.ndarray:
+    """(m,) forces μ of the links between the parts (one row of C each: ties, pins, closed
+    contacts) that balance the free DOFs: residual = Cᵀ μ there. Spring forces α·gap carry
+    the round-off of the displacements (and the tolerance of the friction iteration) α
+    times enlarged; equilibrium does not. Of the possible answers (a node held twice) the
+    one closest to `guess`. Links that end on supports alone carry nothing, except the
+    `rubbing` ones (k,): friction on a node the fixture drags along is a real force, and
+    its spring says how large."""
+    free = ~fixed
+    Cf = C @ sp.diags(free.astype(float))
+    used = np.flatnonzero(np.diff(_pruned(Cf).indptr) > 0)
+    mu = np.array(guess, dtype=np.result_type(residual, float))
+    void = np.ones(len(mu), dtype=bool)
+    void[used] = False
+    mu[void if rubbing is None else void & ~rubbing] = 0.0
+    if len(used) == 0:
+        return mu
+    Cf = Cf[used].tocsr()
+    G = (Cf @ Cf.T).tocsc()
+    # dependent rows leave G singular: a slightly shifted G and a few corrections
+    # (proximal point iteration) still reach the least-squares answer
+    shift = 1e-9 * G.diagonal().max()
+    solve = sp.linalg.splu(
+        (G + shift * sp.identity(G.shape[0], format="csc")).tocsc(),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    ).solve
+    size = np.linalg.norm(residual[free])
+    for _ in range(5):
+        r = Cf @ (residual - Cf.T @ mu[used])
+        step = solve(r.real) + 1j * solve(r.imag) if np.iscomplexobj(r) else solve(r)
+        mu[used] += step
+        if np.linalg.norm(Cf.T @ step) <= 1e-12 * max(size, 1e-300):
+            break
+    return mu
+
+
+def _pruned(C: sp.csr_matrix) -> sp.csr_matrix:
+    C = C.tocsr()
+    C.eliminate_zeros()
+    return C
 
 
 def _node_normals(mesh: FEMesh, refs: list[FaceRef]) -> tuple[np.ndarray, np.ndarray]:
@@ -323,8 +404,11 @@ def build_constraints(
             continue
         add_bonded(c, mesh, connection)
     c.wall_dofs = attached_dofs(project, mesh)  # walls the parts are fastened to
-    for dofs in c.wall_dofs.values():
-        c.fixed[dofs] = True  # not a fixture: the wall's reaction is reported on its own
+    for wall, dofs in c.wall_dofs.items():
+        # not a fixture: the wall's reaction is reported on its own (and a DOF a fixture or
+        # another wall holds already belongs to that one)
+        c.wall_dofs[wall] = dofs[~c.fixed[dofs]]
+        c.fixed[dofs] = True
     if contacts_as_bonded:
         held = floor_held_dofs(project, mesh)
         c.fixed[held] = True  # not a fixture: no reaction entry of its own
@@ -376,20 +460,6 @@ def _tri6_mass(area: np.ndarray) -> np.ndarray:
 # --- bonded (tie) connections -------------------------------------------------------
 
 
-def _tri6_shape(l0: np.ndarray, l1: np.ndarray, l2: np.ndarray) -> np.ndarray:
-    return np.stack(
-        [
-            l0 * (2 * l0 - 1),
-            l1 * (2 * l1 - 1),
-            l2 * (2 * l2 - 1),
-            4 * l1 * l2,
-            4 * l0 * l2,
-            4 * l0 * l1,
-        ],
-        axis=-1,
-    )
-
-
 def _project_to_triangles(p: np.ndarray, A: np.ndarray, B: np.ndarray, C: np.ndarray):
     """Closest point on triangles ABC (vectorized). Returns barycentrics and distance."""
     ab, ac, ap = B - A, C - A, p - A
@@ -411,29 +481,65 @@ def _project_to_triangles(p: np.ndarray, A: np.ndarray, B: np.ndarray, C: np.nda
     return u, v, w, np.linalg.norm(p - q, axis=1)
 
 
-def add_bonded(c: Constraints, mesh: FEMesh, connection: Connection, tol: float | None = None):
+def closest_points(
+    mesh: FEMesh, master: np.ndarray, nodes: np.ndarray, reach: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Where each of `nodes` meets the triangles `master` (T, 6): (kept (P,) positions in
+    `nodes`, triangle (P,), barycentric coordinates (P, 3)); nodes further than reach ×
+    the mean edge from every triangle are left out. The nearest corner triangle is
+    looked for first, then the nearest point of its curved face."""
+    X = mesh.nodes
+    A, B, C = X[master[:, 0]], X[master[:, 1]], X[master[:, 2]]
+    edge = np.linalg.norm(B - A, axis=1).mean()
+    k = min(8, len(master))
+    _, cand = cKDTree((A + B + C) / 3).query(X[nodes], k=k)
+    cand = cand.reshape(len(nodes), k)
+    flat = cand.ravel()
+    p = np.repeat(X[nodes], k, axis=0)
+    u, v, w, dist = _project_to_triangles(p, A[flat], B[flat], C[flat])
+    best = np.argmin(dist.reshape(-1, k), axis=1) + k * np.arange(len(nodes))
+    kept = np.flatnonzero(dist[best] <= reach * edge)
+    best = best[kept]
+    tri, L = flat[best], np.column_stack([u[best], v[best], w[best]])
+    return kept, tri, _onto_curved(X[nodes[kept]], X[master[tri]], L)
+
+
+def _onto_curved(p: np.ndarray, X: np.ndarray, L: np.ndarray) -> np.ndarray:
+    """Barycentric coordinates of the points of the TRI6 faces X (P, 6, 3) nearest to p,
+    from those on the corner triangles (Gauss-Newton); flat faces keep theirs."""
+    mid = 0.5 * (X[:, [1, 0, 0]] + X[:, [2, 2, 1]])
+    size = np.linalg.norm(X[:, 1] - X[:, 0], axis=1)
+    curved = np.linalg.norm(X[:, 3:] - mid, axis=2).max(axis=1) > 1e-6 * size
+    if not curved.any():
+        return L
+    L = L.copy()
+    p, X, l1, l2 = p[curved], X[curved], L[curved, 1], L[curved, 2]
+    for _ in range(6):
+        l0 = 1 - l1 - l2
+        d1, d2 = tet10.tri6_derivatives(l0, l1, l2)
+        t1, t2 = np.einsum("pa,pai->pi", d1, X), np.einsum("pa,pai->pi", d2, X)
+        r = p - np.einsum("pa,pai->pi", tet10.tri6_shape(l0, l1, l2), X)
+        a, b, c = (t1 * t1).sum(1), (t1 * t2).sum(1), (t2 * t2).sum(1)
+        r1, r2 = (t1 * r).sum(1), (t2 * r).sum(1)
+        det = a * c - b * b
+        l1 = np.clip(l1 + (c * r1 - b * r2) / det, 0, 1)
+        l2 = np.clip(l2 + (a * r2 - b * r1) / det, 0, 1)
+        over = np.maximum(l1 + l2, 1.0)
+        l1, l2 = l1 / over, l2 / over
+    L[curved] = np.column_stack([1 - l1 - l2, l1, l2])
+    return L
+
+
+def add_bonded(c: Constraints, mesh: FEMesh, connection: Connection, reach: float = 0.25):
     """Tie every node of faces_b to the surface of faces_a (u_b == interpolated u_a)."""
     master = mesh.tris[mesh.face_tris(connection.faces_a)]
     slave_nodes = mesh.face_nodes(connection.faces_b)
     if len(master) == 0 or len(slave_nodes) == 0:
         raise ConstraintError(tr("접합할 면이 메시에 없습니다."))
-    X = mesh.nodes
-    A, B, C = X[master[:, 0]], X[master[:, 1]], X[master[:, 2]]
-    edge = np.linalg.norm(B - A, axis=1).mean()
-    tol = tol if tol is not None else 0.25 * edge
-
-    tree = cKDTree((A + B + C) / 3)
-    k = min(8, len(master))
-    _, cand = tree.query(X[slave_nodes], k=k)
-    cand = cand.reshape(len(slave_nodes), k)
-
-    for node, tris in zip(slave_nodes, cand, strict=True):
-        p = np.repeat(X[node][None], len(tris), axis=0)
-        u, v, w, dist = _project_to_triangles(p, A[tris], B[tris], C[tris])
-        best = int(np.argmin(dist))
-        if dist[best] > tol:
-            continue  # node not on the shared area
-        N = _tri6_shape(u[best], v[best], w[best])
-        tri_nodes = master[tris[best]]
+    kept, tri, L = closest_points(mesh, master, slave_nodes, reach)
+    N = tet10.tri6_shape(*L.T)
+    coefs = np.column_stack([np.ones(len(kept)), -N])
+    nodes = np.column_stack([slave_nodes[kept], master[tri]])
+    for row, coef in zip(nodes, coefs, strict=True):
         for d in range(3):
-            c.add_equation(np.concatenate([[node * 3 + d], tri_nodes * 3 + d]), np.r_[1.0, -N])
+            c.add_equation(row * 3 + d, coef)

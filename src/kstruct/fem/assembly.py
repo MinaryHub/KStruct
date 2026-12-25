@@ -37,6 +37,12 @@ PARDISO_PIVOT_TOL = 1e-12
 # 1.2 s factorization, 0.02 s per batched column, 460 nonzeros per column)
 PARDISO_REFACTOR_COLUMNS_PER_FILL = 0.12
 
+# Where a system can be solved either way (constraints eliminated, no contact), up to this
+# size a PARDISO factorization beats p-multigrid CG (fem/multigrid.py): 33k DOF 0.5 s vs
+# 2.3 s, 85k 2.3 vs 5.3 s, 245k 12 vs 11 s and 3 GB more memory (measured on the same
+# machine) -- and further load cases or Newton steps then cost next to nothing.
+PARDISO_PREFERRED_DOF = 150_000
+
 log = logging.getLogger(__name__)
 
 Progress = Callable[[float, str], None]
@@ -49,6 +55,7 @@ class SolverError(Exception):
     def __init__(self, *args, parts=()) -> None:
         super().__init__(*args)
         self.parts = tuple(parts)
+        self.case: str | None = None  # name of the load case, when there are several
 
 
 class TooLarge(SolverError):
@@ -68,6 +75,11 @@ def direct_limit() -> int:
     return PARDISO_MAX_DOF if pardiso.available() else DIRECT_SOLVER_MAX_DOF
 
 
+def direct_preferred(n: int) -> bool:
+    """Factorize n unknowns rather than iterate, given the choice."""
+    return n <= PARDISO_PREFERRED_DOF and pardiso.available()
+
+
 def require_direct(n: int) -> None:
     """Refuse at once an analysis that must factorize n unknowns but cannot."""
     limit = direct_limit()
@@ -84,22 +96,78 @@ def element_materials(mesh: FEMesh, materials: dict[int, Material]) -> list[Mate
     return [materials[int(pid)] for pid in mesh.tet_part]
 
 
-def _assemble(mesh: FEMesh, element_matrices: Callable[[slice], np.ndarray]) -> sp.csr_matrix:
-    n = mesh.n_nodes * 3
-    total = sp.csr_matrix((n, n))
-    for start in range(0, len(mesh.tets), CHUNK):
-        sl = slice(start, start + CHUNK)
-        Ke = element_matrices(sl)
-        dofs = element_dofs(mesh.tets[sl])
-        rows = np.repeat(dofs, 30, axis=1).ravel()
-        cols = np.tile(dofs, (1, 30)).ravel()
-        total = total + sp.csr_matrix((Ke.ravel(), (rows, cols)), shape=(n, n))
-    return total
+def nodal_average(mesh: FEMesh, values: np.ndarray) -> np.ndarray:
+    """(E, 10, k) element nodal values -> (N, k) averages over the elements at each node
+    (one sparse product; np.add.at is an order of magnitude slower)."""
+    n_entries = mesh.tets.size
+    scatter = sp.csr_matrix(
+        (np.ones(n_entries), (mesh.tets.ravel(), np.arange(n_entries))),
+        shape=(mesh.n_nodes, n_entries),
+    )
+    count = np.asarray(scatter.sum(axis=1)).ravel()
+    return (scatter @ values.reshape(n_entries, -1)) / np.maximum(count, 1)[:, None]
+
+
+class NodePattern:
+    """Sparsity of the matrices of a mesh, node by node: every pair of nodes that share an
+    element is a 3×3 block. Finding it (a sort) used to be done for every matrix, entry by
+    entry and chunk by chunk; now it is done once per mesh on a ninth of the entries, and
+    a matrix is the element blocks summed into place."""
+
+    def __init__(self, tets: np.ndarray, n_nodes: int) -> None:
+        self.n = n_nodes
+        self.n_elements = len(tets)
+        t = tets.astype(np.int64)
+        keys = (t[:, :, None] * n_nodes + t[:, None, :]).ravel()
+        found, slot = np.unique(keys, return_inverse=True)
+        self.slot = slot.astype(np.int32 if len(found) < 2**31 else np.int64)
+        self.indices = (found % n_nodes).astype(np.int32)
+        self.indptr = np.zeros(n_nodes + 1, dtype=np.int32)
+        np.cumsum(np.bincount(found // n_nodes, minlength=n_nodes), out=self.indptr[1:])
+
+    def add(self, total: np.ndarray, sl: slice, blocks: np.ndarray, only=None) -> None:
+        """Add element values (e, 10, 10) or (e, 10, 10, 3, 3) of the elements sl (or of
+        those numbered `only` within sl) to `total` (nnz,) or (nnz, 3, 3)."""
+        slot = self.slot[sl.start * 100 : sl.stop * 100]
+        if only is not None:
+            slot = slot.reshape(-1, 100)[only].ravel()
+        flat = blocks.reshape(len(slot), -1)
+        out = total.reshape(len(total), -1)
+        for c in range(flat.shape[1]):
+            out[:, c] += np.bincount(slot, weights=flat[:, c], minlength=len(total))
+
+    def scalar(self, values: np.ndarray) -> sp.csr_matrix:
+        """(N, N) matrix of one value per pair of nodes."""
+        return sp.csr_matrix((values, self.indices, self.indptr), shape=(self.n, self.n))
+
+    def blocks(self, values: np.ndarray) -> sp.csr_matrix:
+        """(3N, 3N) matrix of one 3×3 block per pair of nodes."""
+        size = 3 * self.n
+        K = sp.bsr_matrix((values, self.indices, self.indptr), shape=(size, size)).tocsr()
+        K.has_sorted_indices = True
+        return K
+
+
+def node_pattern(mesh: FEMesh) -> NodePattern:
+    """The pattern of the mesh, kept with it (stiffness, mass, geometric stiffness and the
+    Newton tangents all share it)."""
+    pattern = getattr(mesh, "_node_pattern", None)
+    if pattern is None or pattern.n != mesh.n_nodes or pattern.n_elements != len(mesh.tets):
+        pattern = NodePattern(mesh.tets, mesh.n_nodes)
+        mesh._node_pattern = pattern
+    return pattern
+
+
+def chunks(n: int):
+    """Slices of at most CHUNK elements."""
+    return (slice(start, min(start + CHUNK, n)) for start in range(0, n, CHUNK))
 
 
 def part_property(mesh: FEMesh, materials: dict[int, Material], attr: str) -> np.ndarray:
-    lookup = {pid: getattr(m, attr) for pid, m in materials.items()}
-    return np.array([lookup[int(p)] for p in mesh.tet_part], dtype=float)
+    out = np.empty(len(mesh.tet_part))
+    for pid in np.unique(mesh.tet_part):
+        out[mesh.tet_part == pid] = getattr(materials[int(pid)], attr)
+    return out
 
 
 def d_matrices(mesh: FEMesh, materials: dict[int, Material], sl: slice) -> np.ndarray:
@@ -112,15 +180,27 @@ def d_matrices(mesh: FEMesh, materials: dict[int, Material], sl: slice) -> np.nd
 
 
 def stiffness_matrix(mesh: FEMesh, materials: dict[int, Material]) -> sp.csr_matrix:
-    return _assemble(
-        mesh,
-        lambda sl: tet10.stiffness(mesh.nodes[mesh.tets[sl]], d_matrices(mesh, materials, sl)),
-    )
+    pattern = node_pattern(mesh)
+    E = part_property(mesh, materials, "youngs_modulus")
+    nu = part_property(mesh, materials, "poisson_ratio")
+    values = np.zeros((len(pattern.indices), 3, 3))
+    for sl in chunks(len(mesh.tets)):
+        pattern.add(values, sl, tet10.stiffness_blocks(mesh.nodes[mesh.tets[sl]], E[sl], nu[sl]))
+    return pattern.blocks(values)
 
 
 def mass_matrix(mesh: FEMesh, materials: dict[int, Material]) -> sp.csr_matrix:
+    pattern = node_pattern(mesh)
     rho = part_property(mesh, materials, "density")
-    return _assemble(mesh, lambda sl: tet10.consistent_mass(mesh.nodes[mesh.tets[sl]], rho[sl]))
+    values = np.zeros(len(pattern.indices))
+    for sl in chunks(len(mesh.tets)):
+        pattern.add(values, sl, tet10.nodal_mass(mesh.nodes[mesh.tets[sl]], rho[sl]))
+    return per_axis(pattern.scalar(values))
+
+
+def per_axis(S: sp.csr_matrix) -> sp.csr_matrix:
+    """(3N, 3N) matrix that applies the nodal (N, N) matrix S to x, y and z alike."""
+    return sp.kron(S, sp.identity(3), format="csr")
 
 
 def rigid_body_modes(nodes: np.ndarray) -> np.ndarray:
@@ -138,7 +218,8 @@ def rigid_body_modes(nodes: np.ndarray) -> np.ndarray:
 
 
 def make_solver(K: sp.csr_matrix, near_null: np.ndarray):
-    """Factorize once, solve many right-hand sides: returns `solve(f) -> x`.
+    """Factorize once, solve many right-hand sides: returns `solve(f) -> x` for f (n,) or
+    a block (n, m), which the direct solvers do several times faster per column.
 
     near_null: rigid body modes restricted to the same DOFs (for AMG).
     A singular K (part not held in place) raises SolverError("unstable").
@@ -147,7 +228,7 @@ def make_solver(K: sp.csr_matrix, near_null: np.ndarray):
 
     n = K.shape[0]
     if PARDISO_MIN_DOF <= n <= PARDISO_MAX_DOF and pardiso.available():
-        solve = _pardiso_solver(K)
+        solve = factorized(K)
         if solve is not None:
             return solve
     if n <= DIRECT_SOLVER_MAX_DOF:
@@ -181,6 +262,8 @@ def make_solver(K: sp.csr_matrix, near_null: np.ndarray):
     )
 
     def solve(f: np.ndarray) -> np.ndarray:
+        if f.ndim == 2:
+            return np.column_stack([solve(column) for column in f.T])
         residuals: list[float] = []
         x = ml.solve(f, tol=1e-9, accel="cg", maxiter=800, residuals=residuals)
         if residuals and residuals[-1] > 1e-6 * residuals[0]:
@@ -193,7 +276,7 @@ def make_solver(K: sp.csr_matrix, near_null: np.ndarray):
     return solve
 
 
-def _pardiso_solver(K: sp.csr_matrix):
+def factorized(K: sp.csr_matrix):
     """PARDISO factorization of the SPD K, or None to fall back to SuperLU / AMG: a K
     that is not positive definite (singular, or an indefinite buckling shift) is left
     to them so that they diagnose it exactly as before."""
@@ -221,15 +304,26 @@ def _pardiso_solver(K: sp.csr_matrix):
     return solve
 
 
-def inverse_operator(A: sp.spmatrix, near_null: np.ndarray) -> spla.LinearOperator:
-    """A⁻¹ as a LinearOperator for eigsh's OPinv (shift-invert).
-
-    Without it eigsh factorizes with scipy's default splu (COLAMD + partial pivoting):
-    measured 2x slower on a plain 94k-DOF bracket, far worse with penalty ties, and with
-    no iterative fallback for large models. A must be the shifted matrix K - σM.
-    """
-    solve = make_solver(A.tocsr(), near_null)
-    return spla.LinearOperator(A.shape, matvec=lambda x: solve(np.ravel(x)), dtype=float)
+def definite_solver(K: sp.csr_matrix):
+    """Direct solver of K when it is positive definite, else None (also when K is too
+    large to factorize): a proof that no eigenvalue has crossed zero."""
+    n = K.shape[0]
+    if PARDISO_MIN_DOF <= n <= PARDISO_MAX_DOF and pardiso.available():
+        return factorized(K)
+    if n > DIRECT_SOLVER_MAX_DOF:
+        return None
+    try:
+        lu = spla.splu(
+            K.tocsc(),
+            permc_spec="MMD_AT_PLUS_A",
+            options={"SymmetricMode": True, "DiagPivotThresh": 0.0},
+        )
+    except RuntimeError:  # exactly singular
+        return None
+    # pivoted on the diagonal alone the signs of U's diagonal are those of the eigenvalues
+    if not np.array_equal(lu.perm_r, lu.perm_c) or not np.all(lu.U.diagonal() > 0):
+        return None
+    return lu.solve
 
 
 def solve_spd(K: sp.csr_matrix, f: np.ndarray, near_null: np.ndarray) -> np.ndarray:

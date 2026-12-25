@@ -46,6 +46,10 @@
     "astm": "ASTM A572 Gr.50",
     "gb": "Q355B"
    },
+   "grades": {
+    "jis": {"yield": 325, "uts": 490, "fatigue": 245},
+    "astm": {"yield": 345, "uts": 450, "fatigue": 225}
+   },
    "ko": "용접 구조용 고장력강",
    "tmax": 400
   },
@@ -167,7 +171,7 @@
     "gb": "05Cr17Ni4Cu4Nb"
    },
    "ko": "석출경화 스테인리스강 (고강도)",
-   "tmax": 800
+   "tmax": 300
   },
   {
    "id": "al6061t6",

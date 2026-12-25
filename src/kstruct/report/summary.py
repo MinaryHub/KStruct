@@ -13,6 +13,7 @@ from kstruct.fem.fatigue import (
     LoadCycle,
     fatigue_check,
 )
+from kstruct.fem.floor import planes
 from kstruct.fem.singularity import CONCAVE_EDGE, KIND_NAMES, NONE, find_singularities
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
@@ -73,6 +74,7 @@ class PartSummary:
     fatigue_fos: float | None = None
     fatigue_life: float | None = None  # cycles at the weakest node
     fatigue_verdict: Verdict | None = None
+    fatigue_node: int = -1  # the weakest node for fatigue
     fatigue_excludes_singularity: bool = False  # fatigue values taken outside the zone
     plastic_strain: float | None = None  # nonlinear run with yielding: governing peeq
     weakest_node: int = -1  # node of min_fos
@@ -199,6 +201,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                 if len(outside):
                     nodes, s.fatigue_excludes_singularity = outside, True
             weakest = nodes[int(np.argmin(fatigue.safety_factor[nodes]))]
+            s.fatigue_node = int(weakest)
             s.fatigue_fos = float(fatigue.safety_factor[weakest])
             s.fatigue_life = float(fatigue.life[nodes].min())
             s.fatigue_verdict = verdict(s.fatigue_fos, s.target)
@@ -265,18 +268,9 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
     else:
         worst_verdict = worst.verdict
 
-    for b in result.bolts or []:
-        bv = verdict(b.safety_factor, BOLT_TARGET)
-        if _RANK[bv] > _RANK[worst_verdict]:
-            worst_verdict, worst_fos = bv, b.safety_factor
-            explanation = tr(
-                "부품은 견디지만 {name}({size} {grade})에 걸리는 힘이 볼트 강도에 비해 큽니다"
-                "(안전율 {fos:.2f}). 더 굵거나 등급이 높은 볼트, 또는 볼트 추가를 검토하세요.",
-                name=tr_data(b.name),
-                size=b.size,
-                grade=b.grade,
-                fos=b.safety_factor,
-            )
+    bolt = _worst_bolt(result)
+    if bolt is not None and _RANK[bolt[0]] > _RANK[worst_verdict]:
+        worst_verdict, worst_fos, explanation = bolt
 
     notes = []
     us = system_of(project)
@@ -496,7 +490,7 @@ def _harmonic_notes(project: Project, result) -> list[str]:
     ]
     near = [i for i, fn in enumerate(h.natural) if abs(freq - fn) <= 3 * h.damping * fn]
     if near:
-        i = near[0]
+        i = min(near, key=lambda i: abs(freq - h.natural[i]))
         notes.append(
             tr(
                 "{i}차 고유진동수 {fn:,.1f} Hz의 공진입니다. 공진 응답은 감쇠비(가정 {z:.1f}%)에 "
@@ -507,6 +501,15 @@ def _harmonic_notes(project: Project, result) -> list[str]:
                 z=h.damping * 100,
             )
         )
+    if h.natural[-1] < hi:
+        notes.append(
+            tr(
+                "고유진동수를 {n}개({top:,.0f} Hz까지)만 계산했습니다. 그보다 높은 진동수의 공진은 "
+                "결과에 나타나지 않으니, 필요하면 6단계에서 진동수 범위를 줄여 다시 해석하세요.",
+                n=len(h.natural),
+                top=float(h.natural[-1]),
+            )
+        )
     left_out = []
     if any(ld.kind in THERMAL_LOADS or ld.kind == LoadKind.TEMPERATURE for ld in project.loads):
         left_out.append(tr("열 조건"))
@@ -514,6 +517,8 @@ def _harmonic_notes(project: Project, result) -> list[str]:
         left_out.append(tr("강제 변위(움직이지 않는 지지로 봄)"))
     if any(b.preload for b in project.bolts):
         left_out.append(tr("볼트 예압"))
+    if any(ld.kind == LoadKind.GRAVITY for ld in project.loads):
+        left_out.append(tr("자중(흔들리지 않는 하중)"))
     if left_out:
         notes.append(
             tr(
@@ -522,6 +527,22 @@ def _harmonic_notes(project: Project, result) -> list[str]:
             )
         )
     return notes
+
+
+def _worst_bolt(result) -> tuple[Verdict, float, str] | None:
+    """(verdict, safety factor, explanation) of the most heavily loaded bolt."""
+    if not result.bolts:
+        return None
+    b = min(result.bolts, key=lambda b: b.safety_factor)
+    text = tr(
+        "부품은 견디지만 {name}({size} {grade})에 걸리는 힘이 볼트 강도에 비해 큽니다"
+        "(안전율 {fos:.2f}). 더 굵거나 등급이 높은 볼트, 또는 볼트 추가를 검토하세요.",
+        name=tr_data(b.name),
+        size=b.size,
+        grade=b.grade,
+        fos=b.safety_factor,
+    )
+    return verdict(b.safety_factor, BOLT_TARGET), b.safety_factor, text
 
 
 # beyond this equivalent plastic strain a part is permanently bent for practical purposes;
@@ -567,6 +588,13 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
         if permanent > 0
         else ""
     )
+    if not nl.unloaded:
+        summary.notes.append(
+            tr(
+                "하중을 뺀 뒤에 남는 변형(영구 변형)은 계산하지 못했습니다. 하중이 없으면 붙잡히지 않는 "
+                "부품이 있거나 빼는 계산이 수렴하지 않은 것입니다. 판정은 하중이 걸린 상태로 했습니다."
+            )
+        )
     kind = []
     if nl.plasticity:
         kind.append(tr("항복"))
@@ -634,11 +662,10 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
         return
     name = tr_data(worst_part.name)
     # ductile parts are judged on their plastic strain here, not on the linear safety
-    # factor (which is below 1 wherever the material yielded); brittle parts keep theirs
-    brittle = [p.verdict for p in summary.parts if not p.ductile]
-    floor = max(brittle, key=lambda v: _RANK[v]) if brittle else Verdict.OK
-    if worst_strain <= LOCAL_YIELD_STRAIN:
-        summary.verdict = max(floor, Verdict.WARN, key=lambda v: _RANK[v])
+    # factor (which is below 1 wherever the material yielded)
+    ductile_verdict = Verdict.WARN if worst_strain <= LOCAL_YIELD_STRAIN else Verdict.FAIL
+    if ductile_verdict == Verdict.WARN:
+        summary.verdict = Verdict.WARN
         summary.headline = tr(
             "{title} — 국부 항복 (소성 변형률 {strain:.2g}%)",
             title=VERDICT_STYLE[summary.verdict][0],
@@ -661,6 +688,25 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
             name=name,
             permanent=perm_text,
         )
+    # the yielding above is about the ductile parts: a brittle part or a bolt may be worse
+    worse = _worst_bolt(result)
+    fragile = [p for p in summary.parts if not p.ductile]
+    if fragile:
+        p = max(fragile, key=lambda p: (_RANK[p.verdict], -p.governing_fos))
+        if worse is None or _RANK[p.verdict] > _RANK[worse[0]]:
+            text = tr(
+                "취성재 {name}의 여유가 부족합니다(안전율 {fos:.2f}, 권장 {target:.1f} 이상). "
+                "휘지 않고 갑자기 깨질 수 있으니 형상이나 재료를 바꾸세요.",
+                name=tr_data(p.name),
+                fos=p.governing_fos,
+                target=p.target,
+            )
+            worse = p.verdict, p.governing_fos, text
+    if worse is not None and _RANK[worse[0]] > _RANK[ductile_verdict]:
+        summary.verdict, summary.governing_fos, text = worse
+        title = VERDICT_STYLE[summary.verdict][0]
+        summary.headline = f"{title} — {tr('안전율')} {summary.governing_fos:.2f}"
+        summary.explanation = f"{text} {summary.explanation}"
 
 
 @dataclass
@@ -823,11 +869,20 @@ def summarize_modal(project: Project, result) -> ModalSummary:
     freqs = result.frequencies
     f_op = project.operating_frequency
     notes = _contact_note(project)
-    if result.rigid_modes:
+    if result.rigid_modes and (project.fixtures or planes(project)):
+        notes.append(
+            tr(
+                "어느 방향으로도 붙잡히지 않은 움직임 {n}개(0 Hz)가 있어 제외했습니다. 실제로 붙잡혀 "
+                "있다면 고정이나 연결을 확인하세요.",
+                n=result.rigid_modes,
+            )
+        )
+    elif result.rigid_modes:
         notes.append(
             tr(
                 "고정이 없어 부품이 공중에 떠 있는 상태로 계산했습니다(자유 진동). "
-                "0 Hz에 해당하는 움직임 6개는 제외했습니다."
+                "0 Hz에 해당하는 움직임 {n}개는 제외했습니다.",
+                n=result.rigid_modes,
             )
         )
     if f_op <= 0:
@@ -865,6 +920,16 @@ def summarize_modal(project: Project, result) -> ModalSummary:
             op=f_op,
             gap=gap * 100,
         )
+    elif f_op > freqs[-1] * (1 + RESONANCE_WARN):
+        # nothing was computed near the excitation: that is not a clean bill of health
+        verdict = Verdict.WARN
+        text = tr(
+            "운전 진동수 {op:,.1f} Hz가 계산한 {n}개 진동수(최고 {f:,.1f} Hz)보다 높아 공진 "
+            "여부를 판정할 수 없습니다. 6단계에서 '구할 진동수 개수'를 늘려 다시 계산하세요.",
+            op=f_op,
+            n=len(freqs),
+            f=freqs[-1],
+        )
     else:
         verdict = Verdict.OK
         text = tr(
@@ -873,14 +938,6 @@ def summarize_modal(project: Project, result) -> ModalSummary:
             op=f_op,
             mode=closest + 1,
             f=freqs[closest],
-        )
-    if f_op > freqs[-1] * (1 + RESONANCE_WARN):
-        notes.append(
-            tr(
-                "운전 진동수가 계산한 {n}개 진동수보다 높습니다. 더 높은 차수의 진동수는 "
-                "확인하지 않았습니다.",
-                n=len(freqs),
-            )
         )
     title = VERDICT_STYLE[verdict][0]
     headline = tr(
@@ -992,14 +1049,15 @@ def summarize_thermal(project: Project, result, materials: dict) -> ThermalSumma
 
 def format_duration(seconds: float) -> str:
     """'45초', '12분 30초', '2시간 5분' — for times on screen and in reports."""
+    if seconds < 10:  # a short heating pulse: its steps are fractions of a second
+        return tr("{s}초", s=f"{seconds:.2g}")
     seconds = round(seconds)
     if seconds < 60:
         return tr("{s}초", s=seconds)
     if seconds < 3600:
         m, s = divmod(seconds, 60)
         return tr("{m}분 {s}초", m=m, s=s) if s else tr("{m}분", m=m)
-    h, rest = divmod(seconds, 3600)
-    m = rest // 60
+    h, m = divmod(round(seconds / 60), 60)
     return tr("{h}시간 {m}분", h=h, m=m) if m else tr("{h}시간", h=h)
 
 
@@ -1044,6 +1102,16 @@ def summarize_buckling(project: Project, result, pack: StandardPack) -> Buckling
             "(제작 오차·편심). 그래서 일반 강도보다 큰 여유(보통 3배 이상)를 권장합니다."
         )
     ]
+    heated = any(
+        ld.kind in THERMAL_LOADS or ld.kind == LoadKind.TEMPERATURE for ld in project.loads
+    )
+    if heated or any(b.preload for b in project.bolts):
+        notes.append(
+            tr(
+                "하중 배수는 볼트 체결력과 열하중까지 함께 그 배수로 키운 값입니다. 체결력·온도는 "
+                "그대로이고 다른 하중만 커지는 경우의 여유와는 다릅니다."
+            )
+        )
     static_fos = float(result.static.safety_factor.min())
     if static_fos < lam:
         notes.append(

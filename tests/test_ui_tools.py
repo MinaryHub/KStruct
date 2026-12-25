@@ -11,11 +11,12 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QAction, QDropEvent
-from PySide6.QtWidgets import QDoubleSpinBox
+from PySide6.QtWidgets import QDoubleSpinBox, QInputDialog, QPushButton
 
 from kstruct import diagnose
 from kstruct.fem import SolverError
 from kstruct.geometry import faces_of
+from kstruct.geometry.assembly import bounds
 from kstruct.geometry.face_info import face_at, similar_faces, tangent_faces
 from kstruct.geometry.samples import _box, bolted_plates, l_bracket, write_step
 from kstruct.model import (
@@ -376,7 +377,9 @@ def test_symmetry_button_and_templates_in_the_window(qtbot, monkeypatch, tmp_pat
     assert panel.items.item(0).text().startswith("대칭면")
 
     window.project.fixtures = [Fixture(FixtureKind.FIXED, [back])]
-    window.save_template("뒷면 고정")
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("뒷면 고정", True))
+    save = [b for b in panel.findChildren(QPushButton) if b.text() == "조건 묶음 저장…"]
+    save[0].click()
     assert "뒷면 고정" in window.template_names()
     window.project.fixtures = []
     assert window.apply_template("뒷면 고정") == (1, 0, 0)
@@ -385,3 +388,17 @@ def test_symmetry_button_and_templates_in_the_window(qtbot, monkeypatch, tmp_pat
     assert window.project.loads[-1].vector == (0, 0, -9810.0)
     window.undo()  # a template is one undoable edit
     assert not window.project.loads
+
+
+def test_floor_and_walls_hold_parts():
+    from kstruct.model import Floor, Wall
+
+    project = _stack(connected=False)
+    project.fixtures.clear()
+    assert diagnose.unheld_parts(project) == [0, 1]
+    lo, _ = bounds([project.parts[0].shape])
+    project.floor = Floor(float(lo[2]))
+    assert diagnose.unheld_parts(project) == [1]  # rests on the floor
+    assert diagnose.unheld_parts(project, bonded_only=True) == [0, 1]  # ...by contact only
+    project.walls = [Wall(axis=0, position=float(lo[0]), side=1, attached=True)]
+    assert 0 not in diagnose.unheld_parts(project, bonded_only=True)
