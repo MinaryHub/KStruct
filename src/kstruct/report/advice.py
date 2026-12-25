@@ -207,7 +207,7 @@ def design_advice(project: Project, result, summary) -> list[str]:
                 "몇 배 바꿀지는 바꾼 뒤 다시 해석해 확인하세요."
             )
         )
-        return lines
+        return lines + _bolts(weak_bolts)
     r = target / fos
     kind = tr("피로 안전율") if fatigue else tr("안전율")
     # rounded down: at the load factor as printed the target is met, not just missed

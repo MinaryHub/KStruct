@@ -477,6 +477,28 @@ def _slides_away(mesh: FEMesh, solver, contacts, u: np.ndarray) -> bool:
     return False
 
 
+SLID_OFF = 0.5  # sliding by more than this share of the contact area's length
+
+
+def _slid_off(contacts, u: np.ndarray) -> bool:
+    """True when an interface that slides as a whole went so far that the parts no longer
+    lie on each other where the model has them (the pairs stay those of the start). The
+    floor and the walls have no end to slide off."""
+    for cs in contacts:
+        between_parts = bool(cs.coefs[:, 3:].any())
+        if not (cs.gross and between_parts and cs.active.any()) or cs.place is None:
+            continue
+        weight = np.where(cs.active, np.maximum(cs.normal, 0.0), 0.0)
+        moved = np.einsum("p,pk,pki->i", weight, cs.sliding(u), cs.tcoefs[:, :, :3])
+        moved /= max(weight.sum(), 1e-300)
+        distance = float(np.linalg.norm(moved))
+        length = np.ptp(cs.place[cs.active] @ moved) / max(distance, 1e-300)
+        if distance > SLID_OFF * length:
+            log.info("contact: slid %.3g mm on an area %.3g mm long", distance, length)
+            return True
+    return False
+
+
 def _coarse_dofs(mesh: FEMesh) -> np.ndarray:
     corners = np.unique(mesh.tets[:, :4])
     return (corners[:, None] * 3 + np.arange(3)).ravel()
@@ -650,6 +672,8 @@ def solve_static(
                 ]
         else:
             u = released
+        if _slid_off(contacts, u):
+            raise SolverError("contact unstable")
     else:
         # the preload stage may already have factorized this matrix
         solve = unit_solver if unit_solver is not None else linear_solver()

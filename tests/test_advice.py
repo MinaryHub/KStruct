@@ -187,3 +187,20 @@ def test_a_swap_that_changes_the_stresses_is_not_called_missing():
     _, summary = _run(project, "coarse")
     (material,) = [line for line in summary.advice if "재료만 바꾼다면" in line]
     assert "후보" in material and "다시 해석" in material and "목록에" not in material
+
+
+def test_a_weak_bolt_is_named_beside_a_part_that_fails_under_preload():
+    """With a preload no factors are given for the part, and the bolt went missing with
+    them: its safety factor is as much the reader's concern as the part's."""
+    from kstruct.fem.bolts import BoltResult
+    from kstruct.model import Bolt
+    from kstruct.report.advice import design_advice
+
+    project = _bracket(20000.0)
+    result, summary = _run(project, "coarse")
+    assert summary.parts[0].governing_fos < summary.parts[0].target
+    hole = project.loads[0].faces[0]
+    project.bolts = [Bolt(hole, hole, "M10", "8.8", 5000.0)]
+    summary.bolts = [BoltResult("볼트 7", "M10", "8.8", 5000.0, 4900.0, 30000.0, 900.0, 640.0, 0.7)]
+    assert not linear_in_loads(project, result)
+    assert any("볼트 7" in line for line in design_advice(project, result, summary))
