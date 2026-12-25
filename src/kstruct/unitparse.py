@@ -85,6 +85,13 @@ _THOUSANDS = re.compile(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?")
 _DECIMAL_COMMA = re.compile(r"\d+,\d+")
 _MIXED = re.compile(r"^([+-]?)\s*(\d+)([ -])\s*(\d+)\s*/\s*(\d+)$")
 _INCHES = ("in", "inch", '"', "ft", "'")
+# "1 000" and "12 500.5" (a space, also a fixed-width one, between the thousands)
+_SPACED = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?:[ \u00a0\u2009\u202f]\d{3})+(?![\d,])")
+_LEADING_ZEROS = re.compile(r"(?<![\d.,])0+(?=\d)")
+_ARITHMETIC = re.compile(r"[\d.,+\-*/×÷^()\s]*(?:[eE][+-]?\d[\d.,+\-*/×÷^()\s]*)*")
+_FEET_INCHES = re.compile(
+    r"^([+-]?)\s*(\d+(?:\.\d+)?)\s*(?:'|ft)\s*-?\s*(\d.*?)\s*(?:\"|''|inch|in)$"
+)
 
 
 def _evaluate(node: ast.AST) -> float:
@@ -118,7 +125,11 @@ def _commas(match: re.Match) -> str:
 
 def arithmetic(text: str) -> float:
     """Value of a plain arithmetic expression (× and ÷ accepted; "1,500" and "1,5")."""
+    if not _ARITHMETIC.fullmatch(text):  # Python also reads 0x10, 1_000 and True
+        raise ValueError("not arithmetic")
+    text = _SPACED.sub(lambda m: re.sub(r"\s", "", m[0]), text)
     text = _NUMBER.sub(_commas, text)
+    text = _LEADING_ZEROS.sub("", text)
     text = text.replace("×", "*").replace("÷", "/").replace("^", "**")
     if not text.strip():
         raise ValueError("empty")
@@ -136,8 +147,10 @@ def arithmetic(text: str) -> float:
 def _mixed(text: str, unit: str) -> float | None:
     """ "1 1/2", and in inches also "1-1/2" (how drawings write it), as 1.5."""
     match = _MIXED.match(text.strip())
-    if match is None or (match[3] == "-" and unit not in _INCHES) or int(match[5]) == 0:
+    if match is None or (match[3] == "-" and unit not in _INCHES):
         return None
+    if not 0 < int(match[4]) < int(match[5]):
+        return None  # no fraction: "1 500/2" is half of 1500
     value = int(match[2]) + int(match[4]) / int(match[5])
     return -value if match[1] == "-" else value
 
@@ -160,7 +173,7 @@ def convert(value: float, source: str, target: str, difference: bool = False) ->
 
 def parse(text: str, unit: str = "", difference: bool = False) -> float:
     """Number typed into a box that shows `unit` ("" for a plain number)."""
-    text = text.strip()
+    text = text.strip().replace("\u2212", "-")  # the real minus sign, pasted from a text
     formula = text.startswith("=")
     if formula:
         text = text[1:]
@@ -170,6 +183,12 @@ def parse(text: str, unit: str = "", difference: bool = False) -> float:
         return arithmetic(text)  # no unit ("1e2" is a number, not 1 of unit "e2")
     except ValueError:
         pass
+    feet = _FEET_INCHES.match(text)
+    if feet is not None:  # 5' 6" and 5' 6 1/2"
+        inches = _mixed(feet[3], "in")
+        inches = arithmetic(feet[3]) if inches is None else inches
+        value = 12 * float(feet[2]) + inches
+        return convert(-value if feet[1] == "-" else value, "in", unit, difference)
     match = _SPLIT.match(text)
     expr, typed = match["expr"], match["unit"]
     value = None if formula or not typed else _mixed(expr, typed)

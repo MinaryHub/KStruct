@@ -30,7 +30,7 @@ class _Relay(QObject):
 
 
 _relay: _Relay | None = None
-_thread: threading.Thread | None = None  # of the last job started
+_threads: list[threading.Thread] = []  # of the jobs still computing, given up or not
 
 
 def prepare() -> None:
@@ -80,10 +80,9 @@ def run_job(
     """fn receives a progress callback; callbacks run on the UI thread. The progress
     callback raises Cancelled once the returned handle is cancelled; on_failed then
     receives that Cancelled."""
-    global _thread
     prepare()
     handle = JobHandle()
-    before = _thread
+    before = _alive()
 
     def tell(callback: Callable, *args) -> None:
         def deliver() -> None:
@@ -104,9 +103,10 @@ def run_job(
         try:
             # a job given up may still be inside a factorization: two at once would need
             # the memory twice
-            while before is not None and before.is_alive():
-                handle.check()
-                before.join(0.1)
+            for earlier in before:
+                while earlier.is_alive():
+                    handle.check()
+                    earlier.join(0.1)
             result = fn(progress)
             handle.check()  # cancelled during the last stage: drop the result
         except Cancelled as e:
@@ -118,11 +118,16 @@ def run_job(
         else:
             tell(on_done, result)
 
-    _thread = threading.Thread(target=run, name="kstruct-job")
-    _thread.start()
+    thread = threading.Thread(target=run, name="kstruct-job")
+    _threads[:] = [*before, thread]
+    thread.start()
     return handle
+
+
+def _alive() -> list[threading.Thread]:
+    return [t for t in _threads if t.is_alive()]
 
 
 def running() -> bool:
     """Whether a job is still computing (also one already given up)."""
-    return _thread is not None and _thread.is_alive()
+    return bool(_alive())

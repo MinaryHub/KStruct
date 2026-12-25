@@ -13,6 +13,7 @@ from kstruct.fem.fatigue import (
     LoadCycle,
     fatigue_check,
 )
+from kstruct.fem.floor import planes
 from kstruct.fem.singularity import CONCAVE_EDGE, KIND_NAMES, NONE, find_singularities
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
@@ -587,6 +588,13 @@ def _judge_nonlinear(summary: Summary, project: Project, result, singular, us: s
         if permanent > 0
         else ""
     )
+    if not nl.unloaded:
+        summary.notes.append(
+            tr(
+                "하중을 뺀 뒤에 남는 변형(영구 변형)은 계산하지 못했습니다. 하중이 없으면 붙잡히지 않는 "
+                "부품이 있거나 빼는 계산이 수렴하지 않은 것입니다. 판정은 하중이 걸린 상태로 했습니다."
+            )
+        )
     kind = []
     if nl.plasticity:
         kind.append(tr("항복"))
@@ -861,7 +869,15 @@ def summarize_modal(project: Project, result) -> ModalSummary:
     freqs = result.frequencies
     f_op = project.operating_frequency
     notes = _contact_note(project)
-    if result.rigid_modes:
+    if result.rigid_modes and (project.fixtures or planes(project)):
+        notes.append(
+            tr(
+                "어느 방향으로도 붙잡히지 않은 움직임 {n}개(0 Hz)가 있어 제외했습니다. 실제로 붙잡혀 "
+                "있다면 고정이나 연결을 확인하세요.",
+                n=result.rigid_modes,
+            )
+        )
+    elif result.rigid_modes:
         notes.append(
             tr(
                 "고정이 없어 부품이 공중에 떠 있는 상태로 계산했습니다(자유 진동). "

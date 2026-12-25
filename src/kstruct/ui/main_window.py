@@ -285,8 +285,8 @@ class MainWindow(QMainWindow):
         self.overview: CaseOverview | None = None
         # key numbers (by load case) of the run being shown and of the one before it, for
         # the "compared with last time" line
-        self._solved_numbers: dict[str, dict] | None = None
-        self.previous: dict[str, dict] | None = None
+        self._solved_numbers: dict[tuple[str, int], dict] | None = None
+        self.previous: dict[tuple[str, int], dict] | None = None
         # result kept for comparison: (label, mesh, result, summary) and what is shown
         self.reference: tuple | None = None
         self.compare_view: str | None = None  # None, "diff" (now − reference) or "ref"
@@ -568,7 +568,7 @@ class MainWindow(QMainWindow):
             if icon:
                 a.setIcon(theme.icon(icon))
                 self._icons.append((a, icon))
-            a.triggered.connect(slot)
+            a.triggered.connect(lambda: slot())  # without the `checked` Qt sends
             bar.addAction(a)
             if icon_only:
                 bar.widgetForAction(a).setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -577,7 +577,11 @@ class MainWindow(QMainWindow):
         action(tr("새로 시작"), self.new_project, "project.new", icon="new")
         action(tr("모델 열기"), self.open_file, "step.open", QKeySequence.StandardKey.Open, "open")
         action(tr("프로젝트 열기"), self.open_project, "project.open", icon="project")
-        action(tr("저장"), self.save_project, "project.save", QKeySequence.StandardKey.Save, "save")
+        save = action(
+            tr("저장"), self.save_project, "project.save", QKeySequence.StandardKey.Save, "save"
+        )
+        self.save_menu = QMenu(self)
+        save.setMenu(self.save_menu)  # the arrow beside the button
         self.undo_action = action(
             tr("실행 취소"), self.undo, "project.undo", QKeySequence.StandardKey.Undo, "undo", True
         )
@@ -738,7 +742,7 @@ class MainWindow(QMainWindow):
             a = QAction(text, self)
             a.setShortcut(QKeySequence(keys))
             a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            a.triggered.connect(slot)
+            a.triggered.connect(lambda: slot())  # without the `checked` Qt sends
             self.addAction(a)
             return a
 
@@ -748,6 +752,9 @@ class MainWindow(QMainWindow):
                 f"Alt+{i + 1}",
                 lambda _=False, step=i: self._go(step),
             )
+        self.save_menu.addAction(
+            shortcut(tr("다른 이름으로 저장…"), "Ctrl+Shift+S", self.save_project_as)
+        )
         shortcut(tr("메시 만들기"), "Ctrl+M", self.mesh_shortcut)
         shortcut(tr("해석 시작"), "F5", self.solve_shortcut)
         shortcut(
@@ -1311,26 +1318,26 @@ class MainWindow(QMainWindow):
 
     def save_project(self) -> bool:
         """Save (asking for a file name the first time). False when nothing was written."""
+        return self._save(self.project_path)
+
+    def save_project_as(self) -> bool:
+        """Save under another name and go on with that file."""
+        return self._save(None)
+
+    def _save(self, path: Path | None) -> bool:
         if self.project is None:
             return False
-        path = self.project_path
+        path = path or self._ask_project_file()
+        while path is not None:
+            try:
+                save_project(self.project, path, self.mesh)
+                break
+            except Exception as e:  # noqa: BLE001 (OSError, or OCP failing to write a shape)
+                log.exception("saving %s failed", path)
+                # its folder may be gone (a USB stick, a network drive): the work must
+                # still find a place
+                path = self._ask_project_file() if self._save_elsewhere(path, e) else None
         if path is None:
-            source = self.project.source_path
-            default = source.with_suffix(SUFFIX).name if source else ""
-            start = str(Path(prefs.last_dir() or ".") / default) if default else prefs.last_dir()
-            chosen, _ = QFileDialog.getSaveFileName(
-                self, tr("프로젝트 저장"), start, tr(PROJECT_FILTER, suffix=SUFFIX)
-            )
-            if not chosen:
-                return False
-            path = self._target(chosen, SUFFIX)
-            if path is None:
-                return False
-        try:
-            save_project(self.project, path, self.mesh)
-        except Exception as e:  # noqa: BLE001 (OSError, or OCP failing to write a shape)
-            log.exception("saving %s failed", path)
-            self.warn(self._not_written(path, e))
             return False
         self.project_path = path
         self._dirty = False
@@ -1338,6 +1345,27 @@ class MainWindow(QMainWindow):
         prefs.remember_file(path)
         self.statusBar().showMessage(tr("{file}에 저장했습니다.", file=path.name))
         return True
+
+    def _ask_project_file(self) -> Path | None:
+        source = self.project_path or self.project.source_path
+        default = source.with_suffix(SUFFIX).name if source else ""
+        start = str(Path(prefs.last_dir() or ".") / default) if default else prefs.last_dir()
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, tr("프로젝트 저장"), start, tr(PROJECT_FILTER, suffix=SUFFIX)
+        )
+        return self._target(chosen, SUFFIX) if chosen else None
+
+    def _save_elsewhere(self, path: Path, error: Exception) -> bool:
+        """The project could not be written: say so, and whether to try another place."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("확인이 필요합니다"))
+        box.setText(self._not_written(path, error))
+        elsewhere = box.addButton(tr("다른 곳에 저장…"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr("닫기"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(elsewhere)
+        box.exec()
+        return box.clickedButton() is elsewhere
 
     def _target(self, chosen: str | Path, extension: str) -> Path | None:
         """The file to write for a name chosen in a file dialog. The dialog asked about
@@ -1594,6 +1622,8 @@ class MainWindow(QMainWindow):
         self.result = self.summary = None
         self.case_results = self.overview = None
         self._update_nav()
+        if self.nav.currentRow() == STEP_RESULT and not self._restoring:
+            self._go(STEP_SOLVE)  # its verdict and colours are of what is no more
 
     def _project_changed(self) -> None:
         self._dirty = True
@@ -2603,7 +2633,19 @@ class MainWindow(QMainWindow):
             case=tr_data(case),
         )
 
-    def _key_numbers(self) -> dict[str, dict] | None:
+    def _case_keys(self) -> list[tuple[str, int]]:
+        """(name, how many cases before it have that name) of the cases solved: two may
+        bear the same name."""
+        names = [name for name, _, _ in self.case_results or []]
+        return [(name, names[:i].count(name)) for i, name in enumerate(names)]
+
+    def _shown_key(self) -> tuple[str, int]:
+        for key, (_, r, _) in zip(self._case_keys(), self.case_results or [], strict=True):
+            if r is self.result:
+                return key
+        return self._shown_case(), 0
+
+    def _key_numbers(self) -> dict[tuple[str, int], dict] | None:
         """What this strength run came to in each load case, for the comparison with the
         next one."""
         if not isinstance(self.summary, Summary):
@@ -2611,14 +2653,16 @@ class MainWindow(QMainWindow):
         swept = self.result.harmonic is not None
         cases = self.case_results or [(self._shown_case(), self.result, self.summary)]
         return {
-            name: {
+            key: {
                 "label": self._run_label(name),
                 "swept": swept,  # a vibration response is no load that stands still
                 "fos": s.governing_fos,
                 "disp": s.max_disp,
                 "stress": max(x.max_stress for x in s.parts),
             }
-            for name, _, s in cases
+            for key, (name, _, s) in zip(
+                self._case_keys() or [self._shown_key()], cases, strict=True
+            )
         }
 
     def _comparison_line(self) -> str | None:
@@ -2627,7 +2671,7 @@ class MainWindow(QMainWindow):
         s, r = self.summary, self.result
         if not isinstance(s, Summary) or self.showing_envelope or self._trial_material:
             return None
-        prev = (self.previous or {}).get(self._shown_case())
+        prev = (self.previous or {}).get(self._shown_key())
         if prev is None or prev["swept"] != (r.harmonic is not None):
             return None
         if r.harmonic is not None and r.harmonic_frequency != r.harmonic.governing:

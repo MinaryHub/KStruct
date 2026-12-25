@@ -491,3 +491,53 @@ def test_unsaved_work_is_written_down_before_a_long_run(qtbot, held, monkeypatch
     _start_held(window, qtbot, held)
     assert prefs.pending_autosave() is not None
     held.release.set()
+
+
+def test_a_result_that_no_longer_holds_is_not_left_on_the_screen(qtbot):
+    """A run that ended behind the dialog of an own material opened step 7; the new material
+    then discarded the result, but its verdict and colours stayed."""
+    window = _window(qtbot)
+    _solve(window, qtbot)
+    assert window.nav.currentRow() == mw.STEP_RESULT
+    window.project.parts[0].material_id = "s355"
+    window._project_changed()
+    assert window.result is None and window.nav.currentRow() == mw.STEP_SOLVE
+
+
+def test_cases_of_the_same_name_are_compared_each_with_its_own(qtbot):
+    window = _window(qtbot)
+    first = window.project.loads[0]
+    twice = Load(LoadKind.FORCE, first.faces, vector=(0.0, 0.0, -2000.0))
+    window.project.cases.append(LoadCase(window.project.cases[0].name, [twice]))
+    window._project_changed()
+    _solve(window, qtbot)
+    _solve(window, qtbot)
+    assert len(window.previous) == 2
+    for i in range(2):
+        window.select_case(i)
+        assert "+0.0%" in window._comparison_line()
+
+
+def test_every_abandoned_job_counts_as_running():
+    """Only the last thread was looked at: a solve given up earlier went on beside the next
+    one, and closing the window left the program running."""
+    from kstruct.ui import worker
+
+    release = threading.Event()
+    order = []
+
+    def slow(progress):
+        release.wait(30)
+        order.append("slow")
+
+    worker.run_job(slow, lambda r: None, lambda e: None).detach()
+    worker.run_job(lambda p: order.append("cancelled"), lambda r: None, lambda e: None).cancel()
+    qt_wait = threading.Event()
+    qt_wait.wait(0.5)  # the second one gives up waiting for the first
+    third = worker.run_job(lambda p: order.append("third"), lambda r: None, lambda e: None)
+    qt_wait.wait(0.3)
+    assert worker.running() and order == []
+    release.set()
+    for thread in list(worker._threads):
+        thread.join(10)
+    assert order == ["slow", "third"] and not worker.running() and not third.cancelled

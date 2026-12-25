@@ -125,3 +125,58 @@ def test_number_box_takes_units_and_arithmetic(qtbot):
     box.setSpecialValueText("자동")
     box.setValue(0)
     assert box.valueFromText("자동") == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "unit", "value"),
+    [
+        ("05", "mm", 5.0),
+        ("1 000", "N", 1000.0),
+        ("12 500.5 N", "kN", 12.5005),
+        ("1 500/2", "N", 750.0),  # not 1 + 500/2
+        ("\u22125", "mm", -5.0),
+        ("5' 6\"", "in", 66.0),
+        ("5' 6 1/2\"", "in", 66.5),
+        ("5ft 6in", "mm", 1676.4),
+    ],
+)
+def test_numbers_as_people_write_them(text, unit, value):
+    assert parse(text, unit) == pytest.approx(value)
+
+
+@pytest.mark.parametrize("text", ["0x10", "True", "1_000", "1 2", "10 000 2"])
+def test_what_only_a_programmer_reads_as_a_number_is_refused(text):
+    with pytest.raises(ValueError):
+        parse(text, "mm")
+
+
+def test_number_box_keeps_the_value_it_shows_rounded(qtbot):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from kstruct.ui.unit_spin import UnitSpinBox
+
+    box = UnitSpinBox()
+    qtbot.addWidget(box)
+    box.setDecimals(2)
+    box.setRange(-1e6, 1e6)
+    box.setSuffix(" MPa")
+    box.selectAll()
+    QTest.keyClicks(box, "4 kPa")
+    for _ in range(3):  # Enter again read "0.00" back
+        QTest.keyClick(box, Qt.Key.Key_Return)
+        assert box.value() == pytest.approx(0.004) and box.text() == "0.004 MPa"
+    changes = []
+    box.setValue(-10 / 25.4)
+    box.valueChanged.connect(changes.append)
+    box.interpretText()
+    assert box.value() == pytest.approx(-10 / 25.4, rel=1e-9) and not changes
+    for value, text in (
+        (1234.5678, "1234.57"),
+        (0.0, "0.00"),
+        (12.0, "12.00"),
+        (1e-6, "0.000001"),
+        (-1e-7, "0.00"),
+    ):
+        box.setValue(value)
+        assert box.text() == f"{text} MPa"

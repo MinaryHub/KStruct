@@ -121,6 +121,7 @@ def main() -> None:
 
     from PySide6.QtWidgets import QApplication
 
+    from kstruct.i18n import tr
     from kstruct.ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
@@ -134,8 +135,16 @@ def main() -> None:
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     # work that was not saved comes first, also when a file was double-clicked
-    if not window.offer_recovery() and args:
-        window.load(Path(args[0]))
+    if not window.offer_recovery():
+        if args:
+            window.load(Path(args[0]))
+    elif args:
+        window.warn(
+            tr(
+                "복구한 작업을 먼저 열었습니다. '{file}' 파일은 이 작업을 저장한 뒤에 여세요.",
+                file=Path(args[0]).name,
+            )
+        )
     code = app.exec()
     from kstruct.ui import worker
 

@@ -83,8 +83,10 @@ def test_failed_save_is_reported_and_keeps_the_window_open(window, monkeypatch, 
 
     window.project_path = tmp_path / "gone" / "x.kst"  # the folder was removed meanwhile
     window._dirty = True
+    told = []
+    monkeypatch.setattr(window, "_save_elsewhere", lambda path, e: told.append(path.name))
     assert not window.save_project()
-    assert window._dirty and "x.kst" in window.warnings[0]
+    assert window._dirty and told == ["x.kst"]
 
     monkeypatch.setattr(QMessageBox, "exec", lambda box: 0)
     monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.buttons()[0])  # save
@@ -92,7 +94,31 @@ def test_failed_save_is_reported_and_keeps_the_window_open(window, monkeypatch, 
     event = QCloseEvent()
     window.closeEvent(event)
     window.ask_before_close = False
-    assert not event.isAccepted() and len(window.warnings) == 2
+    assert not event.isAccepted() and len(told) == 2
+
+
+def test_work_finds_another_place_when_its_folder_is_gone(window, monkeypatch, tmp_path):
+    """The project of a USB stick pulled out could not be saved anywhere any more."""
+    from PySide6.QtWidgets import QMessageBox
+
+    window.project_path = tmp_path / "gone" / "x.kst"
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: shown.append(box.text()) or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.defaultButton())
+    _choose(monkeypatch, tmp_path / "safe.kst")
+    assert window.save_project()
+    assert "x.kst" in shown[0]
+    assert window.project_path == tmp_path / "safe.kst" and window.project_path.is_file()
+
+
+def test_save_as_goes_on_with_the_new_file(window, monkeypatch, tmp_path):
+    window.project_path = tmp_path / "a.kst"
+    assert window.save_project()
+    _choose(monkeypatch, "")  # the dialog was cancelled
+    assert not window.save_project_as() and window.project_path == tmp_path / "a.kst"
+    _choose(monkeypatch, tmp_path / "b.kst")
+    assert window.save_project_as() and window.project_path == tmp_path / "b.kst"
+    assert {p.name for p in tmp_path.glob("*.kst")} == {"a.kst", "b.kst"}
 
 
 def test_report_and_export_say_when_nothing_was_written(window, monkeypatch, tmp_path):

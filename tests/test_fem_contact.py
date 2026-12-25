@@ -373,3 +373,85 @@ def test_a_block_lying_on_a_soft_strip_weighs_on_it_in_full():
     # a block that only lies on the strip does not stiffen it: a little more than bonded
     assert tip(lying) == pytest.approx(tip(bonded), rel=0.1)
     assert tip(lying) <= tip(bonded)
+
+
+def _on_rubber(below: ConnectionKind, above: ConnectionKind, friction: float) -> Project:
+    """A soft strip fixed at one end with two steel blocks stacked on its free end."""
+    strip, block = _box(0, 0, 0, 60, 20, 10), _box(35, 0, 10, 25, 20, 10)
+    top = _box(40, 2, 20, 15, 15, 10)
+    p = Project(parts=[Part(0, "strip", strip), Part(1, "block", block), Part(2, "top", top)])
+
+    def on(part, point):
+        return FaceRef(part, face_at(p.parts[part].shape, point))
+
+    p.fixtures = [Fixture(FixtureKind.FIXED, [on(0, (0, 10, 5))])]
+    p.connections = [
+        Connection(below, [on(0, (37, 10, 10))], [on(1, (37, 10, 10))]),
+        Connection(above, [on(1, (45, 10, 20))], [on(2, (45, 10, 20))]),
+    ]
+    for joint in p.connections:
+        joint.friction = friction if joint.kind == ConnectionKind.CONTACT else 0.0
+    p.loads = [Load(LoadKind.GRAVITY, [], vector=(0.0, 0.0, -9810.0))]
+    return p
+
+
+def test_steel_blocks_on_soft_rubber_weigh_what_they_weigh():
+    """Rubber of 5 MPa under steel: with the joint between the blocks as springs of 1e6
+    times the stiffness of steel round-off took 1 % of the weight, and stabilising springs
+    sized by the steel held a quarter of it (or the friction solve ended "unstable")."""
+    bonded, contact = ConnectionKind.BONDED, ConnectionKind.CONTACT
+    rubber = Material("r", "r", "plastic", 5.0, 0.45, 1.2e-9, 20.0, 25.0)
+    materials = {0: rubber, 1: STEEL, 2: STEEL}
+    weight = 9810 * (60 * 20 * 10 * 1.2e-9 + (25 * 20 * 10 + 15 * 15 * 10) * 7.85e-9)
+    mesh = generate_mesh(_on_rubber(bonded, bonded, 0.0), "coarse")
+    glued = solve_static(_on_rubber(bonded, bonded, 0.0), mesh, materials)
+    sag = {}
+    for below, above, friction in (
+        (contact, bonded, 0.0),
+        (contact, bonded, 0.3),
+        (bonded, contact, 0.3),
+        (contact, contact, 0.3),
+    ):
+        r = solve_static(_on_rubber(below, above, friction), mesh, materials)
+        assert r.reactions[0][2] == pytest.approx(weight, rel=2e-4)
+        assert r.contact_converged
+        sag[below, above, friction] = -r.displacement[:, 2].min()
+    # steel resting on steel sinks with it like one glued piece; loose on the strip the
+    # blocks stiffen it less, so it sags a little more
+    glued_sag = -glued.displacement[:, 2].min()
+    assert sag[bonded, contact, 0.3] == pytest.approx(glued_sag, rel=1e-3)
+    assert glued_sag < sag[contact, bonded, 0.3] < 1.1 * glued_sag
+    assert sag[contact, contact, 0.3] == pytest.approx(sag[contact, bonded, 0.3], rel=1e-3)
+    assert sag[contact, bonded, 0.0] >= sag[contact, bonded, 0.3]
+
+
+@pytest.mark.parametrize("thickness, modulus", [(12.0, 2_600.0), (6.0, 210_000.0)])
+def test_a_box_on_a_sagging_shelf_does_not_slide_by_itself(thickness, modulus):
+    """Nothing pushes the box sideways: as the shelf bends under it every pair slips a
+    little, and cut back pair by pair those forces add up to the grip in a sweep that has
+    not settled. That was taken for the whole box sliding off ("contact unstable")."""
+    shelf, box = _box(0, 0, 0, 200, 60, thickness), _box(110, 5, thickness, 80, 50, 60)
+    project = Project(parts=[Part(0, "shelf", shelf), Part(1, "box", box)])
+    top = (150, 30, thickness)
+    project.connections = [
+        Connection(
+            ConnectionKind.CONTACT,
+            [FaceRef(0, face_at(shelf, top))],
+            [FaceRef(1, face_at(box, top))],
+            friction=0.3,
+        )
+    ]
+    root = [FaceRef(0, face_at(shelf, (0, 30, thickness / 2)))]
+    project.fixtures = [Fixture(FixtureKind.FIXED, root)]
+    project.loads = [Load(LoadKind.GRAVITY, [], vector=(0.0, 0.0, -9810.0))]
+    material = Material("m", "m", "steel", modulus, 0.3, 7.85e-9, 250.0, 400.0)
+    mesh = generate_mesh(project, "coarse")
+    rough = solve_static(project, mesh, {0: material, 1: STEEL})
+    assert rough.contact_converged
+    weight = 9810 * 7.85e-9 * (200 * 60 * thickness + 80 * 50 * 60)
+    assert rough.reactions[0] == pytest.approx([0.0, 0.0, weight], abs=1e-3 * weight)
+    # friction between them changes next to nothing
+    project.connections[0].friction = 0.0
+    smooth = solve_static(project, mesh, {0: material, 1: STEEL})
+    sag = [-r.displacement[:, 2].min() for r in (rough, smooth)]
+    assert sag[0] == pytest.approx(sag[1], rel=0.01)

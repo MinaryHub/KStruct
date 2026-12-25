@@ -107,3 +107,40 @@ def test_long_bars_that_cross_stop_exactly_where_their_edges_meet(offset):
     assert drop_distance(project, 0) == pytest.approx(145.0)
     for lower, overlap in ((145.0, False), (147.0, True)):
         assert intersects(body(a).moved(lower * down), body(b), 1e-3) is overlap
+
+
+@pytest.mark.parametrize(
+    ("moving", "still", "gap"),
+    [
+        ((0, 0, 30, 50, 50, 20), (0, 0, 0, 50, 50, 20), 10.0),  # the same outline
+        ((0, 0, 30, 6, 1, 5), (4, 0, 0, 6, 1, 5), 25.0),  # two sides flush, half over it
+        ((-10, 0, 30, 40, 5, 5), (0, 0, 0, 20, 5, 5), 25.0),  # a bar across, as deep
+        ((0, 0, 30, 6, 6, 5), (6, 0, 0, 6, 6, 5), np.inf),  # alongside, side by side
+        ((0, 0, 30, 6, 6, 5), (6, 6, 0, 6, 6, 5), np.inf),  # corner to corner
+    ],
+)
+def test_parts_with_flush_sides_do_not_pass_through_each_other(moving, still, gap):
+    a, b = body(_box(*moving)), body(_box(*still))
+    assert travel(a, [b], [0, 0, -1], 200.0, TOL) == pytest.approx(min(gap, 200.0))
+    assert travel(b, [a], [0, 0, 1], 200.0, TOL) == pytest.approx(min(gap, 200.0))
+
+
+def test_travel_of_random_boxes_is_exact():
+    """Corners on a coarse grid: flush sides, common corners and overlaps all occur."""
+    rng = np.random.default_rng(1)
+    for _ in range(60):
+        lo, hi = (np.sort(rng.integers(0, 6, (2, 2, 3)), axis=1)[:, k] for k in range(2))
+        hi = np.maximum(hi, lo + 1)
+        a, b = (
+            body(_box(*map(float, low), *map(float, high - low)))
+            for low, high in zip(lo, hi, strict=True)
+        )
+        for axis in range(3):
+            for sign in (1, -1):
+                over = all(
+                    lo[0][k] < hi[1][k] and lo[1][k] < hi[0][k] for k in range(3) if k != axis
+                )
+                gap = lo[1][axis] - hi[0][axis] if sign > 0 else lo[0][axis] - hi[1][axis]
+                expected = float(gap) if over and gap >= 0 else 20.0
+                u = np.eye(3)[axis] * sign
+                assert travel(a, [b], u, 20.0, TOL) == pytest.approx(expected, abs=1e-6)

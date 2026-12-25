@@ -304,6 +304,28 @@ def factorized(K: sp.csr_matrix):
     return solve
 
 
+def definite_solver(K: sp.csr_matrix):
+    """Direct solver of K when it is positive definite, else None (also when K is too
+    large to factorize): a proof that no eigenvalue has crossed zero."""
+    n = K.shape[0]
+    if PARDISO_MIN_DOF <= n <= PARDISO_MAX_DOF and pardiso.available():
+        return factorized(K)
+    if n > DIRECT_SOLVER_MAX_DOF:
+        return None
+    try:
+        lu = spla.splu(
+            K.tocsc(),
+            permc_spec="MMD_AT_PLUS_A",
+            options={"SymmetricMode": True, "DiagPivotThresh": 0.0},
+        )
+    except RuntimeError:  # exactly singular
+        return None
+    # pivoted on the diagonal alone the signs of U's diagonal are those of the eigenvalues
+    if not np.array_equal(lu.perm_r, lu.perm_c) or not np.all(lu.U.diagonal() > 0):
+        return None
+    return lu.solve
+
+
 def solve_spd(K: sp.csr_matrix, f: np.ndarray, near_null: np.ndarray) -> np.ndarray:
     """Solve K x = f once for a symmetric positive definite K (free DOFs only)."""
     return make_solver(K, near_null)(f)

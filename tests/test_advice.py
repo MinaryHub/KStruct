@@ -151,3 +151,39 @@ def test_candidate_for_a_crushed_brittle_part_is_strong_enough_both_ways():
     for m in standards.materials().values():
         if not m.ductile and _capacity(m, True) < part.target * 500:
             assert m.name not in summary.advice[-1]
+
+
+def test_a_wall_is_not_thinned_below_what_the_repeated_load_needs():
+    """Static factor 5.7, fatigue 3.1: thinned by the static one the plate would fail."""
+    plate = _box(0, 0, 0, 100, 30, 4)
+    project = Project(parts=[Part(0, "판", plate, "s235")], load_cycle="reversed")
+    project.fixtures = [Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(plate, (0, 15, 2)))])]
+    end = [FaceRef(0, face_at(plate, (100, 15, 2)))]
+    project.loads = [Load(LoadKind.FORCE, end, vector=(0, 0, -36.0))]
+    _, summary = _run(project, "coarse")
+    part = summary.parts[0]
+    assert part.governing_fos > 3 * part.target > part.fatigue_fos > part.target
+    assert not any("줄여도" in line for line in summary.advice)
+    # a fifth of the load: room to spare both ways, scaled by the fatigue factor
+    project.loads = [Load(LoadKind.FORCE, end, vector=(0, 0, -7.2))]
+    _, summary = _run(project, "coarse")
+    part = summary.parts[0]
+    (thinner,) = [line for line in summary.advice if "줄여도" in line]
+    t = 4.0 * math.sqrt(part.target / part.fatigue_fos)
+    assert "피로 안전율" in thinner and f"{t:.3g} mm" in thinner
+
+
+def test_a_swap_that_changes_the_stresses_is_not_called_missing():
+    """Stronger steels are in the list; next to an elastic support the swap is just not
+    exact, so they are named with the advice to run it again."""
+    plate = _box(0, 0, 0, 200, 30, 5)
+    project = Project(parts=[Part(0, "판", plate, "s235")])
+    tip = [FaceRef(0, face_at(plate, (200, 15, 2.5)))]
+    project.fixtures = [
+        Fixture(FixtureKind.FIXED, [FaceRef(0, face_at(plate, (0, 15, 2.5)))]),
+        Fixture(FixtureKind.ELASTIC, tip, stiffness=1.0),
+    ]
+    project.loads = [Load(LoadKind.FORCE, tip, vector=(0, 0, -120.0))]
+    _, summary = _run(project, "coarse")
+    (material,) = [line for line in summary.advice if "재료만 바꾼다면" in line]
+    assert "후보" in material and "다시 해석" in material and "목록에" not in material

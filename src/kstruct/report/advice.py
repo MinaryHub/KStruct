@@ -133,17 +133,20 @@ def design_advice(project: Project, result, summary) -> list[str]:
         and worst.fatigue_fos < fos
         and worst.fatigue_verdict != Verdict.OK
     )
+    weak_bolts = [b for b in summary.bolts if b.safety_factor < BOLT_TARGET]
     if fatigue:
         fos = worst.fatigue_fos
     harmonic = getattr(result, "harmonic", None) is not None
-    generous = not fatigue and all(
-        s.governing_fos >= GENEROUS * s.target and s.verdict == Verdict.OK for s in summary.parts
+    # room to spare under the repeated load as well: thinned by the static factor alone a
+    # plate with a fatigue factor of 3.1 came out at 0.8
+    generous = not (fatigue or weak_bolts) and all(
+        _margin(s) >= GENEROUS and s.verdict == Verdict.OK for s in summary.parts
     )
     if worst.verdict == Verdict.OK and not generous and not fatigue:
-        return []
+        return _bolts(weak_bolts)
     node = worst.fatigue_node if fatigue else worst.governing_node
     if node < 0:
-        return []
+        return _bolts(weak_bolts)
     where = _location(project, result.mesh, worst, node)
     name = tr_data(worst.name)
     lines = []
@@ -178,13 +181,17 @@ def design_advice(project: Project, result, summary) -> list[str]:
         )
     if generous:
         if where["thickness"] is not None and not harmonic and linear_in_loads(project, result):
+            repeated = worst.fatigue_fos is not None and worst.fatigue_fos < fos
+            if repeated:
+                fos = worst.fatigue_fos
             r = target / fos
             lines.append(
                 tr(
-                    "여유가 큽니다(안전율 {fos:.1f}, 권장 {target:.1f}). 하중이 확실하다면 가장 약한 "
+                    "여유가 큽니다({kind} {fos:.1f}, 권장 {target:.1f}). 하중이 확실하다면 가장 약한 "
                     "곳의 벽(두께 {t})을 약 {b}까지 줄여도 권장값을 만족합니다(굽힘을 받는 벽 기준의 "
                     "선형 비례 추정이며, 당김·누름을 받는 벽이면 더 얇아도 됩니다). 줄인 뒤 다시 "
                     "해석해 확인하세요.",
+                    kind=tr("피로 안전율") if repeated else tr("안전율"),
                     fos=fos,
                     target=target,
                     t=fmt(us, "length", where["thickness"], ".3g"),
@@ -222,18 +229,7 @@ def design_advice(project: Project, result, summary) -> list[str]:
             target=target,
         )
     )
-    weak_bolts = [b for b in summary.bolts if b.safety_factor < BOLT_TARGET]
-    if weak_bolts:
-        b = min(weak_bolts, key=lambda b: b.safety_factor)
-        lines.append(
-            tr(
-                "볼트 {name}은(는) 따로 봐야 합니다(안전율 {fos:.2f}, 권장 {target:.1f}): 더 굵거나 "
-                "등급이 높은 볼트를 쓰거나 볼트를 더하세요.",
-                name=tr_data(b.name),
-                fos=b.safety_factor,
-                target=BOLT_TARGET,
-            )
-        )
+    lines += _bolts(weak_bolts)
     if harmonic:
         return lines  # thickness or material also move the natural frequencies
     if where["thickness"] is not None:
@@ -255,6 +251,21 @@ def design_advice(project: Project, result, summary) -> list[str]:
     return lines
 
 
+def _bolts(weak: list) -> list[str]:
+    if not weak:
+        return []
+    b = min(weak, key=lambda b: b.safety_factor)
+    return [
+        tr(
+            "볼트 {name}은(는) 따로 봐야 합니다(안전율 {fos:.2f}, 권장 {target:.1f}): 더 굵거나 "
+            "등급이 높은 볼트를 쓰거나 볼트를 더하세요.",
+            name=tr_data(b.name),
+            fos=b.safety_factor,
+            target=BOLT_TARGET,
+        )
+    ]
+
+
 def _materials(project: Project, result, worst, r: float) -> list[str]:
     """Materials strong enough for the same stresses (exact swaps only)."""
     from kstruct.whatif import why_not_exact
@@ -265,19 +276,30 @@ def _materials(project: Project, result, worst, r: float) -> list[str]:
     if current is None:
         return []
     needed = worst.capacity * r
-    fits = []
+    fits, near = [], []  # near: strong enough, but the stresses change with the swap
     for m in standards.project_materials(project).values():
         if m.ductile != current.ductile or m.id == current.id:
             continue
         capacity = _capacity(m, worst.crushing)
-        if capacity < needed or why_not_exact(project, result, m) is not None:
+        if capacity < needed or (not m.ductile and not _holds(result, worst, m)):
             continue
-        if not m.ductile and not _holds(result, worst, m):
-            continue
-        fits.append((capacity, tr_data(pack.material_name(m))))
+        exact = why_not_exact(project, result, m) is None
+        (fits if exact else near).append((capacity, tr_data(pack.material_name(m))))
     strength = (
         tr("항복강도") if current.ductile else tr("압축강도") if worst.crushing else tr("인장강도")
     )
+    if near and not fits:
+        near.sort()
+        return [
+            tr(
+                "재료만 바꾼다면 {strength} {need} 이상이 필요합니다(지금 {now}). 후보: {names}. "
+                "이 모델은 재료를 바꾸면 응력 분포도 달라질 수 있으니 바꾼 뒤 다시 해석해 확인하세요.",
+                strength=strength,
+                need=fmt(us, "stress", needed, ",.0f"),
+                now=fmt(us, "stress", worst.capacity, ",.0f"),
+                names=", ".join(n for _, n in near[:3]),
+            )
+        ]
     if not fits:
         return [
             tr(

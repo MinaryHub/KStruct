@@ -168,5 +168,7 @@
  "주변 온도는 절대영도(−273.15 °C)보다 높아야 합니다.": "The ambient temperature must be above absolute zero (−273.15 °C).",
  "온도 하중이 있지만 재료의 열팽창 계수가 0이라 힘이 생기지 않습니다. 재료에 열팽창 계수를 넣어 주세요.": "There is a temperature load, but the material's thermal expansion coefficient is 0, so it causes no forces. Enter a thermal expansion coefficient for the material.",
  "하중이 너무 큽니다. 적용한 하중의 {pct:g} %도 버티지 못하고 무너집니다. 하중의 크기와 단위, 재료와 치수를 확인하세요.": "The load is far too large. The part collapses before it carries even {pct:g} % of it. Check the size and unit of the load, the material and the dimensions.",
- "진동시킬 하중이 없습니다. 4단계에서 하중을 넣어 주세요.": "There is no load to vibrate. Add loads in step 4."
+ "진동시킬 하중이 없습니다. 4단계에서 하중을 넣어 주세요.": "There is no load to vibrate. Add loads in step 4.",
+ "하중을 {n:,.0f}배로 키워도 좌굴이 생기지 않습니다. 좌굴은 압축을 받는 가늘거나 얇은 부품에서 확인하세요.": "There is no buckling even with the loads {n:,.0f} times larger. Check buckling on slender or thin parts under compression.",
+ "좌굴 하중을 찾지 못했습니다. 하중이 부품을 주로 당기고 있어 누르는 쪽의 좌굴이 훨씬 큰 하중에서만 생기는 모델일 수 있습니다. 누르는 하중만 남긴 하중 케이스로 다시 확인하세요.": "The buckling load was not found. The loads may mostly pull on the parts, so that what is compressed buckles only at much larger loads. Check again with a load case that keeps only the compressing loads."
 }

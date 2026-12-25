@@ -60,6 +60,7 @@ from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import (
     AXIS_LOADS,
     GRAVITY,
+    THERMAL_LOADS,
     AnalysisKind,
     Bolt,
     ConnectionKind,
@@ -90,7 +91,7 @@ from kstruct.ui.dialogs import (
 )
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
 from kstruct.ui.response_curve import ResponseCurve
-from kstruct.ui.unit_spin import UnitSpinBox
+from kstruct.ui.unit_spin import UnitSpinBox, same
 from kstruct.unitparse import convert
 from kstruct.units import fmt, quantity, system_of
 
@@ -516,7 +517,7 @@ class OpenStep(StepPanel):
         conn = QVBoxLayout(self.conn_box)
         conn.addWidget(_hint(topic("connection.bonded").short))
         detect = QPushButton(tr("맞닿은 면 자동으로 찾기"))
-        detect.clicked.connect(app.detect_connections)
+        detect.clicked.connect(lambda: app.detect_connections())
         conn.addWidget(with_help(detect, "connection.bonded"))
         self.connections = QListWidget()
         self.connections.setMaximumHeight(110)
@@ -709,9 +710,10 @@ class OpenStep(StepPanel):
             return
         wall = project.walls[row]
         length = quantity(system_of(project), "length")
+        position = length.parse(self.wall_position.value())
         new = Wall(
             wall.axis,
-            length.parse(self.wall_position.value()),
+            wall.position if same(position, wall.position) else position,
             wall.side,
             bool(self.wall_mode.currentData()),
             float(self.wall_friction.value()),
@@ -869,6 +871,8 @@ class OpenStep(StepPanel):
             return
         length = quantity(system_of(project), "length")
         height = length.parse(self.floor_height.value())
+        if same(height, project.floor.height):
+            height = project.floor.height
         friction = float(self.floor_friction.value())
         if (height, friction) == (project.floor.height, project.floor.friction):
             return
@@ -1242,7 +1246,7 @@ class MaterialStep(StepPanel):
             return
         mass = quantity(system_of(self.app.project), "mass").parse(self.mass.value())
         new = mass if mass > 0 else None
-        if new != part.mass:
+        if new != part.mass and not (new and part.mass and same(new, part.mass)):
             part.mass = new
             self.changed.emit()
 
@@ -1371,7 +1375,7 @@ class _FaceListStep(StepPanel):
 def _template_row(app: MainWindow) -> QWidget:
     """Save the fixtures and loads as a template / put a template on this model."""
     save = QPushButton(tr("조건 묶음 저장…"))
-    save.clicked.connect(app.save_template)
+    save.clicked.connect(lambda: app.save_template())  # (not with `checked` as its name)
     use = QPushButton(tr("조건 묶음 불러오기…"))
     use.clicked.connect(app.choose_template)
     return with_help(_row(save, use), "fixture.template")
@@ -1540,7 +1544,7 @@ class LoadStep(_FaceListStep):
         self.case.currentIndexChanged.connect(self._case_chosen)
         self.case.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         case_add = QPushButton(tr("추가"))
-        case_add.clicked.connect(self._add_case)
+        case_add.clicked.connect(lambda: self._add_case())
         case_rename = QPushButton(tr("이름"))
         case_rename.clicked.connect(self._rename_case)
         self.case_remove = QPushButton(tr("삭제"))
@@ -1718,7 +1722,11 @@ class LoadStep(_FaceListStep):
 
     def _add_case(self, name: str | None = None) -> None:
         project = self.app.project
-        name = name or tr("하중 케이스 {n}", n=len(project.cases) + 1)
+        if name is None:  # (a case may have been removed: the next free number)
+            taken = {case.name for case in project.cases}
+            n = len(project.cases) + 1
+            while (name := tr("하중 케이스 {n}", n=n)) in taken:
+                n += 1
         project.cases.append(LoadCase(name))
         project.active_case = len(project.cases) - 1
         self.changed.emit()
@@ -1729,8 +1737,12 @@ class LoadStep(_FaceListStep):
         name, ok = QInputDialog.getText(
             self.window(), tr("케이스 이름"), tr("이름"), text=case.name
         )
-        if ok and name.strip():
-            case.name = name.strip()
+        name = name.strip()
+        if ok and name:
+            if any(c.name == name for c in self.app.project.cases if c is not case):
+                self.app.warn(tr("'{name}' 케이스가 이미 있습니다. 다른 이름을 쓰세요.", name=name))
+                return
+            case.name = name
             self.changed.emit()
             self.refresh()
 
@@ -1836,6 +1848,9 @@ class LoadStep(_FaceListStep):
         v = self._internal_value(kind)
         refs = self.app.viewer.selection
         project = self.app.project
+        if v == 0 and kind not in (LoadKind.TEMPERATURE, *THERMAL_LOADS):
+            self.app.warn(tr("크기가 0인 하중은 아무 작용도 하지 않습니다. 크기를 입력하세요."))
+            return
         if kind == LoadKind.FORCE:
             _, axis, sign = DIRECTIONS[self.direction.currentIndex()]
             if axis is None:
@@ -2164,7 +2179,7 @@ class SolveStep(StepPanel):
         self.transient.toggled.connect(self._thermal_changed)
         hform.addRow(with_help(self.transient, "analysis.transient"))
         self.duration = UnitSpinBox()
-        self.duration.setRange(1, 1e7)
+        self.duration.setRange(0.01, 1e7)
         self.duration.setDecimals(0)
         self.duration_unit = QComboBox()
         self.duration_unit.addItem(tr("초"), 1.0)
@@ -2426,12 +2441,16 @@ class SolveStep(StepPanel):
     def _thermal_changed(self) -> None:
         project = self.app.project
         temperature = quantity(system_of(project), "temperature")
-        project.thermal_duration = (
+        duration = (
             self.duration.value() * self.duration_unit.currentData()
             if self.transient.isChecked()
             else 0.0
         )
-        project.initial_temperature = temperature.parse(self.initial.value())
+        if not same(duration, project.thermal_duration):
+            project.thermal_duration = duration
+        initial = temperature.parse(self.initial.value())
+        if not same(initial, project.initial_temperature):
+            project.initial_temperature = initial
         self._show_thermal(project)
         self.changed.emit()
         self.refresh()
@@ -2441,6 +2460,7 @@ class SolveStep(StepPanel):
         project.damping_ratio = self.damping.value() / 100
         project.harmonic_range = (self.f_min.value(), self.f_max.value())
         self.changed.emit()
+        self.refresh()  # the checklist looks at the range
 
     def _modal_changed(self) -> None:
         project = self.app.project

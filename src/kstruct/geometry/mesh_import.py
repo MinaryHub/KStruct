@@ -80,7 +80,18 @@ def _by_group(name, vertices, triangles, groups) -> list[tuple[str, np.ndarray, 
     """OBJ groups are parts in some files and patches of one surface in others: parts when
     each of them is closed."""
     parts = [triangles[groups == g] for g in np.unique(groups)]
-    if len(parts) > 1 and all(_clean(vertices, t).is_watertight for t in parts):
+    shells = [_clean(vertices, t) for t in parts] if len(parts) > 1 else []
+    if shells and all(s.is_watertight for s in shells):
+        # One facing the other way than the rest is a cavity of the group around it, which
+        # `_bodies` cuts out, or else a mirrored part.
+        volumes = np.array([s.volume for s in shells])
+        turned = (volumes > 0) != (volumes[np.argmax(np.abs(volumes))] > 0)
+        for i in np.flatnonzero(turned):
+            around = [j for j in np.flatnonzero(~turned) if _encloses(shells[j], shells[i])]
+            if around:
+                j = min(around, key=lambda j: abs(volumes[j]))
+                parts[j], parts[i] = np.concatenate([parts[j], parts[i]]), None
+        parts = [t for t in parts if t is not None]
         return [(name, vertices, t) for t in parts]
     return [(name, vertices, triangles)]
 
@@ -107,9 +118,76 @@ def _clean(vertices: np.ndarray, triangles: np.ndarray):
 
     mesh = trimesh.Trimesh(vertices, triangles, process=True, validate=False)
     mesh.merge_vertices()
-    mesh.update_faces(mesh.nondegenerate_faces() & mesh.unique_faces())
+    mesh.update_faces(mesh.nondegenerate_faces())
+    both = mesh.copy()
+    mesh.update_faces(mesh.unique_faces())
     mesh.remove_unreferenced_vertices()
+    if not mesh.is_watertight:
+        for inside_out in (False, True):
+            apart = _apart(both, inside_out)
+            if apart is not None and apart.is_watertight:
+                return apart
     return mesh
+
+
+def _apart(mesh, inside_out: bool):
+    """The mesh with its bodies on vertices of their own, for bodies that touch along whole
+    triangles or edges (two boxes with the same outline, stacked): there more than two
+    triangles meet at an edge, and the two facing each other in the contact look like one
+    stored twice. Around such an edge, the two triangles with material between them belong
+    to the same body (inside_out: the triangles face into the material). None when the
+    windings do not tell."""
+    import trimesh
+
+    faces = np.asarray(mesh.faces)
+    # the same triangle twice, facing the same way
+    first = np.argmin(faces, axis=1)[:, None]
+    turned = np.take_along_axis(faces, (first + np.arange(3)) % 3, axis=1)
+    _, keep = np.unique(turned, axis=0, return_index=True)
+    faces = faces[np.sort(keep)]
+    points = np.asarray(mesh.vertices)
+    start = faces.ravel()
+    end = np.roll(faces, -1, axis=1).ravel()
+    opposite = np.roll(faces, -2, axis=1).ravel()
+    owner = np.repeat(np.arange(len(faces)), 3)
+    lo, hi = np.minimum(start, end), np.maximum(start, end)
+    order = np.lexsort((hi, lo))
+    cuts = np.flatnonzero((np.diff(lo[order]) != 0) | (np.diff(hi[order]) != 0)) + 1
+    first, last = np.r_[0, cuts], np.r_[cuts, len(order)]
+    if np.any(np.add.reduceat(np.where(start[order] == lo[order], 1, -1), first)):
+        return None  # an open edge, or triangles that disagree about the outside
+    simple = first[last - first == 2]
+    pairs = [np.stack([owner[order[simple]], owner[order[simple + 1]]], axis=1)]
+    crowded = np.flatnonzero(last - first > 2)
+    if len(crowded) == 0:
+        return None  # nothing to tell apart
+    for group in (order[first[k] : last[k]] for k in crowded):
+        forward = start[group] == lo[group]
+        a, b = points[lo[group[0]]], points[hi[group[0]]]
+        along = (b - a) / np.linalg.norm(b - a)
+        out = points[opposite[group]] - a
+        out -= np.outer(out @ along, along)
+        x = out[0] / np.linalg.norm(out[0])
+        angle = np.arctan2(out @ np.cross(along, x), out @ x)
+        for i in np.flatnonzero(forward):
+            # A triangle running a -> b faces larger angles, so its material is at smaller
+            # ones, up to the first triangle running b -> a.
+            back = (angle[i] - angle[~forward]) % (2 * np.pi)
+            if inside_out:
+                back = 2 * np.pi - back
+            back[back < 1e-9] = 2 * np.pi  # the one lying on it is the other body's
+            back[2 * np.pi - back < 1e-9] = 2 * np.pi
+            pairs.append(owner[[[group[i], group[~forward][np.argmin(back)]]]])
+    bodies = trimesh.graph.connected_components(
+        np.concatenate(pairs), nodes=np.arange(len(faces)), min_len=1
+    )
+    vertices, triangles, count = [], [], 0
+    for body in sorted(bodies, key=lambda f: np.min(f)):
+        used, own = np.unique(faces[np.sort(body)], return_inverse=True)
+        vertices.append(points[used])
+        triangles.append(own.reshape(-1, 3) + count)
+        count += len(used)
+    return trimesh.Trimesh(np.concatenate(vertices), np.concatenate(triangles), process=False)
 
 
 def _bodies(mesh) -> list[tuple[object, list]]:
@@ -144,12 +222,7 @@ def _bodies(mesh) -> list[tuple[object, list]]:
         around = [
             j
             for j, other in enumerate(shells)
-            if j != i
-            and not inward[j]
-            and other.is_watertight
-            and np.all(other.bounds[0] <= s.bounds[0])
-            and np.all(other.bounds[1] >= s.bounds[1])
-            and _contains(other, s.vertices[0])
+            if j != i and not inward[j] and other.is_watertight and _encloses(other, s)
         ]
         if around:
             home[i] = min(around, key=lambda j: abs(shells[j].volume))
@@ -158,6 +231,14 @@ def _bodies(mesh) -> list[tuple[object, list]]:
         for i, s in enumerate(shells)
         if i not in home
     ]
+
+
+def _encloses(outer, inner) -> bool:
+    return bool(
+        np.all(outer.bounds[0] <= inner.bounds[0])
+        and np.all(outer.bounds[1] >= inner.bounds[1])
+        and _contains(outer, inner.vertices[0])
+    )
 
 
 def _contains(shell, point: np.ndarray) -> bool:
@@ -224,13 +305,14 @@ def load_mesh(path: str | Path) -> Project:
             bodies.append((name if len(found) == 1 else f"{name} - {k + 1}", outer, cavities))
     names = _unique([name for name, _, _ in bodies], path.stem)
     for i, (name, (_, mesh, cavities)) in enumerate(zip(names, bodies, strict=True)):
-        if len(mesh.faces) > MAX_TRIANGLES:
+        count = len(mesh.faces) + sum(len(c.faces) for c in cavities)
+        if count > MAX_TRIANGLES:
             raise GeometryImportError(
                 tr(
                     "'{name}'의 삼각형이 {n:,}개로 너무 많습니다 "
                     "(최대 {limit:,}개). CAD에서 STEP으로 저장하거나, 메시를 단순화해 주세요.",
                     name=name,
-                    n=len(mesh.faces),
+                    n=count,
                     limit=MAX_TRIANGLES,
                 )
             )

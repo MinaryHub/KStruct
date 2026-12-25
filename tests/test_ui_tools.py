@@ -11,7 +11,7 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QAction, QDropEvent
-from PySide6.QtWidgets import QDoubleSpinBox
+from PySide6.QtWidgets import QDoubleSpinBox, QInputDialog, QPushButton
 
 from kstruct import diagnose
 from kstruct.fem import SolverError
@@ -377,7 +377,9 @@ def test_symmetry_button_and_templates_in_the_window(qtbot, monkeypatch, tmp_pat
     assert panel.items.item(0).text().startswith("대칭면")
 
     window.project.fixtures = [Fixture(FixtureKind.FIXED, [back])]
-    window.save_template("뒷면 고정")
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("뒷면 고정", True))
+    save = [b for b in panel.findChildren(QPushButton) if b.text() == "조건 묶음 저장…"]
+    save[0].click()
     assert "뒷면 고정" in window.template_names()
     window.project.fixtures = []
     assert window.apply_template("뒷면 고정") == (1, 0, 0)

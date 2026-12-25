@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+STRAIGHT = 1e-6  # sine of the bend below which a polygon's point lies on a straight side
+
 
 def _normal(points: np.ndarray) -> np.ndarray:
     """Newell's normal: right for concave polygons too (length = 2 x area)."""
@@ -35,7 +37,14 @@ def triangulate(points: np.ndarray) -> list[tuple[int, int, int]]:
 
     eps = 1e-12 * size
     if all(turn(i - 1, i, (i + 1) % n) >= -eps for i in range(n)):
-        return [(0, k, k + 1) for k in range(1, n - 1)]
+        # A fan from a corner whose two neighbours are real corners too: a point in the
+        # middle of a straight side (the edge of the face beside it ends there) would give
+        # a triangle without area, and dropping that leaves a hole.
+        side = np.linalg.norm(np.roll(p, -1, axis=0) - p, axis=1)
+        real = [turn(i - 1, i, (i + 1) % n) > STRAIGHT * side[i - 1] * side[i] for i in range(n)]
+        start = next((i for i in range(n) if real[i - 1] and real[(i + 1) % n]), None)
+        if start is not None:
+            return [((start, (start + k) % n, (start + k + 1) % n)) for k in range(1, n - 1)]
     left = list(range(n))
     out = []
     while len(left) > 3:

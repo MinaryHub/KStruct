@@ -368,6 +368,24 @@ def _exact_solver(st: _Stiffness) -> Callable | None:
     return run
 
 
+def _contact_basis(c: Constraints, contacts, free: np.ndarray, near_null: np.ndarray):
+    """(T, near-null space of the unknowns) with the ties and pins eliminated from a contact
+    solve, u_free = T y; (None, near_null) where they stay penalty springs: no equations,
+    equations that cannot be eliminated, or one that ends on a node of a contact's slave
+    side, where K u - f would be the force of both."""
+    if not c.penalty_rows:
+        return None, near_null
+    joined = np.unique(np.concatenate([dofs.ravel() for dofs in c.penalty_rows]))
+    pressed = np.concatenate([cs.dofs[:, :3].ravel() for cs in contacts])
+    if np.isin(pressed, joined).any():
+        return None, near_null
+    eliminated = c.elimination()
+    if eliminated is None:
+        return None, near_null
+    T, unknowns = eliminated
+    return T[free].tocsr(), near_null[np.searchsorted(free, unknowns)]
+
+
 # Contact solves put tiny springs to the ground on every free DOF (ContactSolver.
 # stabilizer) so that parts held by contact alone are not singular. On a soft structure
 # that deflects far they would carry a real share of the load (a POM bracket gave 40 % of
@@ -389,7 +407,9 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
     plain pass only removes a share s / (k + s) of the springs' load, slow on a soft
     structure). None when it does not settle: a part that only the springs hold moves as
     far again on every pass (and so does the turn of a gross-sliding part about its bolt,
-    which the friction model leaves to them)."""
+    which the friction model leaves to them). The solver keeps the anchors the returned
+    solution was solved with (what its springs pull with is measured from them); without a
+    solution they go back to the ground."""
     from kstruct.fem.contact import Anderson
 
     free = solver.free
@@ -397,7 +417,8 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
     accel = Anderson(STAB_DEPTH)
     x = solver.stab_anchor.copy()
     first = None
-    best = (np.inf, u)
+    best = (np.inf, u, x)
+    settled = None  # anchors of the solution returned
     try:
         for k in range(STAB_PASSES):
             g = u[free]
@@ -407,9 +428,10 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
             if moved <= STAB_TOL * max(biggest, 1e-30):
                 if k:
                     log.info("contact: stabilising springs let go of in %d re-solves", k)
+                settled = x
                 return u
             if moved / max(biggest, 1e-30) < best[0]:
-                best = (moved / max(biggest, 1e-30), u)
+                best = (moved / max(biggest, 1e-30), u, x)
             if first is None:
                 first = moved
             elif biggest > 10.0 * size or (k >= STAB_STALL and moved > 0.5 * first):
@@ -420,11 +442,12 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
             u = solver.solve(f, keep, offset)[0]
         if best[0] <= STAB_ACCEPT:
             log.info("contact: stabilising springs let go of to %.2g of the solution", best[0])
+            settled = best[2]
             return best[1]
         log.warning("contact: stabilising springs not let go of after %d passes", STAB_PASSES)
         return None
     finally:
-        solver.stab_anchor = np.zeros(len(free))
+        solver.stab_anchor = np.zeros(len(free)) if settled is None else settled
 
 
 GROSS_HOLD = 1e-3  # stabilising force on a sliding part above this share of its grip
@@ -556,18 +579,18 @@ def solve_static(
                 st.solver = guarded
         return st.solver
 
-    contact_solver = (
-        ContactSolver(
-            Kp,
+    contact_solver = None
+    if contacts:
+        basis, modes = _contact_basis(c, contacts, free, near_null)
+        contact_solver = ContactSolver(
+            Kp if basis is None else K,
             free,
             contacts,
-            lambda A: make_solver(A.tocsr(), near_null),
+            lambda A: make_solver(A.tocsr(), modes),
             scale,
-            stabilizer_springs(project, mesh, K, c.wall_dofs)[free],
+            stabilizer_springs(project, mesh, materials, K, c.wall_dofs)[free],
+            basis,
         )
-        if contacts
-        else None
-    )
 
     f_preload = np.zeros(n_dof)  # the bolt tightening, applied before the other loads
     if any(c.bolt.preload for c in connectors):
@@ -650,8 +673,12 @@ def solve_static(
         residual = residual + pull
         pairs = [cs.links(u, contact_solver.alpha, contact_solver.alpha_t) for cs in contacts]
         rows = sp.vstack([C for C, _ in pairs], format="csr")
-        links = rows, np.concatenate([force for _, force in pairs])
-        ends = np.cumsum([0] + [len(force) for _, force in pairs])
+        # of each set's rows the first are the normals, the rest the two tangents
+        rubbing = [
+            np.arange(len(q)) >= cs.active.sum() for cs, (_, q) in zip(contacts, pairs, strict=True)
+        ]
+        links = rows, np.concatenate([q for _, q in pairs]), np.concatenate(rubbing)
+        ends = np.cumsum([0] + [len(q) for _, q in pairs])
     support, reactions, carried = c.support_forces(residual, u, links)
     applied = f_mech.reshape(-1, 3).sum(axis=0)
     floor_state = floor_reaction = None

@@ -89,6 +89,7 @@ class NonlinearInfo:
     increments: int
     iterations: int
     limit_reason: str = ""  # why the load was not carried in full
+    unloaded: bool = True  # False: taking the load away did not work out (permanent None)
 
     @property
     def completed(self) -> bool:
@@ -570,7 +571,11 @@ def solve_nonlinear(
     contacts = (
         _Contacts(contact_sets, CONTACT_PENALTY_FACTOR * scale, n_dof) if contact_sets else None
     )
-    stab = stabilizer_springs(project, mesh, K0, c.wall_dofs) if contacts is not None else None
+    stab = (
+        stabilizer_springs(project, mesh, materials, K0, c.wall_dofs)
+        if contacts is not None
+        else None
+    )
     space = _Space(c, mesh, K0.diagonal(), K_bolts, contacts, stab)
     preload = np.array([bc.bolt.preload for bc in connectors]) if connectors else np.zeros(0)
     if preload.any():
@@ -584,6 +589,9 @@ def solve_nonlinear(
     if not np.any(f_mech) and not np.any(space.u_set) and dT is None and not preload.any():
         raise SolverError(tr("하중이 없습니다. 힘, 압력, 중력 또는 온도 하중을 추가하세요."))
     size = float(np.ptp(mesh.nodes, axis=0).max())
+    # past this the part is running away (collapse): half its size beyond what the fixtures
+    # themselves move it, with large deformations (a strip curling up) twice its size
+    runaway = (2.0 if large else 0.5) * size + float(np.abs(space.u_set).max())
     max_newton = MAX_NEWTON + (CONTACT_EXTRA_ITERATIONS if contacts is not None else 0)
 
     # thermal strain also ramps with λ: it is part of the load
@@ -678,7 +686,7 @@ def solve_nonlinear(
                 step_du = 0.5 * step_du
             u = trial_u
             counts["iterations"] += 1
-            if np.abs(u).max() > 0.5 * size:
+            if np.abs(u).max() > runaway:
                 raise NotCarried("runaway displacement")
         raise NotCarried("no convergence")
 
@@ -838,7 +846,7 @@ def solve_nonlinear(
         np.add.at(force, dofs % 3, support[dofs])
         wall_reactions[i] = force
 
-    permanent = None
+    permanent, unloaded = None, True
     if plastic and state[1].max() > 0 and lam >= 1.0 - 1e-9:
         report(0.94, tr("하중을 뺀 뒤 남는 변형 계산 중"))
         moved_dofs = np.flatnonzero(space.u_set)
@@ -854,13 +862,16 @@ def solve_nonlinear(
             loading = _Path(f_base, pushed, 0.0, 0.0, 0.0, 1.0)
         try:
             for start, target in ((1.0, 0.5), (0.5, 0.0)):
+                if contacts is not None:
+                    contacts.new_increment()
                 u, state, _ = increment(target, u, state, start, loading)
-            if np.abs(u).max() > size:
+            if np.abs(u).max() > max(size, runaway):
                 raise NotCarried("runaway displacement")
             # with bolts: what remains of the working load, the bolts still tight
             permanent = (u - (u_tight if u_tight is not None else 0.0)).reshape(-1, 3)
         except (NotCarried, SolverError):  # nothing else holds the part, for example
             log.info("nonlinear: unloading did not converge; no permanent deformation")
+            unloaded = False
     thermal_scale(lam)  # leave the element data as loaded
 
     info = NonlinearInfo(
@@ -869,6 +880,7 @@ def solve_nonlinear(
         load_factor=lam,
         plastic_strain=peeq,
         permanent=permanent,
+        unloaded=unloaded,
         increments=counts["increments"],
         iterations=counts["iterations"],
         limit_reason=limit_reason,

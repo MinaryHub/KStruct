@@ -3,7 +3,10 @@
 `travel` says how far a part can move along a direction before it touches another part:
 every surface point of one is cast along the movement onto the other's triangles, both
 ways round, and every edge of one is met with every edge of the other (two bars that
-cross touch with no corner of either near the other). `limit`
+cross touch with no corner of either near the other). Where the outlines run along each
+other (two boxes with flush sides) every corner is on a rim of the other and no edges
+cross: there a point just inside the face tells the parts ahead from those alongside.
+`limit`
 moves a part toward a target one axis at a time, each as far as it is free to go, so a
 part pushed against another stops there and slides along it instead of going through.
 
@@ -34,7 +37,6 @@ class Body:
     normals: np.ndarray  # (m, 3) outward (not unit length)
     lo: np.ndarray
     hi: np.ndarray
-    corners: int = 0  # the first ones of `points` are the corners, the rest lie on edges
     # (k, 2) triangle numbers on either side of every edge that is a corner of the surface
     # (not a diagonal inside a flat face), and (k, 2, 3) its ends
     sides: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), int))
@@ -65,7 +67,6 @@ def body(shape: TopoDS_Shape) -> Body:
     keys = np.sort(edges, axis=2).reshape(-1, 2)
     _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
     rim = (counts[inverse.ravel()] == 1).reshape(-1, 3)
-    corners = len(points)
     # points along the triangle edges, so that an edge crossing a face is seen
     step = max(float(np.max(hi - lo)) / EDGE_SAMPLES, 1e-9)
     a = triangles.reshape(-1, 3)
@@ -81,7 +82,7 @@ def body(shape: TopoDS_Shape) -> Body:
     # tessellate() winds every triangle outward (reversed faces are flipped)
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     ends, sides = _edges(triangles, normals)
-    return Body(points, triangles, rim, normals, lo, hi, corners, sides, ends)
+    return Body(points, triangles, rim, normals, lo, hi, sides, ends)
 
 
 def _edges(triangles: np.ndarray, normals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -146,11 +147,30 @@ def _crossings(ours: np.ndarray, theirs: np.ndarray, tol: float) -> float:
 RIM = 1e-6  # a point this close (barycentric) to a face's edge only grazes the face
 
 
-def _gaps(points, triangles, rim, tol: float) -> float:
+INWARD = 1e-3  # how far inside its face (share of the triangle) a corner is looked at
+
+
+def _just_inside(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """((k, 3) points a little inside each triangle at its corners and halfway along its
+    sides, (k, 3) those corners and halfway points themselves)."""
+    halfway = 0.5 * (triangles + np.roll(triangles, -1, axis=1))
+    at = np.concatenate([triangles, halfway], axis=1)
+    inside = at + INWARD * (triangles.mean(axis=1, keepdims=True) - at)
+    return inside.reshape(-1, 3), at.reshape(-1, 3)
+
+
+def _gaps(points, triangles, rim, tol: float, at=None) -> float:
     """Smallest distance from the points down (-Z) onto the triangles below them; inf when
     none is below. A point that only meets a face at the face's edge (the parts slide
-    along each other in contact) does not count; inner triangle edges do."""
+    along each other in contact) does not count; inner triangle edges do. at: measure from
+    these places instead, which the points stand for (_just_inside)."""
     if len(points) == 0 or len(triangles) == 0:
+        return np.inf
+    lo, hi = triangles.reshape(-1, 3).min(axis=0), triangles.reshape(-1, 3).max(axis=0)
+    over = np.all((points[:, :2] >= lo[:2] - tol) & (points[:, :2] <= hi[:2] + tol), axis=1)
+    over &= points[:, 2] >= lo[2] - tol
+    points, at = points[over], None if at is None else at[over]
+    if len(points) == 0:
         return np.inf
     a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
     det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
@@ -160,31 +180,78 @@ def _gaps(points, triangles, rim, tol: float) -> float:
     lo = np.minimum(np.minimum(a, b), c)[:, :2] - tol
     hi = np.maximum(np.maximum(a, b), c)[:, :2] + tol
     best = np.inf
-    chunk = max(1, 2_000_000 // max(len(a), 1))
-    for start in range(0, len(points), chunk):
-        p = points[start : start + chunk, None, :2]
-        r, t = np.nonzero(np.all((p >= lo) & (p <= hi), axis=2))
-        if len(r) == 0:
-            continue
-        q = points[start + r]
+    for r, t in _near(points[:, :2], lo, hi):
+        q = points[r]
         A, B, C, D = a[t], b[t], c[t], det[t]
-        l1 = (
-            (q[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (C[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1])
-        ) / D
-        l2 = (
-            (B[:, 0] - A[:, 0]) * (q[:, 1] - A[:, 1]) - (q[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-        ) / D
+        l1, l2 = _weights(q, A, B, C, D)
         bary = np.stack([1.0 - l1 - l2, l1, l2], axis=1)  # weights of A, B, C
         need = np.where(rim[t], RIM, -1e-9)  # weight of A belongs to edge (B, C), ...
         hit = np.all(bary >= need, axis=1)
+        if at is None:
+            # corner on corner: the parts may lie side by side there (with a face cut into
+            # triangles from that corner no side of the middle ones is a rim); where they
+            # do not, the points just inside tell
+            hit &= bary.max(axis=1) < 1 - RIM
         if not hit.any():
             continue
+        if at is not None:
+            q = at[r]
+            l1, l2 = _weights(q, A, B, C, D)
         z = A[:, 2] + l1 * (B[:, 2] - A[:, 2]) + l2 * (C[:, 2] - A[:, 2])
         gap = (q[:, 2] - z)[hit]
         gap = gap[gap >= -tol]
         if len(gap):
             best = min(best, float(gap.min()))
     return best
+
+
+PAIRS = 1_000_000  # point-box pairs looked at in one go
+
+
+def _near(points: np.ndarray, lo: np.ndarray, hi: np.ndarray):
+    """The pairs (point numbers, box numbers) of the points (n, 2) inside the boxes lo..hi
+    (m, 2), in batches: the boxes are sorted into a grid, so that a finely meshed curved
+    part is not tried point by point against every triangle."""
+    if len(points) == 0 or len(lo) == 0:
+        return
+    low, high = lo.min(axis=0), hi.max(axis=0)
+    # cells about as large as a box, but no more than a box count's worth of them
+    cells = np.clip(np.ceil(np.sqrt(len(lo))), 1, 128)
+    size = np.maximum(np.median(hi - lo, axis=0), (high - low) / cells)
+    size = np.maximum(size, 1e-300)
+    n = np.floor((high - low) / size).astype(int) + 1
+    first = np.floor((lo - low) / size).astype(int)
+    span = np.minimum(np.floor((hi - low) / size).astype(int), n - 1) - first + 1
+    count = span[:, 0] * span[:, 1]
+    box = np.repeat(np.arange(len(lo)), count)
+    k = np.arange(len(box)) - np.repeat(np.cumsum(count) - count, count)
+    cell = (first[box, 0] + k // span[box, 1]) * n[1] + first[box, 1] + k % span[box, 1]
+    order = np.argsort(cell, kind="stable")
+    box, starts = box[order], np.searchsorted(cell[order], np.arange(n[0] * n[1] + 1))
+    inside = np.flatnonzero(np.all((points >= low) & (points <= high), axis=1))
+    at = np.minimum(np.floor((points[inside] - low) / size).astype(int), n - 1)
+    at = at[:, 0] * n[1] + at[:, 1]
+    count = starts[at + 1] - starts[at]
+    total = np.cumsum(count)
+    begin = 0
+    while begin < len(inside):
+        done = total[begin - 1] if begin else 0
+        end = max(int(np.searchsorted(total, done + PAIRS, side="right")), begin + 1)
+        some = count[begin:end]
+        r = np.repeat(inside[begin:end], some)
+        k = np.arange(len(r)) - np.repeat(np.cumsum(some) - some, some)
+        t = box[np.repeat(starts[at[begin:end]], some) + k]
+        hit = np.all((points[r] >= lo[t]) & (points[r] <= hi[t]), axis=1)
+        if hit.any():
+            yield r[hit], t[hit]
+        begin = end
+
+
+def _weights(q, a, b, c, det):
+    """Barycentric weights of b and c at q, seen from above."""
+    l1 = (q[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (q[:, 1] - a[:, 1])
+    l2 = (b[:, 0] - a[:, 0]) * (q[:, 1] - a[:, 1]) - (q[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
+    return l1 / det, l2 / det
 
 
 def _frame(u: np.ndarray) -> np.ndarray:
@@ -196,6 +263,13 @@ def _frame(u: np.ndarray) -> np.ndarray:
     x /= np.linalg.norm(x)
     y = np.cross(z, x)
     return np.array([x, y, z])
+
+
+SIDEWAYS = 1e-9  # a face whose normal has no more than this along the movement slides past
+
+
+def _along(normals: np.ndarray, u: np.ndarray) -> np.ndarray:
+    return normals @ u / np.maximum(np.linalg.norm(normals, axis=1), 1e-300)
 
 
 def travel(moving: Body, others: list[Body], u, reach: float, tol: float) -> float:
@@ -213,21 +287,25 @@ def travel(moving: Body, others: list[Body], u, reach: float, tol: float) -> flo
         # only faces met from outside: theirs facing against the movement, ours facing
         # along it (a part that already overlaps leaves through faces met from inside)
         keep = np.all((tris.max(axis=1) >= swept_lo) & (tris.min(axis=1) <= swept_hi), axis=1)
-        keep &= other.normals @ u < 0
-        pts = other.points[: other.corners]
-        pts = pts[np.all((pts >= swept_lo) & (pts <= swept_hi), axis=1)]
-        own_pts = moving.points[: moving.corners]
-        facing = moving.normals @ u > 0
+        against = _along(other.normals, u) < -SIDEWAYS
+        keep &= against
+        facing = _along(moving.normals, u) > SIDEWAYS
         own_tris = moving.triangles[facing]
-        flip = np.diag([1.0, 1.0, -1.0])  # their points move up into our faces
-        best = min(
-            best,
-            # our points run into their faces; their points into ours (going the other way)
-            _gaps(own_pts @ R.T, tris[keep] @ R.T, other.rim[keep], tol),
-            _gaps(pts @ R.T @ flip, own_tris @ R.T @ flip, moving.rim[facing], tol),
+        ahead = np.all(
+            (own_tris.max(axis=1) + reach * np.maximum(u, 0) >= other.lo - tol)
+            & (own_tris.min(axis=1) + reach * np.minimum(u, 0) <= other.hi + tol),
+            axis=1,
         )
+        F = R.T @ np.diag([1.0, 1.0, -1.0])  # their points move up into our faces
+        ours, theirs = own_tris[ahead], tris[keep]
+        own_rim, their_rim = moving.rim[facing][ahead], other.rim[keep]
+        # our corners run into their faces; theirs into ours (going the other way)
+        for a, b, rim, turn in ((ours, theirs, their_rim, R.T), (theirs, ours, own_rim, F)):
+            corners = np.unique(a.reshape(-1, 3), axis=0)
+            best = min(best, _gaps(corners @ turn, b @ turn, rim, tol))
+            inside, at = _just_inside(a)
+            best = min(best, _gaps(inside @ turn, b @ turn, rim, tol, at @ turn))
         # edges of ours beside a face that looks ahead, of theirs beside one that looks back
-        against = other.normals @ u < 0
         ends = other.edges
         lead = facing[moving.sides].any(axis=1)
         back = against[other.sides].any(axis=1) & np.all(
@@ -342,31 +420,19 @@ def _inside(points: np.ndarray, other: Body, tol: float) -> np.ndarray:
         hi = np.maximum(np.maximum(a, b), c)[:, :2]
         crossings = np.zeros(len(q), dtype=int)
         touching = np.zeros(len(q), dtype=bool)
-        chunk = max(1, 2_000_000 // max(len(a), 1))
-        for start in range(0, len(q), chunk):
-            p = q[start : start + chunk, None, :2]
-            r, t = np.nonzero(np.all((p >= lo - tol) & (p <= hi + tol), axis=2))
-            if len(r) == 0:
-                continue
-            s = q[start + r]
+        for r, t in _near(q[:, :2], lo - tol, hi + tol):
+            s = q[r]
             A, B, C, D = a[t], b[t], c[t], det[t]
-            l1 = (
-                (s[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1])
-                - (C[:, 0] - A[:, 0]) * (s[:, 1] - A[:, 1])
-            ) / D
-            l2 = (
-                (B[:, 0] - A[:, 0]) * (s[:, 1] - A[:, 1])
-                - (s[:, 0] - A[:, 0]) * (B[:, 1] - A[:, 1])
-            ) / D
+            l1, l2 = _weights(s, A, B, C, D)
             l0 = 1.0 - l1 - l2
             z = A[:, 2] + l1 * (B[:, 2] - A[:, 2]) + l2 * (C[:, 2] - A[:, 2])
             gap = s[:, 2] - z
             hit = (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
-            np.add.at(crossings, start + r[hit & (gap > tol)], 1)
+            np.add.at(crossings, r[hit & (gap > tol)], 1)
             # on (or within tol of) the surface: touching, not inside
             size = tol / np.maximum(np.abs(D), 1e-300) ** 0.5
             near = (l0 >= -size) & (l1 >= -size) & (l2 >= -size) & (np.abs(gap) <= tol)
-            touching[start + r[near]] = True
+            touching[r[near]] = True
         out &= (crossings % 2 == 1) & ~touching
     return out
 

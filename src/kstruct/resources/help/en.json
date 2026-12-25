@@ -21,7 +21,7 @@
   "project.save": {
     "title": "Save project",
     "short": "Saves everything you have entered to a .kst file.",
-    "detail": "The geometry and all inputs are saved in a single file, so it can be reopened even without the original CAD file. You can also send this file to a colleague so they can run the analysis under the same conditions."
+    "detail": "The geometry and all inputs are saved in a single file, so it can be reopened even without the original CAD file. You can also send this file to a colleague so they can run the analysis under the same conditions.<br><br>To keep a variant with other conditions beside it, use <b>Save as</b> (Ctrl+Shift+S) from the arrow next to the save button."
   },
   "step.open": {
     "title": "Step 1: Open and assemble",

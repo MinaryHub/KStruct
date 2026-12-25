@@ -357,3 +357,92 @@ Connections:  {"""
     assert copy.vertices.min(axis=0) == pytest.approx([-20, -20, 90], abs=1e-9)  # up by 9 cm
     project = load_cad(path)
     assert [volume(p.shape) for p in project.parts] == pytest.approx([8000, 8000], rel=1e-6)
+
+
+def _block(at, size=(10, 10, 10)):
+    cube = trimesh.creation.box(extents=size)
+    cube.apply_translation(np.array(at) + np.array(size) / 2)
+    return cube
+
+
+@pytest.mark.parametrize("inside_out", [False, True])
+@pytest.mark.parametrize(
+    "places",
+    [
+        [(0, 0, 0), (0, 0, 10)],  # stacked: the contact has the same triangles twice
+        [(0, 0, 0), (10, 0, 0), (0, 0, 10), (10, 0, 10)],
+        [(0, 0, 0), (10, 10, 0)],  # along an edge only
+    ],
+)
+def test_bodies_touching_on_whole_faces_stay_apart(tmp_path, places, inside_out):
+    """One of the two triangles in the contact was dropped as a repetition, and both
+    bodies refused as open."""
+    cubes = [_block(at) for at in places]
+    if inside_out:
+        for cube in cubes:
+            cube.invert()
+    path = tmp_path / "stack.stl"
+    trimesh.util.concatenate(cubes).export(path)
+    parts = load_cad(path).parts
+    assert [volume(p.shape) for p in parts] == [pytest.approx(1000.0)] * len(places)
+    assert all(len(faces_of(p.shape)) == 6 for p in parts)
+
+
+def test_a_surface_stored_from_both_sides_is_one_body(tmp_path):
+    front, back = _block((0, 0, 0)), _block((0, 0, 0))
+    back.invert()
+    path = tmp_path / "twosided.stl"
+    trimesh.util.concatenate([front, back]).export(path)
+    (part,) = load_cad(path).parts
+    assert volume(part.shape) == pytest.approx(1000.0)
+
+
+def test_a_corner_in_the_middle_of_a_straight_side(tmp_path):
+    """The neighbour's edge ends there. A fan gave a triangle without area, and dropping it
+    left a hole."""
+    path = tmp_path / "steps.obj"
+    # a box whose bottom front edge has a point in its middle (vertex 9)
+    path.write_text(
+        "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\n"
+        "v 0 0 5\nv 10 0 5\nv 10 10 5\nv 0 10 5\nv 5 0 0\n"
+        "f 1 4 3 2 9\nf 5 6 7 8\nf 1 9 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+    )
+    (part,) = load_cad(path).parts
+    assert volume(part.shape) == pytest.approx(500.0)
+
+
+def _obj_groups(path, meshes):
+    lines, count = [], 0
+    for i, m in enumerate(meshes):
+        lines.append(f"g part{i}")
+        lines += [f"v {x} {y} {z}" for x, y, z in m.vertices]
+        lines += [f"f {a + count + 1} {b + count + 1} {c + count + 1}" for a, b, c in m.faces]
+        count += len(m.vertices)
+    path.write_text("\n".join(lines))
+
+
+def test_an_obj_group_facing_inwards_is_a_cavity(tmp_path):
+    outer, hollow = _block((0, 0, 0)), _block((2, 2, 2), (6, 6, 6))
+    _obj_groups(tmp_path / "two.obj", [outer, _block((20, 0, 0))])
+    assert len(load_cad(tmp_path / "two.obj").parts) == 2
+    mirrored = _block((0, 0, 10))
+    mirrored.invert()  # inside out as well, but it is inside nothing
+    _obj_groups(tmp_path / "mirrored.obj", [outer, mirrored])
+    parts = load_cad(tmp_path / "mirrored.obj").parts
+    assert [volume(p.shape) for p in parts] == [pytest.approx(1000.0)] * 2
+    hollow.invert()
+    _obj_groups(tmp_path / "hollow.obj", [outer, hollow, mirrored])
+    parts = load_cad(tmp_path / "hollow.obj").parts
+    assert [volume(p.shape) for p in parts] == [pytest.approx(784.0), pytest.approx(1000.0)]
+
+
+def test_triangles_of_cavities_count_too(tmp_path, monkeypatch):
+    from kstruct.geometry import mesh_import
+
+    monkeypatch.setattr(mesh_import, "MAX_TRIANGLES", 20)
+    hollow = _block((2, 2, 2), (6, 6, 6))
+    hollow.invert()
+    path = tmp_path / "hollow.stl"
+    trimesh.util.concatenate([_block((0, 0, 0)), hollow]).export(path)
+    with pytest.raises(GeometryImportError, match="24"):
+        load_cad(path)

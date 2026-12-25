@@ -1,3 +1,4 @@
+import ast
 import re
 from pathlib import Path
 
@@ -24,6 +25,23 @@ def test_every_help_key_used_in_code_exists():
     assert used <= topics.keys(), f"missing help text: {sorted(used - topics.keys())}"
     for t in topics.values():
         assert set(t.related) <= topics.keys(), f"{t.key} links to unknown topic"
+
+
+def test_no_button_hands_its_checked_state_to_a_slot():
+    """Qt calls the slot of `clicked` with the button's checked state. "Save conditions" took
+    it for the name to save under and failed every time; "add a load case" named it False."""
+    takes, connected = set(), set()
+    for py in UI_SRC.rglob("*.py"):
+        for node in ast.walk(ast.parse(py.read_text("utf-8"))):
+            if isinstance(node, ast.FunctionDef) and [a.arg for a in node.args.args][1:]:
+                takes.add(node.name)
+            match node:
+                case ast.Call(
+                    func=ast.Attribute(attr="connect", value=ast.Attribute(attr="clicked")),
+                    args=[ast.Attribute(attr=slot)],
+                ):
+                    connected.add(slot)
+    assert connected and not connected & takes
 
 
 def test_face_info_plane():

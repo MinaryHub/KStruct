@@ -107,7 +107,7 @@ class Constraints:
         the support, but also a tie, a pin or a contact that ends there. Taking it all for
         the support reported 340 N of a 1000 N load where a fixed side face ends at a
         bonded joint. links: more such springs, (matrix (k, 3N), first guess (k,)): the
-        closed contact pairs.
+        closed contact pairs; a third item (k,) marks the frictional ones.
         """
         C = self.equation_matrix(fixed_too=True)
         m = C.shape[0]
@@ -118,7 +118,10 @@ class Constraints:
         support = residual
         mu = np.zeros(C.shape[0], dtype=residual.dtype)
         if C.shape[0]:
-            mu = link_forces(C, self.fixed, residual, guess)
+            rubbing = np.zeros(len(guess), dtype=bool)
+            if links is not None and len(links) > 2:
+                rubbing[m:] = links[2]
+            mu = link_forces(C, self.fixed, residual, guess, rubbing)
             support = residual - C.T @ mu
         out = []
         springs = dict(self.springs)
@@ -241,20 +244,26 @@ class Constraints:
 
 
 def link_forces(
-    C: sp.csr_matrix, fixed: np.ndarray, residual: np.ndarray, guess: np.ndarray
+    C: sp.csr_matrix,
+    fixed: np.ndarray,
+    residual: np.ndarray,
+    guess: np.ndarray,
+    rubbing: np.ndarray | None = None,
 ) -> np.ndarray:
     """(m,) forces μ of the links between the parts (one row of C each: ties, pins, closed
     contacts) that balance the free DOFs: residual = Cᵀ μ there. Spring forces α·gap carry
     the round-off of the displacements (and the tolerance of the friction iteration) α
     times enlarged; equilibrium does not. Of the possible answers (a node held twice) the
-    one closest to `guess`."""
+    one closest to `guess`. Links that end on supports alone carry nothing, except the
+    `rubbing` ones (k,): friction on a node the fixture drags along is a real force, and
+    its spring says how large."""
     free = ~fixed
     Cf = C @ sp.diags(free.astype(float))
     used = np.flatnonzero(np.diff(_pruned(Cf).indptr) > 0)
     mu = np.array(guess, dtype=np.result_type(residual, float))
     void = np.ones(len(mu), dtype=bool)
     void[used] = False
-    mu[void] = 0.0  # between supports only: it pushes on nothing that can move
+    mu[void if rubbing is None else void & ~rubbing] = 0.0
     if len(used) == 0:
         return mu
     Cf = Cf[used].tocsr()

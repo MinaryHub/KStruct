@@ -295,6 +295,9 @@ MAX_UPDATE_RANK = 400  # more changed pairs than this: factorize again
 
 
 STABILIZER = 1e-9  # stabilising spring per DOF, as a share of its own stiffness
+# ... times the modulus of the model's softest part over its own part's, at least this (a
+# weaker spring drowns in the round-off of a steel part)
+STABILIZER_SOFTEST = 1e-2
 
 
 def held_parts(project, wall_dofs: dict, mesh) -> set[int]:
@@ -327,13 +330,21 @@ def held_parts(project, wall_dofs: dict, mesh) -> set[int]:
     return held
 
 
-def stabilizer_springs(project, mesh, K: sp.spmatrix, wall_dofs: dict) -> np.ndarray:
+def stabilizer_springs(project, mesh, materials, K: sp.spmatrix, wall_dofs: dict) -> np.ndarray:
     """Stabilising spring of every DOF (n_dof): STABILIZER times the DOF's own stiffness
     on the parts that only contact may hold, none on the held ones (they are not
     singular). Sized from the whole model's stiffest DOF and put everywhere, they used to
     take a real share of the load of a soft structure (a plastic bracket under a steel
-    block: 40 %)."""
+    block: 40 %). A steel part lying on rubber gets springs that suit the rubber: sized by
+    the steel they were stiffer than the pad below, and with friction the solve that lets
+    go of them did not settle (a quarter of the weight missing, or "contact unstable")."""
     out = STABILIZER * np.abs(K.diagonal())
+    parts = [int(pid) for pid in np.unique(mesh.tet_part)]
+    softest = min(materials[pid].youngs_modulus for pid in parts)
+    for pid in parts:
+        nodes = mesh.part_nodes(pid)
+        share = max(softest / materials[pid].youngs_modulus, STABILIZER_SOFTEST)
+        out[(3 * nodes[:, None] + np.arange(3)).ravel()] *= share
     for pid in held_parts(project, wall_dofs, mesh):
         nodes = mesh.part_nodes(int(pid))
         out[(3 * nodes[:, None] + np.arange(3)).ravel()] = 0.0
@@ -390,6 +401,12 @@ class ContactSolver:
     `factorize(K_reduced) -> solve(rhs)` supplies the exact solver (direct or AMG); the
     solver may accept a (n, k) right-hand side (SuperLU does) and is used column by
     column otherwise.
+
+    `basis` T (free DOFs x unknowns, optional): the ties and pins eliminated, u_free = T y.
+    The matrices are then those of the unknowns y and `K` comes without penalty
+    equations; everything else stays per DOF. As springs of 1e6 times the stiffness of
+    steel, a joint between two steel parts drowned what lies on a rubber pad in round-off
+    (1 % of the load, or "contact unstable").
     """
 
     def __init__(
@@ -400,7 +417,9 @@ class ContactSolver:
         factorize,
         scale: float,
         stabilizer: np.ndarray | None = None,
+        basis: sp.csr_matrix | None = None,
     ):
+        self.basis = basis
         self.n_dof = K.shape[0]
         self.K = K  # without contact terms: K u - f on a slave node is its contact force
         self.free = free
@@ -422,7 +441,9 @@ class ContactSolver:
         # nothing on a part that is held (a soft, far-deflecting structure would otherwise
         # hand them a real share of its load)
         self.stab_anchor = np.zeros(len(free))
-        self.K_ff = (K[free][:, free] + sp.diags(self.stabilizer, format="csr")).tocsr()
+        self.K_ff = self._to_unknowns(
+            (K[free][:, free] + sp.diags(self.stabilizer, format="csr")).tocsr()
+        )
         self._fact_solve = None
         self._fact_state: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._update = None  # (signature, C, Y, S) of the last Woodbury update
@@ -447,6 +468,17 @@ class ContactSolver:
         self._friction_tol = FRICTION_TOL
 
     # --- assembly --------------------------------------------------------------------
+
+    def _to_unknowns(self, K_free: sp.csr_matrix) -> sp.csr_matrix:
+        if self.basis is None:
+            return K_free
+        return (self.basis.T @ K_free @ self.basis).tocsr()
+
+    def _solve_free(self, K_c: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
+        """Displacement of the free DOFs under a right-hand side on the free DOFs."""
+        if self.basis is None:
+            return self.reduced_solve(K_c, rhs)
+        return self.basis @ self.reduced_solve(K_c, self.basis.T @ rhs)
 
     def _rows(
         self, cs: ContactSet, mask: np.ndarray, coefs: np.ndarray | None = None
@@ -488,9 +520,9 @@ class ContactSolver:
                 vals.append((stiffness[mask][:, None, None] * blocks).ravel())
         K_pen = sp.csr_matrix(
             (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-            shape=self.K_ff.shape,
+            shape=(len(self.free), len(self.free)),
         )
-        K_c = self.K_ff + K_pen
+        K_c = self.K_ff + self._to_unknowns(K_pen)
         self._matrix_cache = (signature, K_c)
         return K_c
 
@@ -537,7 +569,7 @@ class ContactSolver:
         if self._fact_state is None:
             return None
         rows, cols, vals, signs = [], [], [], []
-        n = len(self.free)
+        n = self.K_ff.shape[0]
         k = 0
         for cs, (old_active, old_stick) in zip(self.contacts, self._fact_state, strict=True):
             springs = [
@@ -562,8 +594,11 @@ class ContactSolver:
         if k == 0:
             return sp.csr_matrix((0, n)), np.zeros(0)
         C = sp.csr_matrix(
-            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(k, n)
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(k, len(self.free)),
         )
+        if self.basis is not None:
+            C = (C @ self.basis).tocsr()
         return C, np.concatenate(signs)
 
     def reduced_solve(self, K_c: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
@@ -711,7 +746,7 @@ class ContactSolver:
             K_c = self._penalty_matrix()
             f_c = self._penalty_force()
             u = self._offset.copy()
-            u[self.free] = self.reduced_solve(K_c, f_f + f_c)
+            u[self.free] = self._solve_free(K_c, f_f + f_c)
             # Decide by the spring force, not the gap: a stiff penalty keeps even a
             # pulling pair's gap at round-off size. The force is taken from equilibrium
             # (K u - f on the slave node equals the contact force) rather than alpha * gap,
@@ -815,6 +850,8 @@ class ContactSolver:
         cs.normal = normal
         limit = cs.friction * np.maximum(normal, 0.0)
         alpha_t = (self.alpha_t * cs.share)[:, None]
+        # what the springs carried in this solve: in balance with the loads, unlike `trial`
+        demanded = (-alpha_t * (sliding - cs.anchor))[cs.sprung].sum(axis=0)
         # pairs that are open (or have just closed) are force-free where they are
         fresh = ~new_active | ~cs.active
         cs.base[fresh] = sliding[fresh]
@@ -824,15 +861,18 @@ class ContactSolver:
         grip = limit[new_active].sum()
         # round-off-sized tangential forces on nearly unloaded pairs are not slip
         over = new_active & (magnitude > limit * (1 + 1e-6) + force_tol)
-        # A gross slide needs both: more tangential load than the grip, and no sticking
-        # core left. Part of the load can be self-equilibrated (a pressed block's Poisson
+        # A gross slide needs all three: more tangential load than the grip, as the
+        # equilibrium of this solve has it (cut back pair by pair the trial forces of an
+        # unsettled sweep add up to the grip as well: a box on a shelf that sags under it
+        # was declared sliding with nothing pushing it) and as the friction cones leave
+        # it, and no sticking core. Part of the load can be self-equilibrated (a pressed block's Poisson
         # expansion held back by a side support) and relaxes by partial slip instead.
         force = trial.copy()
         force[over] *= (limit[over] / magnitude[over])[:, None]
         if not cs.gross and over.sum() >= GROSS_SLIP_SHARE * new_active.sum() > 0:
             carried = force[new_active].sum(axis=0)
             demand = np.linalg.norm(carried)
-            if demand >= GROSS_GRIP_SHARE * grip:
+            if min(demand, np.linalg.norm(demanded)) >= GROSS_GRIP_SHARE * grip:
                 cs.gross = True
                 cs.slide = carried / demand
                 log.info(
@@ -899,7 +939,7 @@ class ContactSolver:
 
         def run(rhs: np.ndarray) -> np.ndarray:
             out = np.zeros(self.n_dof)
-            out[self.free] = self.reduced_solve(K_c, rhs[self.free])
+            out[self.free] = self._solve_free(K_c, rhs[self.free])
             return out
 
         return run
