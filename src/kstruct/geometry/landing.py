@@ -83,17 +83,23 @@ def level_top(shape) -> tuple[float, np.ndarray, np.ndarray] | None:
 
 def place_on(project: Project, part: Part, support: Part) -> bool:
     """Put the part on top of another one, in the middle or on the free spot nearest to it,
-    turned by 90° when it only fits that way. False when there is no level face with room."""
+    turned by 90° when it only fits that way (what is larger than the face stands over its
+    edges). False when there is no level face with room."""
     top = level_top(support.shape)
     if top is None:
         return False
-    if _find_spot(project, part, top):
-        return True
     before = part.placement
     lo, hi = bounds([part.shape])
-    move_part(part, rotation((0.0, 0.0, 1.0), np.pi / 2, 0.5 * (lo + hi)))
-    if _find_spot(project, part, top):
-        return True
+    size, room = (hi - lo)[:2], (top[2] - top[1])[:2] * (1 + 1e-9)
+    ways = [False, True]
+    if np.any(size > room) and np.all(size[::-1] <= room):
+        ways.reverse()
+    for turned in ways:
+        set_placement(part, before)
+        if turned:
+            move_part(part, rotation((0.0, 0.0, 1.0), np.pi / 2, 0.5 * (lo + hi)))
+        if _find_spot(project, part, top):
+            return True
     set_placement(part, before)
     return False
 

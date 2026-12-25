@@ -583,6 +583,7 @@ FIX_SIDES = (
     ("-y", N_("앞쪽(−Y)을 벽에 고정")),
     ("+y", N_("뒤쪽(+Y)을 벽에 고정")),
     ("holes", N_("구멍을 볼트로 고정")),
+    ("floor", N_("바닥에 닿은 부품을 모두 바닥에 고정")),
 )
 
 
@@ -805,7 +806,7 @@ class OpenStep(StepPanel):
     # --- assembly ----------------------------------------------------------------------
 
     def _build_assembly_box(self) -> None:
-        self.assembly_box = Section(tr("부품 위치 맞추기"), "assembly.drag")
+        self.assembly_box = Section(tr("부품 위치 맞추기"), "assembly.snap")
         layout = self.assembly_box.content
         layout.addWidget(
             _hint(

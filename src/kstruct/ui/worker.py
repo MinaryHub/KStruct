@@ -26,9 +26,15 @@ class JobHandle:
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self.abandoned = False
 
     def cancel(self) -> None:
         self._event.set()
+
+    def abandon(self) -> None:
+        """Cancel, and tell no one: the window that started the job is gone."""
+        self.abandoned = True
+        self.cancel()
 
     @property
     def cancelled(self) -> bool:
@@ -85,11 +91,12 @@ def run_job(
 
     def finish(handler, value):
         _alive.discard(signals)
-        handler(value)
+        if not handle.abandoned:
+            handler(value)
 
     signals.done.connect(lambda r: finish(on_done, r))
     signals.failed.connect(lambda e: finish(on_failed, e))
     if on_progress:
-        signals.progress.connect(on_progress)
+        signals.progress.connect(lambda f, m: None if handle.abandoned else on_progress(f, m))
     QThreadPool.globalInstance().start(_Job(fn, signals, handle))
     return handle

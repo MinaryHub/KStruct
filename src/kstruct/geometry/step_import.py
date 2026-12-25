@@ -115,7 +115,7 @@ def _decode_name(text: str) -> str:
         except UnicodeError:
             return text
         # "Größe" is valid there too, but not as Hangul
-        hangul = all(c.isascii() or "\uac00" <= c <= "\ud7a3" for c in korean)
+        hangul = all(c.isascii() or 0xAC00 <= ord(c) <= 0xD7A3 for c in korean)
         return korean if hangul else text
     return text
 

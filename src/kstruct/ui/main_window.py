@@ -57,6 +57,7 @@ from kstruct.geometry.assembly import (
     move_part,
     place_beside,
     planes_support,
+    quick_faces,
     reconnect,
     set_placement,
     support_faces,
@@ -1095,7 +1096,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         if self._job is not None:  # don't leave a solve running behind a closed window
-            self._job.cancel()
+            self._job.abandon()
         self._autosave_timer.stop()
         self._forget_autosave()
         self._save_window_state()
@@ -1804,11 +1805,14 @@ class MainWindow(QMainWindow):
     def fix_part(self, part_id: int, where: str) -> bool:
         """Hold a part still by one of its sides: "bottom" (anchored to the floor), "-x",
         "+x", "-y", "+y" (screwed to a wall on that side) or "holes" (bolted through
-        them)."""
+        them). "floor": the undersides of everything that stands on the floor."""
         from kstruct.geometry.face_info import end_faces, hole_faces
 
         part = self.project.part(part_id)
-        if where == "holes":
+        if where == "floor":
+            refs = quick_faces(self.project, "bottom")
+            faces = [r.face_index for r in refs]
+        elif where == "holes":
             faces = hole_faces(part.shape)
         else:
             axis, side = {"bottom": (2, -1)}.get(where) or (
@@ -1823,13 +1827,18 @@ class MainWindow(QMainWindow):
                 else tr("그쪽에 평평한 면이 없습니다. 3단계에서 고정할 면을 직접 클릭해 고르세요.")
             )
             return False
-        refs = [FaceRef(part_id, i) for i in faces]
+        if where != "floor":
+            refs = [FaceRef(part_id, i) for i in faces]
         taken = {r for f in self.project.fixtures if f.kind == FixtureKind.FIXED for r in f.faces}
         if not set(refs) <= taken:
             self.project.fixtures.append(Fixture(FixtureKind.FIXED, refs))
             self._conditions_edited()
         self.statusBar().showMessage(
-            tr("'{name}'을(를) 고정했습니다. 3단계에서 바꿀 수 있습니다.", name=tr_data(part.name))
+            tr("바닥에 닿은 곳을 모두 고정했습니다. 3단계에서 바꿀 수 있습니다.")
+            if where == "floor"
+            else tr(
+                "'{name}'을(를) 고정했습니다. 3단계에서 바꿀 수 있습니다.", name=tr_data(part.name)
+            )
         )
         return True
 

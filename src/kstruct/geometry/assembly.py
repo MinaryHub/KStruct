@@ -492,7 +492,7 @@ def quick_faces(project: Project, what: str) -> list[FaceRef]:
     walls of every round hole."""
     from kstruct.geometry.face_info import end_faces, faces_centroid, hole_faces
 
-    parts = [p for p in project.parts if p.visible]
+    parts = project.structural_parts()
     if what == "holes":
         return [FaceRef(p.id, i) for p in parts for i in hole_faces(p.shape)]
     side = {"bottom": -1, "top": 1}[what]

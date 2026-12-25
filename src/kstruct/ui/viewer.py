@@ -1734,6 +1734,13 @@ class ModelViewer(QWidget):
             point, on = a + (project.floor.height - a[2]) / d[2] * d, None
         else:
             return False
+        # the grabbed point stays under the cursor, at the height it has up (or down) there
+        up = point[2] - drag["base"][2]
+        a, d = self._ray(x, y)
+        if abs(d[2]) > 1e-9:
+            grabbed = drag["point"]
+            at = a + (grabbed[2] + up - a[2]) / d[2] * d
+            point = drag["base"] + [at[0] - grabbed[0], at[1] - grabbed[1], up]
         delta = land(moving, others, drag["base"], point, drag["gap"])
         if delta is None:
             return False

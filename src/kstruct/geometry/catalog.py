@@ -231,7 +231,7 @@ def _thing_shape(item_id: str) -> TopoDS_Shape:
     unify = ShapeUpgrade_UnifySameDomain(shape, True, True, False)
     unify.Build()
     solids = TopExp_Explorer(unify.Shape(), TopAbs_SOLID)
-    return TopoDS.Solid(solids.Current())
+    return TopoDS.Solid(_centred(solids.Current()))
 
 
 def make_thing(item: Thing) -> TopoDS_Shape:

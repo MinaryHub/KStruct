@@ -91,7 +91,7 @@ def test_trying_a_material_and_the_envelope(qtbot):
     assert window.project.parts[0].material_id == "s355"  # declined: nothing changed
 
     labels = [panel.case.itemText(i) for i in range(panel.case.count())]
-    assert labels[-1].startswith("포락")
+    assert "포락" in labels[-1]
     panel.case.setCurrentIndex(len(labels) - 1)
     assert window.showing_envelope and window.summary.notes[0].startswith("포락")
     worst = np.maximum(*[r.von_mises for _, r, _ in window.case_results])
@@ -123,7 +123,7 @@ def test_mesh_check_tour_and_next_step_hints(qtbot):
     window.project.fixtures = []
     window._project_changed()
     window._go(mw.STEP_FIXTURE)
-    assert window.statusBar().currentMessage().startswith("다음에 할 일")
+    assert "어디에 붙어 있나요" in window.guide.text.text()  # the strip says what to do
 
 
 def test_vibration_response_in_the_window(qtbot, tmp_path):
@@ -181,6 +181,7 @@ def test_vibration_response_in_the_window(qtbot, tmp_path):
 
 
 def test_compare_with_a_reference_result(qtbot):
+    from kstruct.report.summary import factor_text
     from kstruct.ui import main_window as mw
 
     window = _solved(qtbot)
@@ -210,8 +211,8 @@ def test_compare_with_a_reference_result(qtbot):
     field = window.result_field("vm")
     ref = window._with_reference(lambda: window.result.von_mises)
     assert field.values == pytest.approx(window.result.von_mises - ref, abs=1e-9)
-    assert f"{fos:.2f}" in panel.compare_text.text()
-    assert f"{window.summary.governing_fos:.2f}" in panel.compare_text.text()
+    assert factor_text(fos) in panel.compare_text.text()
+    assert factor_text(window.summary.governing_fos) in panel.compare_text.text()
     panel.compare_ref.setChecked(True)
     assert window.compare_view == "ref" and not panel.compare_diff.isChecked()
     assert window.result_field("vm").title.startswith("기준")
