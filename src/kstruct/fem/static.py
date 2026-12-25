@@ -31,7 +31,7 @@ from kstruct.fem.bolts import (
 )
 from kstruct.fem.constraints import Constraints, build_constraints
 from kstruct.fem.contact import ContactSolver, build_contact, stabilizer_springs
-from kstruct.fem.floor import plane_contacts
+from kstruct.fem.floor import plane_contacts, tipping_margin
 from kstruct.fem.loads import (
     bearing_forces,
     centrifugal_forces,
@@ -83,6 +83,7 @@ class StaticResult:
     # pushes the parts with (N); None when there is no floor or nothing rests on it
     floor: tuple[int, int, int] | None = None
     floor_reaction: np.ndarray | None = None
+    floor_margin: float | None = None  # floor.tipping_margin
     # the walls, in project.walls order: the same state (None for a wall the parts are
     # attached to, or that nothing touches) and the force each pushes with (None: none)
     walls: list | None = None
@@ -173,6 +174,10 @@ def _load_vector(project: Project, mesh: FEMesh, materials: dict[int, Material])
             )
         elif load.kind == LoadKind.MOMENT:
             f += rigid_face_forces(mesh, load.faces, np.zeros(3), np.asarray(load.vector))
+    if project.carried:  # people, boxes...: what stands on the structure
+        from kstruct.fem.carried import carried_forces
+
+        f += carried_forces(project, mesh)
     return f.ravel()
 
 
@@ -349,6 +354,7 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
     x = solver.stab_anchor.copy()
     first = None
     best = (np.inf, u)
+    found, last = None, np.inf
     try:
         for k in range(STAB_PASSES):
             g = u[free]
@@ -359,14 +365,20 @@ def _release_stabilizers(solver, f: np.ndarray, offset, u: np.ndarray, size: flo
                 if k:
                     log.info("contact: stabilising springs let go of in %d re-solves", k)
                 return u
+            stuck = found is not None and moved > 0.5 * last  # as close as round-off lets it
+            last = moved
             if moved / max(biggest, 1e-30) < best[0]:
                 best = (moved / max(biggest, 1e-30), u)
+            if stuck and best[0] <= STAB_ACCEPT:
+                break
             if first is None:
                 first = moved
             elif biggest > 10.0 * size or (k >= STAB_STALL and moved > 0.5 * first):
                 log.info("contact: the stabilising springs cannot be let go of")
                 return None
-            x = accel.step(x, g)
+            # with few contact points the passes are made on those alone first
+            found = solver.release_on_points(f, offset, u)
+            x = found if found is not None else accel.step(x, g)
             solver.stab_anchor = x
             u = solver.solve(f, keep, offset)[0]
         if best[0] <= STAB_ACCEPT:
@@ -393,7 +405,7 @@ def _slides_away(mesh: FEMesh, solver, contacts, u: np.ndarray) -> bool:
     for pid in np.unique(mesh.tri_part):
         node_part[mesh.part_nodes(int(pid))] = pid
     held = np.zeros(len(u))
-    held[solver.free] = solver.stabilizer * u[solver.free]  # what the springs carry
+    held[solver.free] = solver.stabilizer * (u[solver.free] - solver.stab_anchor)  # their load
     for cs in gross:
         grip = cs.friction * float(np.maximum(cs.normal, 0.0)[cs.active].sum())
         for pid in np.unique(node_part[cs.dofs[cs.active, 0] // 3]):
@@ -438,6 +450,9 @@ def solve_static(
 ) -> StaticResult:
     """`shared` (from _stiffness, same mesh, materials, fixtures, connections and bolts)
     skips the assembly and reuses its factorization; only the loads may differ."""
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n_dof = mesh.n_nodes * 3
 
@@ -547,7 +562,8 @@ def solve_static(
         # only the stabilising springs hold a part that slid or lifted off: they then
         # carry a real share of the load (a light part may not move far on them, so the
         # displacement alone does not show it)
-        stab_energy = float(u[free] @ (contact_solver.stabilizer * u[free]))
+        stretch = u[free] - contact_solver.stab_anchor
+        stab_energy = float(stretch @ (contact_solver.stabilizer * stretch))
         # the work of the loads, or the strain energy when the parts are moved by an
         # imposed displacement instead (no load does any work then)
         work = max(abs(float(f @ u)), float(u @ (K @ u)))
@@ -603,7 +619,7 @@ def solve_static(
         raise SolverError("not converged")
     reactions, at_supports = supported
     applied = f_mech.reshape(-1, 3).sum(axis=0)
-    floor_state = floor_reaction = None
+    floor_state = floor_reaction = floor_margin = None
     walls = getattr(project, "walls", [])
     wall_states: list = [None] * len(walls)
     wall_reactions: list = [None] * len(walls)
@@ -628,6 +644,8 @@ def solve_static(
         plane_state = (int(cs.active.sum()), first, int(round(cs.slip_share() * cs.active.sum())))
         if plane.wall is None:
             floor_state, floor_reaction = plane_state, force
+            up = np.where(c.fixed[3 * nodes + 2], 0.0, residual[3 * nodes + 2])
+            floor_margin = tipping_margin(mesh.nodes[nodes, :2], up)
         else:
             wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
     for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
@@ -658,6 +676,7 @@ def solve_static(
         contact_converged=contact_solver.converged if contact_solver is not None else True,
         floor=floor_state,
         floor_reaction=floor_reaction,
+        floor_margin=floor_margin,
         walls=wall_states if walls else None,
         wall_reactions=wall_reactions if walls else None,
         gap_closed=gap_closed,
@@ -677,6 +696,9 @@ def solve_cases(
     progress: Progress | None = None,
 ) -> list[StaticResult]:
     """One StaticResult per load case, in project.cases order."""
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n = len(project.cases)
     results = []

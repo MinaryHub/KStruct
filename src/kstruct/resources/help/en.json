@@ -771,5 +771,84 @@
     "title": "Keep parts from overlapping",
     "short": "A moved part stops where it touches another instead of passing through it.",
     "detail": "While on, a part moved by dragging, by the arrows or by 'Move' stops the moment it touches another part, the floor or a wall (settling right against it), and keeps sliding along the face it touches. Like real objects they cannot sink into each other, which makes placing them in contact easy. Turning by a ring stops at the last angle before another part (a corner turned into the floor or a wall is pushed back out), and a quarter turn that would end overlapping is not made.<br><br>Parts that overlap from the start (an assembly file with interference) can still be moved apart. Switch it off to place parts overlapping on purpose."
+  },
+  "assembly.shelf": {
+    "title": "Take something out",
+    "short": "Pick real objects and standard stock and put them in place. You can also drag them into the 3D view.",
+    "detail": "You can build a structure from real things without a CAD file.<br><br>• <b>Stock</b>: materials sold in standard sizes such as square tube, pipe, H-beam, plate and timber. Choose the size, length and direction; the material comes with it. These are parts whose strength is calculated.<br>• <b>People &amp; home, Tools &amp; machines</b>: things that are <b>only a load</b>, such as a person, a box, a washing machine or a motor. They come with a common size and weight, and you can change the weight under 'Chosen part'.<br><br><b>Putting them in place</b><br>1. Click a picture to put it on the chosen part (on the floor when nothing is chosen).<br>2. Drag a picture into the 3D view to put it where the cursor points.<br>3. Afterwards you can still drag it, and dragging it over another part puts it on top.<br><br>Fix the bottom of the structure with 'Fix' or just let it stand on the floor, then press <b>Simulate now</b>.",
+    "related": [
+      "part.role",
+      "view.simulate",
+      "assembly.landing"
+    ]
+  },
+  "assembly.landing": {
+    "title": "Dragging onto something",
+    "short": "Drag a part over another one and it is put on its top face.",
+    "detail": "While this is on, the underside of the dragged part follows the <b>level top face</b> under the cursor. Drag it over a shelf and it stands on the shelf, over a box and it stands on the box.<br><br>• Things that are only a load, such as people and boxes, come down to the floor where nothing holds them.<br>• Parts of the structure move sideways at their present height where nothing holds them.<br>• To move sideways without changing the height, turn this off or drag an arrow. With <b>Shift</b> a part only moves up and down.",
+    "related": [
+      "assembly.snap"
+    ]
+  },
+  "part.selected": {
+    "title": "Chosen part",
+    "short": "Fix, copy and describe the part you have chosen.",
+    "detail": "It appears here when you choose a part in the 3D view or in the list.<br><br>• <b>Fix</b>: attach it firmly to the floor or a wall.<br>• <b>Copy</b>: put one more of the same right next to it (such as the legs of a bench).<br>• <b>Put down</b>: lower it onto the part or the floor below.",
+    "related": [
+      "part.fix",
+      "part.role"
+    ]
+  },
+  "part.role": {
+    "title": "What the part is for",
+    "short": "A part whose strength is calculated, or a thing that is only a load.",
+    "detail": "<b>Calculate its strength</b>: the part needs a material, and stresses and a safety factor are found for it.<br><br><b>Only a load</b> is for people, goods and equipment whose own strength does not matter. They count as rigid and pass their weight on through the faces they touch.<br>• When the weight sits to one side, that side presses harder; a side that lifts does not press at all.<br>• When the centre of gravity is outside what holds it up, you are told that it topples.<br>• A force put on its faces in step 4 (pushing a box sideways, say) also reaches the structure.<br>• In a vibration analysis it swings along with its mass and height.<br><br>On a shelf that sags a lot, a real object leans more on its edges, so the middle bends less than calculated. The calculation is on the safe side.",
+    "related": [
+      "part.mass",
+      "connection.contact"
+    ]
+  },
+  "part.fix": {
+    "title": "Fix",
+    "short": "Attaches one side of the part firmly to the floor or a wall.",
+    "detail": "The whole flat face on that side is held still, as if anchored to the floor or screwed tightly to a wall.<br><br>• <b>Bottom to the floor</b>: the base of a column or leg<br>• <b>Left, right, front or back to a wall</b>: the end face on that side<br>• <b>Holes with bolts</b>: the walls of all drilled holes<br><br>If it only <b>stands</b> on the floor, do not fix it. The floor then holds it up, and lifting or sliding is calculated too.<br><br>The fixture is listed in step 3, where you can change or delete it.",
+    "related": [
+      "assembly.floor",
+      "assembly.wall"
+    ]
+  },
+  "part.legs": {
+    "title": "Add legs",
+    "short": "Puts four legs under the corners of a board in one step.",
+    "detail": "This button appears above the 3D view when you pick a flat, level, rectangular board. Choose what the legs are made of (timber, square tube or round pipe), their size and their length: they are placed under the four corners, and the board goes up by that length together with whatever is on it.<br><br>The legs and the board are treated as <b>joined</b> (screwed, welded or glued). The legs simply stand on the floor. If they are anchored to it, pick each leg and use 'Fix → Bottom to the floor'.<br><br>Whether the screws or welds themselves hold has to be checked separately.",
+    "related": [
+      "part.fix",
+      "assembly.shelf",
+      "connection.bonded"
+    ]
+  },
+  "stock.size": {
+    "title": "Size",
+    "short": "Standard sections you can buy.",
+    "detail": "The numbers are in mm.<br>• <b>Square tube</b>: width × height × wall<br>• <b>Round pipe</b>: outer diameter × wall<br>• <b>Angle</b>: width × height × thickness<br>• <b>Channel</b>: height × width × web × flange<br>• <b>Lipped channel</b>: height × width × lip × thickness<br>• <b>H-beam</b>: height × width × web × flange<br><br>Corners are drawn sharp instead of rounded, so the real weight can differ by a few per cent. For other shapes use 'Basic shape' or a CAD file.",
+    "related": [
+      "assembly.shelf"
+    ]
+  },
+  "stock.direction": {
+    "title": "Direction",
+    "short": "Lying down or standing up.",
+    "detail": "Put columns and legs <b>upright</b> and beams and rails <b>lying down</b>. You can still turn a part later: click it and drag one of the rings.",
+    "related": [
+      "assembly.shelf"
+    ]
+  },
+  "view.simulate": {
+    "title": "Simulate now",
+    "short": "Fills in what is missing, solves the model and shows the result.",
+    "detail": "Solves the model as it is without going through the steps one by one.<br><br>What you have not chosen is set like this.<br>• Parts without a material → ordinary steel<br>• No load → the parts' own weight (with the weight of the things on them)<br>• Neither a fixture nor a floor → standing on a floor<br><br>The status bar at the bottom says what was set. If something cannot be guessed, you are taken to the step that asks for it. When you need an accurate answer, check material, fixtures and loads yourself in steps 2 to 4.",
+    "related": [
+      "assembly.shelf"
+    ]
   }
 }

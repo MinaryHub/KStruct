@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,7 @@ from kstruct import diagnose, i18n, meshcheck, standards, whatif
 from kstruct.fem import ConstraintError, MeshingError, SolverError, generate_mesh
 from kstruct.fem.assembly import TooLarge
 from kstruct.fem.buckling import BucklingResult, solve_buckling
+from kstruct.fem.carried import analysis_project, misused, riding
 from kstruct.fem.harmonic import solve_harmonic
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.modal import ModalResult, solve_modal
@@ -48,6 +50,7 @@ from kstruct.fem.static import StaticResult, envelope, solve_cases, solve_static
 from kstruct.fem.thermal import ThermalResult, solve_thermal
 from kstruct.geometry import GeometryImportError, load_cad
 from kstruct.geometry.assembly import (
+    RESTING_FRICTION,
     bounds,
     default_floor,
     matrix,
@@ -59,7 +62,9 @@ from kstruct.geometry.assembly import (
     support_faces,
     translation,
 )
+from kstruct.geometry.collide import body
 from kstruct.geometry.face_info import face_at
+from kstruct.geometry.landing import is_board, land, place_next_to, place_on, put_on_legs
 from kstruct.geometry.mesh_import import MESH_SUFFIXES, suspicious_size
 from kstruct.geometry.samples import bolted_plates, l_bracket, two_plates, write_step
 from kstruct.geometry.step_import import IGES_SUFFIXES, STEP_SUFFIXES
@@ -69,9 +74,11 @@ from kstruct.model import (
     TEMPERATURE_REFERENCES,
     THERMAL_LOADS,
     AnalysisKind,
+    ConnectionKind,
     FaceRef,
     Fixture,
     FixtureKind,
+    Floor,
     Load,
     LoadKind,
     Project,
@@ -106,6 +113,7 @@ from kstruct.solved import Run, SolvedRuns, result_key
 from kstruct.ui import prefs, steps, theme
 from kstruct.ui.dialogs import AboutDialog, save_bug_report
 from kstruct.ui.help import HelpDialog, topic
+from kstruct.ui.shelf import MIME
 from kstruct.ui.updates import (
     UpdateChecker,
     UpdateDialog,
@@ -117,6 +125,7 @@ from kstruct.ui.widgets import StepGuide
 from kstruct.ui.worker import Cancelled, JobHandle, run_job
 from kstruct.units import fmt, quantity, system_of
 
+PLAIN_STEEL = "s235"  # what 'simulate now' takes for parts without a material
 CAD_FILTER = N_(
     "모든 3D 파일 (*.step *.stp *.iges *.igs *.stl *.obj *.fbx *.gltf *.glb *.3mf *.kst);;"
     "CAD 파일 (*.step *.stp *.iges *.igs);;"
@@ -278,6 +287,7 @@ class MainWindow(QMainWindow):
         # undo history: project documents (project_io.to_document as JSON text; the part
         # shapes never change and stay with the parts). _baseline is the current state.
         self._history: list[str] = []
+        self._one_edit = False  # inside one_edit(): several changes are one undo step
         self._future: list[str] = []
         self._baseline: str | None = None
         self._restoring = False
@@ -330,6 +340,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
         self._build_toolbar()
         self._build_shortcuts()
+        self._build_part_tools()
         self._restore_window_state(splitter)
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(prefs.AUTOSAVE_MINUTES * 60 * 1000)
@@ -402,7 +413,12 @@ class MainWindow(QMainWindow):
         self.next_btn = QPushButton(tr("다음 단계"))
         self.prev_btn.clicked.connect(lambda: self._go(self.nav.currentRow() - 1))
         self.next_btn.clicked.connect(self._next)
+        # from any step straight to the answer, with defaults for what was not chosen
+        self.sim_btn = QPushButton(theme.icon("play"), tr("바로 시뮬레이션"))
+        self.sim_btn.setToolTip(topic("view.simulate").short)
+        self.sim_btn.clicked.connect(self.simulate)
         buttons.addWidget(self.prev_btn)
+        buttons.addWidget(self.sim_btn)
         buttons.addWidget(solve.cancel)
         buttons.addWidget(solve.run, 1)
         buttons.addWidget(result.report, 1)
@@ -422,13 +438,13 @@ class MainWindow(QMainWindow):
         box = QVBoxLayout(card)
         box.setContentsMargins(36, 32, 36, 28)
         box.setSpacing(10)
-        title = QLabel(tr("부품이 견디는지 확인해 보세요"))
+        title = QLabel(tr("만든 물건이 버티는지 확인해 보세요"))
         title.setObjectName("welcomeTitle")
         box.addWidget(title)
         intro = QLabel(
             tr(
-                "CAD에서 만든 부품을 열고 재료·고정·하중을 고르면, 안전한지와 얼마나 휘는지를 "
-                "색과 쉬운 말로 알려 드립니다. 위쪽의 7단계를 차례로 따라가면 됩니다."
+                "각관·나무 판 같은 자재로 조립하고 그 위에 사람이나 물건을 올려 보세요. 안전한지와 "
+                "얼마나 휘는지를 색과 쉬운 말로 알려 드립니다. CAD 파일도 열 수 있습니다."
             )
         )
         intro.setWordWrap(True)
@@ -436,8 +452,12 @@ class MainWindow(QMainWindow):
         box.addWidget(intro)
         box.addSpacing(8)
         row = QHBoxLayout()
-        open_model = QPushButton(tr("모델 열기…"))
-        theme.mark(open_model, primary="true")
+        build = QPushButton(tr("실제 물건으로 조립하기"))
+        theme.mark(build, primary="true")
+        build.setMinimumHeight(44)
+        build.clicked.connect(self.start_building)
+        box.addWidget(build)
+        open_model = QPushButton(tr("CAD 파일 열기…"))
         open_model.setMinimumHeight(36)
         open_model.clicked.connect(self.open_file)
         open_project = QPushButton(tr("프로젝트 열기…"))
@@ -466,6 +486,7 @@ class MainWindow(QMainWindow):
         box.addWidget(section)
         samples = QHBoxLayout()
         for label, name, tip in (
+            (tr("작업대"), "bench", tr("실제 물건: 다리 네 개 위의 판에 사람과 상자가 올라갑니다")),
             (tr("브래킷"), "bracket", tr("부품 하나의 강도 확인")),
             (tr("판 2장"), "two_plates", tr("여러 부품: 접합과 접촉")),
             (tr("볼트 체결"), "bolted", tr("볼트 체결력과 안전율")),
@@ -680,6 +701,16 @@ class MainWindow(QMainWindow):
         self.toolbar.setToolButtonStyle(style)
         self.recent_button.setToolButtonStyle(style)
 
+    def start_building(self) -> None:
+        """The start page's first button: point at the shelf of real things."""
+        self._go(STEP_OPEN)
+        panel = self.panels[STEP_OPEN]
+        panel.shelf_box.set_open(True)
+        panel.point_at(panel.shelf)
+        self.statusBar().showMessage(
+            tr("'물건 꺼내기'에서 고르거나, 그림을 오른쪽 화면으로 끌어 놓으세요."), 15000
+        )
+
     def start_tour(self) -> None:
         """A one-minute guided tour of the window (opens the sample bracket first when
         nothing is open, so there is something to point at)."""
@@ -737,6 +768,62 @@ class MainWindow(QMainWindow):
         self._tour = Tour(self, steps_)
         self._tour.finished.connect(lambda: setattr(self, "_tour", None))
         self._tour.start()
+
+    def _build_part_tools(self) -> None:
+        """What can be done with the part picked in step 1, right above the 3D view."""
+        from kstruct.geometry import catalog
+
+        panel = self.panels[STEP_OPEN]
+
+        def picked(command):
+            def run(*_):
+                ids = self.viewer.selected_parts
+                if self.project is not None and not self._busy and ids:
+                    command(ids[0])
+
+            return run
+
+        fix = QToolButton()
+        fix.setText(tr("고정하기 ▾"))
+        fix.setToolTip(topic("part.fix").short)
+        menu = QMenu(fix)
+        for where, label in steps.FIX_SIDES:
+            menu.addAction(tr(label), picked(lambda pid, w=where: self.fix_part(pid, w)))
+        menu.addSeparator()
+        menu.addAction(tr("이 부품의 고정 풀기"), picked(self.unfix_part))
+        fix.setMenu(menu)
+        fix.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        legs = QToolButton()
+        legs.setText(tr("다리 달기 ▾"))
+        legs.setToolTip(topic("part.legs").short)
+        menu = QMenu(legs)
+        for item in ("wood_bar", "square_tube", "round_pipe"):
+            label = tr_data(catalog.find(item).name)
+            menu.addAction(label, picked(lambda pid, i=item: self.add_legs(pid, i)))
+        legs.setMenu(menu)
+        legs.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.legs_tool = legs
+        tools = [(fix, lambda part: not part.weight_only), (legs, is_board)]
+        for text, tip, command, keys in (
+            (tr("돌리기"), tr("위에서 보아 90° 돌립니다."), lambda _: panel.turn_part(2), "R"),
+            (
+                tr("복제"),
+                tr("같은 부품을 바로 옆에 하나 더 놓습니다."),
+                self.duplicate_part,
+                "Ctrl+D",
+            ),
+            (tr("삭제"), tr("이 부품을 뺍니다."), self.remove_part, None),
+        ):
+            a = QAction(text, self)
+            a.setToolTip(tip)
+            if keys:
+                a.setShortcut(QKeySequence(keys))
+                a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+                self.addAction(a)
+            a.triggered.connect(picked(command))
+            tools.append((a, None))
+        self.fix_tool = fix
+        self.viewer.add_part_tools(tools)
 
     def _build_shortcuts(self) -> None:
         """Keyboard shortcuts without a button of their own (the toolbar's and the 3D
@@ -840,13 +927,34 @@ class MainWindow(QMainWindow):
             return paths[0]
         return None
 
+    @staticmethod
+    def _dropped_item(event) -> str | None:
+        """The shelf item (step 1) being dragged."""
+        data = event.mimeData()
+        return bytes(data.data(MIME)).decode() if data.hasFormat(MIME) else None
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if self._dropped_item(event) is not None and not self._busy:
+            event.acceptProposedAction()
+            return
         if self._dropped_file(event) is not None and not self._busy:
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        item = self._dropped_item(event)
+        if item is not None:
+            pos = self.viewer.plotter.mapFrom(self, event.position().toPoint())
+            if self._busy or not self.pane.geometry().contains(
+                self.pane.parentWidget().mapFrom(self, event.position().toPoint())
+            ):
+                event.ignore()  # let go over the shelf again: put back
+                return
+            event.acceptProposedAction()
+            at = (pos.x(), pos.y()) if self.project is not None else None
+            QTimer.singleShot(0, lambda: self.add_item(item, at=at))
+            return
         path = self._dropped_file(event)
         if path is None or self._busy:
             event.ignore()
@@ -950,6 +1058,8 @@ class MainWindow(QMainWindow):
             holder.setIcon(theme.icon(icon_name))
         self._rule.setStyleSheet(f"color: {self.theme.border};")
         self.viewer.apply_theme(self.theme)
+        self.panels[STEP_OPEN].shelf.refresh_theme()
+        self.sim_btn.setIcon(theme.icon("play"))
         self.nav.refit()
         self.nav.viewport().update()
         self._fit_toolbar()
@@ -1113,10 +1223,10 @@ class MainWindow(QMainWindow):
         if step == STEP_OPEN:
             return bool(p.parts)
         if step == STEP_MATERIAL:
-            visible = p.visible_parts()
-            return bool(visible) and all(part.material_id for part in visible)
+            parts = p.structural_parts()
+            return bool(parts) and all(part.material_id for part in parts)
         if step == STEP_FIXTURE:
-            return bool(p.fixtures) or planes_support(p)
+            return bool(p.fixtures) or planes_support(analysis_project(p))
         if step == STEP_LOAD:
             return bool(p.loads) or any(b.preload for b in p.bolts)
         if step == STEP_MESH:
@@ -1144,6 +1254,7 @@ class MainWindow(QMainWindow):
         missing = self._first_missing() if on_solve and self.project is not None else None
         solved = self.result is not None
         self.prev_btn.setEnabled(row > 0)
+        self.sim_btn.setVisible(self.project is not None and row < STEP_SOLVE and not solving)
         solve.job_row.setVisible(solving or (on_solve and bool(solve.status.text())))
         solve.run.setVisible(on_solve and not solving)
         solve.run.setText(tr("다시 해석") if solved else tr("해석 시작"))
@@ -1272,6 +1383,14 @@ class MainWindow(QMainWindow):
             self.load(Path(path))
 
     def open_sample(self, name: str) -> None:
+        if name == "bench":  # a scene of real things, complete with floor and weight
+            from kstruct.scenes import bench
+
+            if self._busy or not self.may_discard():
+                return
+            self._set_project(bench())
+            self._reset_history()
+            return
         path = write_step(SAMPLES[name](), Path(tempfile.gettempdir()) / f"kstruct_{name}.step")
         self._sample_files.add(path)
         self.load(path)
@@ -1528,28 +1647,250 @@ class MainWindow(QMainWindow):
             self.warn(tr("이 크기로는 도형을 만들 수 없습니다. 치수를 확인하세요."))
             return None
         name = tr(PRIMITIVES[kind][0])
-        if self.project is None:
+        ids = self.put_parts([Part(0, name, shape, material_id, mass=mass)])
+        return ids[0] if ids else None
+
+    def put_parts(self, parts: list, at=None) -> list[int]:
+        """Put new parts into the assembly (at: where they were dropped in the 3D view), or
+        start a new assembly with them, on a floor and with their own weight, when nothing
+        is open. Returns their ids."""
+        if self._busy or not parts:
+            return []
+        name = parts[0].name
+        first = self.project is None
+        if first:
             if not self.may_discard():
-                return None
-            project = Project(parts=[Part(0, name, shape, material_id)])
-            project.parts[0].mass = mass
-            project.floor = default_floor(project)
+                return []
+            parts[0].id = 0
+            project = Project(parts=[parts[0]])
+            project.floor = Floor(0.0)
             project.loads = [Load(LoadKind.GRAVITY, vector=(0.0, 0.0, -GRAVITY))]
             self._set_project(project)
             self._reset_history()
             self._dirty = True
-            return 0
-        part = Part(0, name, shape, material_id)
-        part.mass = mass
-        (pid,) = self._add_parts([part], None)
-        self.ensure_gravity()
+            ids = [0]
+            for part in parts[1:]:
+                ids += self._add_parts([part], None)
+            self.viewer.select_parts(ids[-1:])  # what can be done with it is offered above
+            self.viewer.fit()
+            return ids
+        ids = []
+        with self.one_edit():
+            for part in parts:  # one after the other: each finds its own free place
+                ids += self._add_parts([part], at)
+                at = None
+            self.ensure_gravity()
+        self.viewer.reveal(ids)
+        on = self._standing_on(ids[-1])
         self.statusBar().showMessage(
-            tr("{name}을(를) 추가했습니다. 3D 화면에서 끌어 자리를 잡으세요.", name=name)
+            tr("{name}을(를) '{on}' 위에 놓았습니다. 끌어서 옮길 수 있습니다.", name=name, on=on)
+            if on
+            else tr("{name}을(를) 추가했습니다. 3D 화면에서 끌어 자리를 잡으세요.", name=name)
         )
+        return ids
+
+    def _standing_on(self, part_id: int) -> str | None:
+        """Name of a part that the part touches from above, if any."""
+        for c in self.project.connections:
+            pair = {c.faces_a[0].part_id, c.faces_b[0].part_id}
+            if part_id in pair:
+                (other,) = pair - {part_id}
+                mine, its = self.project.part(part_id), self.project.part(other)
+                if bounds([mine.shape])[0][2] >= bounds([its.shape])[0][2]:
+                    return tr_data(its.name)
+        return None
+
+    # --- real things (the shelf of step 1) -----------------------------------------------
+
+    def add_item(self, item_id: str, at=None) -> list[int]:
+        """Take something off the shelf (geometry/catalog.py): an object that is only a
+        load goes right in, stock asks for its size first. `at`: where it was dropped."""
+        from kstruct.geometry import catalog
+        from kstruct.model import Part
+        from kstruct.ui.shelf import StockDialog
+
+        if self._busy:
+            return []
+        item = catalog.find(item_id)
+        if isinstance(item, catalog.Thing):
+            name = tr_data(item.name).split(" (")[0]
+            shape = catalog.make_thing(item)
+            return self.put_parts([Part(0, name, shape, mass=item.mass, weight_only=True)], at)
+        dialog = StockDialog(self, item, self)
+        if not dialog.exec():
+            return []
+        shape, name = dialog.shape(), dialog.name()
+        material = dialog.material.currentData()
+        return self.put_parts(
+            [Part(0, name, shape, material) for _ in range(dialog.count.value())], at
+        )
+
+    def add_legs(self, board_id: int, item_id: str) -> list[int]:
+        """Four pieces of stock upright under the corners of a board, which goes up onto
+        them: a table in one step."""
+        from kstruct.geometry import catalog
+        from kstruct.model import Part
+        from kstruct.ui.shelf import StockDialog
+
+        if self.project is None or self._busy:
+            return []
+        board = self.project.part(board_id)
+        dialog = StockDialog(self, catalog.find(item_id), self, legs=tr_data(board.name))
+        if not dialog.exec():
+            return []
+        shape, material = dialog.shape(), dialog.material.currentData()
+        legs = [Part(0, tr("다리 {n}", n=i + 1), shape, material) for i in range(4)]
+        with self.one_edit():
+            before = {p.id: p.placement for p in self.project.parts}
+            if not put_on_legs(self.project, board, legs):
+                self.warn(tr("다리가 판에 비해 너무 굵습니다. 더 가는 규격을 고르세요."))
+                return []
+            moved = {p.id for p in self.project.parts if p.placement != before[p.id]}
+            ids = self._add_parts(legs, None, placed=True)
+            self.project.connections = reconnect(self.project, moved | set(ids))
+            self.ensure_gravity()
+            self.panels[STEP_OPEN].refresh()
+        self.viewer.select_parts([board_id])
+        self.viewer.reveal([board_id, *ids])
+        self.statusBar().showMessage(
+            tr(
+                "'{name}'에 다리 4개를 달았습니다. 이제 위에 물건을 올려 보세요.",
+                name=tr_data(board.name),
+            )
+        )
+        return ids
+
+    def duplicate_part(self, part_id: int) -> int | None:
+        """A copy of the part right next to it."""
+        from kstruct.model import Part
+
+        if self.project is None or self._busy:
+            return None
+        p = self.project.part(part_id)
+        copy = Part(0, p.name, p.base_shape, p.material_id, mass=p.mass, weight_only=p.weight_only)
+        if p.base is not None:
+            set_placement(copy, p.placement)
+        (pid,) = self._add_parts([copy], None, beside=p)
+        self.viewer.reveal([pid])
         return pid
 
-    def _add_parts(self, parts: list, at) -> list[int]:
+    def set_part_role(self, part_id: int, weight_only: bool) -> None:
+        """Only a load (its weight goes into what it stands on), or a part whose strength
+        is calculated."""
+        part = self.project.part(part_id)
+        if part.weight_only == weight_only:
+            return
+        part.weight_only = weight_only
+        for c in self.project.connections:
+            ids = {r.part_id for r in (*c.faces_a, *c.faces_b)}
+            if weight_only and part_id in ids and c.kind == ConnectionKind.BONDED:
+                c.kind, c.friction = ConnectionKind.CONTACT, RESTING_FRICTION
+        self.ensure_gravity()
+        self._part_edited()
+
+    def set_part_mass(self, part_id: int, mass: float | None) -> None:
+        part = self.project.part(part_id)
+        if part.mass != mass:
+            part.mass = mass
+            self._part_edited()
+
+    def _part_edited(self) -> None:
+        self.invalidate_mesh()
+        self.viewer.sync_parts(self.project)
+        self.panels[STEP_OPEN].refresh()
+        self._annotate()
+        self._update_nav()
+
+    def fix_part(self, part_id: int, where: str) -> bool:
+        """Hold a part still by one of its sides: "bottom" (anchored to the floor), "-x",
+        "+x", "-y", "+y" (screwed to a wall on that side) or "holes" (bolted through
+        them)."""
+        from kstruct.geometry.face_info import end_faces, hole_faces
+
+        part = self.project.part(part_id)
+        if where == "holes":
+            faces = hole_faces(part.shape)
+        else:
+            axis, side = {"bottom": (2, -1)}.get(where) or (
+                "xy".index(where[1]),
+                1 if where[0] == "+" else -1,
+            )
+            faces = end_faces(part.shape, axis, side)
+        if not faces:
+            self.warn(
+                tr("이 부품에는 뚫린 구멍이 없습니다.")
+                if where == "holes"
+                else tr("그쪽에 평평한 면이 없습니다. 3단계에서 고정할 면을 직접 클릭해 고르세요.")
+            )
+            return False
+        refs = [FaceRef(part_id, i) for i in faces]
+        taken = {r for f in self.project.fixtures if f.kind == FixtureKind.FIXED for r in f.faces}
+        if not set(refs) <= taken:
+            self.project.fixtures.append(Fixture(FixtureKind.FIXED, refs))
+            self._conditions_edited()
+        self.statusBar().showMessage(
+            tr("'{name}'을(를) 고정했습니다. 3단계에서 바꿀 수 있습니다.", name=tr_data(part.name))
+        )
+        return True
+
+    def unfix_part(self, part_id: int) -> None:
+        """Take away every fixture of the part."""
+        before = len(self.project.fixtures)
+        for f in self.project.fixtures:
+            f.faces = [r for r in f.faces if r.part_id != part_id]
+        self.project.fixtures = [f for f in self.project.fixtures if f.faces]
+        if len(self.project.fixtures) != before:
+            self._conditions_edited()
+
+    def _conditions_edited(self) -> None:
+        self._project_changed()
+        self.panels[STEP_OPEN].refresh()
+
+    def simulate(self) -> None:
+        """One click from a built scene to its result: what has an obvious default is
+        filled in (and named), then the model is solved. Anything only the user can know
+        takes them to the step that asks for it."""
         project = self.project
+        if project is None or self._busy:
+            return
+        filled = []
+        plain = standards.project_materials(project).get(PLAIN_STEEL)
+        bare = [p for p in analysis_project(project).parts if p.material_id is None]
+        if bare and plain is not None:
+            for part in bare:
+                part.material_id = PLAIN_STEEL
+            filled.append(tr("재료 = {name}", name=tr_data(plain.name)))
+        if project.analysis == AnalysisKind.STATIC and not all(c.loads for c in project.cases):
+            self.ensure_gravity()
+            filled.append(tr("하중 = 자기 무게"))
+        if not project.fixtures and project.floor is None and not project.walls:
+            project.floor = default_floor(project)
+            filled.append(tr("받침 = 바닥"))
+        if filled:
+            self._show_floor()
+            self._project_changed()
+            for panel in self.panels:
+                panel.refresh()
+        missing = self._first_missing()
+        if missing is not None:
+            text = next(t for ok, t, _ in self.checks() if not ok)
+            self._go(missing)
+            self.statusBar().showMessage(text, 10_000)
+            return
+        self._go(STEP_SOLVE)
+        if self.result is not None:  # nothing changed since the last run
+            self._go(STEP_RESULT)
+            return
+        self.solve()
+        if filled:
+            self.statusBar().showMessage(
+                tr("정하지 않은 값은 이렇게 정했습니다: {values}", values=", ".join(filled)), 20_000
+            )
+
+    def _add_parts(self, parts: list, at, beside=None, placed: bool = False) -> list[int]:
+        """beside: the part a copy is put next to. placed: they are where they belong."""
+        project = self.project
+        support = self._place_for(parts, beside) if at is None and not placed else None
         # never the id of a removed part: undoing the removal looks its shape up by id
         next_id = max([-1, *self._base_shapes, *(p.id for p in project.parts)]) + 1
         names = {p.name for p in project.parts}
@@ -1566,7 +1907,15 @@ class MainWindow(QMainWindow):
             project.parts.append(part)
             added.append(part)
             self._base_shapes[part.id] = part.base_shape
-        if added:
+        placed = (
+            placed
+            or len(added) == 1
+            and (
+                (support is not None and place_on(project, added[0], support))
+                or (beside is not None and place_next_to(project, added[0], beside))
+            )
+        )
+        if added and not placed:
             delta = self._new_parts_place(added, at)
             for part in added:
                 move_part(part, delta)
@@ -1581,6 +1930,26 @@ class MainWindow(QMainWindow):
         self._update_nav()
         return [p.id for p in added]
 
+    def _place_for(self, parts: list, beside):
+        """The part a new thing goes on top of: the chosen one, or what the chosen thing
+        (or the original of a copy) stands on. None: on the floor, beside the others."""
+        if len(parts) != 1 or not parts[0].weight_only:
+            return None
+        project = self.project
+        chosen = beside.id if beside is not None else next(iter(self.viewer.selected_parts), None)
+        if chosen is None:
+            return None
+        part = project.part(chosen)
+        if beside is None and not part.weight_only:
+            return part
+        for c in project.connections:
+            pair = [c.faces_a[0].part_id, c.faces_b[0].part_id]
+            if chosen in pair:
+                other = project.part(pair[1 - pair.index(chosen)])
+                if not other.weight_only:
+                    return other
+        return None
+
     def _new_parts_place(self, added: list, at) -> np.ndarray:
         """Movement (4x4) for newly added parts: beside the others, or standing on the
         floor where the user dropped the file (`at`: widget position in the 3D view)."""
@@ -1593,6 +1962,14 @@ class MainWindow(QMainWindow):
             else (bounds([p.shape for p in others])[0][2] if others else lo[2])
         )
         if at is not None:
+            under = self.viewer.standing_point(at[0], at[1])
+            if under is not None and under[1] is not None and len(added) == 1:
+                moving = body(added[0].shape)  # dropped onto a part: it goes on top
+                base = np.array([*(0.5 * (moving.lo + moving.hi))[:2], moving.lo[2]])
+                tol = 1e-6 * max(1.0, float(np.max(moving.hi - moving.lo)))
+                delta = land(moving, [body(p.shape) for p in others], base, under[0], tol)
+                if delta is not None:
+                    return translation(delta)
             point = self.viewer.ground_point(at[0], at[1], floor)
             if point is not None:
                 centre = 0.5 * (lo + hi)
@@ -1627,11 +2004,18 @@ class MainWindow(QMainWindow):
         if project is None or len(project.parts) < 2 or self._busy:
             return
         name = tr_data(project.part(part_id).name)
-        if not self._confirm(tr("'{name}' 부품과 그 부품에 지정한 조건을 지울까요?", name=name)):
-            return
 
         def keep(refs) -> bool:
             return all(r.part_id != part_id for r in refs)
+
+        # undo brings the part back; ask only when work put into it would go as well
+        conditions = [f.faces for f in project.fixtures]
+        conditions += [ld.faces for case in project.cases for ld in case.loads]
+        conditions += [[b.hole_a, b.hole_b] for b in project.bolts]
+        if not all(keep(refs) for refs in conditions) and not self._confirm(
+            tr("'{name}' 부품과 그 부품에 지정한 조건을 지울까요?", name=name)
+        ):
+            return
 
         project.parts = [p for p in project.parts if p.id != part_id]
         project.fixtures = [f for f in project.fixtures if keep(f.faces)]
@@ -1715,6 +2099,7 @@ class MainWindow(QMainWindow):
     def _project_changed(self) -> None:
         self._dirty = True
         self.viewer.clear_problem()
+        self.viewer.update_looks()
         self.fit_side()
         self._refresh_result()
         self._annotate()
@@ -1732,9 +2117,22 @@ class MainWindow(QMainWindow):
         self._baseline = self._document() if self.project is not None else None
         self._update_undo_actions()
 
+    @contextmanager
+    def one_edit(self):
+        """What happens inside is one step for undo."""
+        nested, self._one_edit = self._one_edit, True
+        try:
+            yield
+        finally:
+            self._one_edit = nested
+            if not nested and self.project is not None:
+                self._record()
+
     def _record(self) -> None:
         """Remember the state before the change that just happened (called after every
         edit; edits that did not change the project document are ignored)."""
+        if self._one_edit:
+            return
         if self.project is None or self._restoring:
             return
         doc = self._document()
@@ -1841,8 +2239,20 @@ class MainWindow(QMainWindow):
     def _check_items(self) -> list[tuple]:
         if self.project is None:
             return [(False, tr("모델을 여세요"), STEP_OPEN)]
-        p = active_project(self.project)
+        everything = active_project(self.project)
+        p = analysis_project(everything)
         visible = p.parts
+        if everything.parts and not visible:
+            return [
+                (
+                    False,
+                    tr(
+                        "무게만 주는 물건뿐입니다. 1단계에서 물건을 받칠 구조물(각관·판·CAD 부품)을 "
+                        "놓으세요"
+                    ),
+                    STEP_OPEN,
+                )
+            ]
         if not visible:
             return [
                 (
@@ -1862,6 +2272,8 @@ class MainWindow(QMainWindow):
                 STEP_MATERIAL,
             ),
         ]
+        if len(everything.parts) > len(visible):
+            checks += self._thing_checks(everything, p)
         thermal_bcs = [ld for ld in p.loads if ld.kind in THERMAL_LOADS]
         if p.analysis in (AnalysisKind.STATIC, AnalysisKind.BUCKLING, AnalysisKind.HARMONIC):
             on_floor = planes_support(p)
@@ -1971,6 +2383,37 @@ class MainWindow(QMainWindow):
         )
         return checks
 
+    @staticmethod
+    def _thing_checks(everything: Project, p: Project) -> list[tuple]:
+        """What is only a load: does it stand on something, and is it asked for no more."""
+        words = {
+            "fixed": N_(
+                "'{name}'은(는) 무게만 주는 물건이라 고정하거나 볼트로 조일 수 없습니다. 1단계의 "
+                "'선택한 부품'에서 '튼튼한지 계산할 부품'으로 바꾸거나 고정을 지우세요"
+            ),
+            "holds": N_(
+                "'{name}'이(가) 다른 부품을 받치고 있습니다. 1단계의 '선택한 부품'에서 '튼튼한지 "
+                "계산할 부품'으로 바꾸세요"
+            ),
+            "mass": N_("'{name}'의 무게를 1단계의 '선택한 부품'에서 입력하세요"),
+        }
+        bad = [
+            (False, tr(words[what], name=tr_data(part.name)), STEP_OPEN)
+            for what, part in misused(everything)
+        ]
+        bad += [
+            (
+                False,
+                tr("'{name}'이(가) 공중에 떠 있습니다. 1단계에서 끌어 올려놓으세요", name=b.name),
+                STEP_OPEN,
+            )
+            for b in p.carried
+            if not b.connections and not b.planes
+        ]
+        mass = fmt(system_of(p), "mass", sum(b.mass for b in p.carried) * 1e3, ",.4g")
+        n = sum(len(b.parts) for b in p.carried)
+        return bad or [(True, tr("올려놓은 물건: {n}개 · 모두 {mass}", n=n, mass=mass), STEP_OPEN)]
+
     # --- meshing & solving -----------------------------------------------------------
 
     def build_mesh(self) -> None:
@@ -1979,7 +2422,7 @@ class MainWindow(QMainWindow):
         panel: steps.MeshStep = self.panels[STEP_MESH]
         panel.set_busy(True)
         self._busy = True
-        project = active_project(self.project)
+        project = analysis_project(self.project)
 
         def done(mesh):
             self._busy = False
@@ -2020,7 +2463,7 @@ class MainWindow(QMainWindow):
         if self.project is None or self._busy:
             return
         panel: steps.SolveStep = self.panels[STEP_SOLVE]
-        project, mesh = active_project(self.project), self.mesh
+        project, mesh = analysis_project(self.project), self.mesh
         materials = standards.part_materials(project)
         kind = project.analysis
         key = result_key(self.project)
@@ -2098,7 +2541,7 @@ class MainWindow(QMainWindow):
         """Make a solved run the current result, judged by the project as it is now
         (standard, recommended factors, fatigue settings, names). worst: show the most
         unfavourable load case instead of the active one."""
-        project = active_project(self.project)
+        project = analysis_project(self.project)
         pack = standards.effective_pack(project)
         self._run = run
         self._trial_material = None
@@ -2236,7 +2679,7 @@ class MainWindow(QMainWindow):
         freq = min(max(float(freq), lo), hi)
         if abs(freq - r.harmonic_frequency) < 1e-9:
             return
-        project = active_project(self.project)
+        project = analysis_project(self.project)
         self.result = h.state(freq)
         self.summary = summarize(project, self.result, standards.effective_pack(project))
         self._configure_result_panel()
@@ -2439,7 +2882,7 @@ class MainWindow(QMainWindow):
                 )
             )
             return
-        project = active_project(self.project)
+        project = analysis_project(self.project)
         case = with_case(project, project.active_case)
         materials, mesh, summary = r.materials, self.mesh, self.summary
         pack = standards.effective_pack(project)
@@ -2533,7 +2976,7 @@ class MainWindow(QMainWindow):
         otherwise say why and leave the result alone."""
         if material_id is None or not self.case_results:
             return
-        project = active_project(self.project)
+        project = analysis_project(self.project)
         new = standards.project_materials(self.project)[material_id]
         pack = standards.effective_pack(project)
         back_to_own = {p.material_id for p in project.parts} == {material_id}
@@ -2549,7 +2992,7 @@ class MainWindow(QMainWindow):
                         material=tr_data(new.name),
                     )
                 ):
-                    for part in self.project.visible_parts():
+                    for part in project.parts:
                         part.material_id = material_id
                     self._project_changed()
                     self._go(STEP_SOLVE)
@@ -2592,7 +3035,7 @@ class MainWindow(QMainWindow):
     def envelope_result(self) -> tuple[StaticResult, Summary]:
         """(result, summary) of the worst value of every load case at every node."""
         if self._envelope is None:
-            project = active_project(self.project)
+            project = analysis_project(self.project)
             result = envelope([r for _, r, _ in self.case_results])
             summary = summarize(project, result, standards.effective_pack(project))
             summary.notes.insert(
@@ -2610,7 +3053,7 @@ class MainWindow(QMainWindow):
         """Make the tried material the parts' material; the result already shows it."""
         if self._trial_material is None or self.project is None:
             return
-        for part in self.project.visible_parts():
+        for part in analysis_project(self.project).parts:
             part.material_id = self._trial_material
         self._trial_material = None
         for _, _, summary in self.case_results or []:
@@ -2901,8 +3344,14 @@ class MainWindow(QMainWindow):
             symmetric=isinstance(self.result, (ModalResult, BucklingResult)),
             clip=clip,
             markers=panel.markers.isChecked(),
+            riders=self._riders(mesh, displacement),
         )
         self._fill_summary(panel)
+
+    def _riders(self, mesh, displacement) -> list:
+        """The things standing on the model, moved along with it, for the result view."""
+        project = analysis_project(self.project)
+        return riding(project, mesh, displacement) if project.carried else []
 
     def _fill_summary(self, panel: steps.ResultStep) -> None:
         s = self.summary
@@ -2938,7 +3387,7 @@ class MainWindow(QMainWindow):
                 )
             lines.append("<br>".join(rows))
         elif isinstance(r, BucklingResult):
-            applied = net_load(active_project(self.project), r.static)
+            applied = net_load(analysis_project(self.project), r.static)
             rows = [
                 tr("{n}차 하중 배수 <b>{f:,.2f}</b>", n=i + 1, f=f)
                 + (
@@ -2992,7 +3441,7 @@ class MainWindow(QMainWindow):
             for p in s.parts:
                 # the number the verdict rests on comes first; a peak at a sharp corner that
                 # was set aside is named as such
-                aside = p.ductile and p.hotspot_fos is not None
+                aside = p.forgiving and p.hotspot_fos is not None
                 stress = p.hotspot_stress if aside else p.max_stress
                 lines.append(
                     tr(
@@ -3176,7 +3625,11 @@ class MainWindow(QMainWindow):
                 panel.mode.blockSignals(False)
             field = self.result_field(key)
             self.viewer.show_result(
-                self.mesh, self._displacement(), field, self.deformation_scale("auto")
+                self.mesh,
+                self._displacement(),
+                field,
+                self.deformation_scale("auto"),
+                riders=self._riders(self.mesh, self._displacement()),
             )
             images.append((caption, _png(self.viewer.plotter.screenshot(return_img=True))))
         section = panel.clip_fraction()

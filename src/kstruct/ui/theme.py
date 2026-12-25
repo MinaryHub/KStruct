@@ -56,6 +56,9 @@ class Theme:
     viewer_bottom: str
     viewer_top: str
     viewer_text: str  # scalar bar, edges in the 3D view
+    shelf_stock: str = "#9FB4CC"  # pictures of the shelf (step 1): steel stock,
+    shelf_wood: str = "#D8B88A"  # wood
+    shelf_thing: str = "#A3AFDC"  # and things that are only a load
 
     def verdict(self, verdict: Verdict | None) -> tuple[str, str]:
         """(foreground, soft background) of a verdict card; None: informational."""
@@ -254,6 +257,7 @@ QToolButton#sectionButton {{
 QToolButton#sectionButton:hover {{ color: {t.accent}; }}
 
 /* buttons */
+QDialogButtonBox {{ dialogbuttonbox-buttons-have-icons: 0; }}
 QPushButton {{
     background: {t.surface}; color: {t.text}; border: 1px solid {t.border};
     border-radius: 6px; padding: 6px 14px; min-height: 20px;
@@ -461,6 +465,7 @@ def _paths() -> dict[str, list]:
             [(6, 17), (6, 11.5), (14, 11.5), (14, 17)],
         ],
         "recent": [("circle", 10, 10, 7.2), [(10, 5.8), (10, 10), (13, 12)]],
+        "play": [[(6, 4), (15.5, 10), (6, 16), (6, 4)]],
         "undo": [
             [(7.5, 4.5), (3.5, 8.5), (7.5, 12.5)],
             [

@@ -24,6 +24,7 @@ CATEGORY_NAMES = {
     "titanium": N_("티타늄"),
     "copper": N_("구리 합금"),
     "plastic": N_("플라스틱"),
+    "wood": N_("나무"),
 }
 
 

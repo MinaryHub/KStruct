@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from kstruct.fem.carried import analysis_project
 from kstruct.fem.fatigue import (
     INFINITE_LIFE,
     SURFACE_FACTORS,
@@ -75,6 +76,7 @@ class PartSummary:
     name: str
     material: str
     ductile: bool
+    forgiving: bool  # a peak in one point is no failure (Material.forgiving)
     max_stress: float  # von Mises (ductile) or max principal (brittle), MPa
     max_stress_at: np.ndarray
     capacity: float  # yield or tensile strength, MPa
@@ -101,17 +103,17 @@ class PartSummary:
     @property
     def governing_node(self) -> int:
         """Node the governing safety factor belongs to."""
-        if self.hotspot_fos is not None and self.ductile:
+        if self.hotspot_fos is not None and self.forgiving:
             return self.hotspot_node
         return self.weakest_node
 
     @property
     def governing_fos(self) -> float:
-        """Safety factor the verdict is based on: for a ductile material whose peak is a
-        singularity, the hot-spot value (the peak would only yield locally and its number
-        depends on the mesh); otherwise the raw minimum (brittle materials crack at sharp
-        corners, so the peak is kept)."""
-        if self.hotspot_fos is not None and self.ductile:
+        """Safety factor the verdict is based on: for a ductile material (and wood) whose
+        peak is a singularity, the hot-spot value (the peak would only yield locally and its
+        number depends on the mesh); otherwise the raw minimum (brittle materials crack at
+        sharp corners, so the peak is kept)."""
+        if self.hotspot_fos is not None and self.forgiving:
             return self.hotspot_fos
         return self.min_fos
 
@@ -184,6 +186,7 @@ def _judge_parts(project: Project, result: StaticResult, pack: StandardPack):
             name=project.part(pid).name,
             material=pack.material_name(m),
             ductile=m.ductile,
+            forgiving=m.forgiving,
             max_stress=float(demand[peak]),
             max_stress_at=mesh.nodes[peak],
             capacity=capacity,
@@ -203,6 +206,13 @@ def _judge_parts(project: Project, result: StaticResult, pack: StandardPack):
                 hot = float(demand[outside].max())
                 hot_fos = float(fos[outside].min())
                 part.hotspot_node = int(outside[int(np.argmin(fos[outside]))])
+                if m.forgiving and not m.ductile:  # wood: the side it is weakest on there
+                    k = part.hotspot_node
+                    crush = m.compressive_strength or m.tensile_strength
+                    pulled = max(p1[k], 0.0) / m.tensile_strength
+                    part.crushing = bool(-result.principal[k, 2] / crush > pulled)
+                    part.capacity = crush if part.crushing else m.tensile_strength
+                    hot = float(-result.principal[k, 2] if part.crushing else p1[k])
                 part.singular_kind = KIND_NAMES[kind]
                 part.hotspot_stress = hot
                 part.hotspot_fos = hot_fos
@@ -213,6 +223,7 @@ def _judge_parts(project: Project, result: StaticResult, pack: StandardPack):
 
 
 def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Summary:
+    project = analysis_project(project)
     mesh = result.mesh
     disp = result.displacement_magnitude
     parts, singular = _judge_parts(project, result, pack)
@@ -237,7 +248,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             # a singular zone: the stress at a sharp corner grows with every mesh
             # refinement, and so did the fatigue verdict (1.50 / 1.36 / 1.19 on the sample
             # bracket). The note below says that the corner itself is not assessed.
-            if s.ductile and s.singular_kind is not None:
+            if s.forgiving and s.singular_kind is not None:
                 zone = singular.zone(mesh, s.part_id)
                 outside = nodes[~zone[nodes]]
                 if len(outside):
@@ -279,7 +290,8 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                     target=BOLT_TARGET,
                 )
             )
-    for s in parts:
+    crushed = [s for s in parts if s.crushing and not (s.forgiving and s.singular_kind)]
+    for s in sorted(crushed, key=lambda s: s.governing_fos)[:2]:  # the weakest, not all legs
         if s.crushing:
             assumed = (
                 ""
@@ -306,9 +318,11 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
                 "받는 부품은 그 모서리에 필렛(둥글림)을 주고 다시 확인하세요."
             )
         )
-    for s in parts:
-        if s.singular_kind is None or s.min_fos >= PLENTY:
-            continue
+    at_corner = [s for s in parts if s.singular_kind is not None and s.min_fos < PLENTY]
+    at_corner.sort(key=lambda s: s.governing_fos)
+    # the weakest parts in full, the rest by name: four table legs need no four paragraphs
+    in_full = at_corner if len(at_corner) <= 3 else at_corner[:2]
+    for s in in_full:
         values = dict(
             name=tr_data(s.name),
             stress=fmt(us, "stress", s.max_stress, ",.1f"),
@@ -317,7 +331,7 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             hotspot=fmt(us, "stress", s.hotspot_stress, ",.1f"),
             fos=factor_text(s.hotspot_fos),
         )
-        if s.ductile:
+        if s.forgiving:
             note = tr(
                 "{name}: 계산된 최대 응력 {stress}은 {kind} 한 점의 값입니다. 이런 곳은 메시를 "
                 "잘게 할수록 숫자가 계속 커져(응력 특이점) 믿기 어렵습니다. 그래서 {distance} "
@@ -334,12 +348,24 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
             )
         if s.singular_kind == KIND_NAMES[CONCAVE_EDGE]:
             note += tr(" 모서리에 필렛(둥글림)을 주면 실제 응력이 낮아집니다.")
+        elif s.singular_kind == KIND_NAMES[JOINT_EDGE] and s.forgiving and not s.ductile:
+            note += tr(
+                " 나무를 잇는 나사·접착제가 버티는지는 여기서 판정하지 않으니 따로 확인하세요."
+            )
         elif s.singular_kind == KIND_NAMES[JOINT_EDGE]:
             note += tr(
                 " 용접이라면 용접 살(비드)이 이 모서리를 둥글게 메웁니다. 용접부 자체의 강도는 "
                 "여기서 판정하지 않으니 따로 확인하세요."
             )
         notes.append(note)
+    if len(in_full) < len(at_corner):
+        notes.append(
+            tr(
+                "{names}: 여기도 최대 응력이 날카로운 모서리 한 점에 있어 같은 방법으로 "
+                "판정했습니다.",
+                names=_names([tr_data(s.name) for s in at_corner[len(in_full) :]], 4),
+            )
+        )
     clamped = [
         tr_data(s.name)
         for s in parts
@@ -464,6 +490,8 @@ def summarize(project: Project, result: StaticResult, pack: StandardPack) -> Sum
         summary.advice = design_advice(project, result, summary)
         if governing.hint and not summary.advice:
             summary.explanation += " " + governing.hint
+    if things := _things_note(project, result, governing, us):
+        summary.explanation += "\n" + things
     return summary
 
 
@@ -894,6 +922,57 @@ def _wall_notes(project: Project, result, us: str) -> list[str]:
     return notes
 
 
+# centre of pressure closer to an edge of the footprint than this share of its width: a
+# solid base has then lifted along half its length or more
+TIPPING = 1 / 6
+
+
+def _names(names: list[str], most: int = 2) -> str:
+    """ "A, B 외 3개": the first few names and how many more."""
+    if len(names) <= most + 1:
+        return ", ".join(names)
+    return tr("{names} 외 {n}개", names=", ".join(names[:most]), n=len(names) - most)
+
+
+def _things_note(project: Project, result, governing, us: str) -> str:
+    """What stands on the structure and, where the answer follows from this one, how much
+    more could: with nothing but weight at work the whole state grows in proportion to it
+    (also the contact of flat faces and its friction)."""
+    if not project.carried:
+        return ""
+    total = sum(body.mass for body in project.carried) * 1e3  # kg
+    names = _names([tr_data(p.name) for body in project.carried for p in body.parts])
+    text = tr(
+        "올려놓은 물건: {names}, 모두 {mass}.", names=names, mass=fmt(us, "mass", total, ",.4g")
+    )
+    plain = (
+        getattr(result, "nonlinear", None) is None
+        and getattr(result, "harmonic", None) is None
+        and all(load.kind == LoadKind.GRAVITY for load in project.loads)
+        and not any(b.preload for b in project.bolts)
+        and not any(fx.kind == FixtureKind.DISPLACEMENT for fx in project.fixtures)
+        and project.load_cycle == LoadCycle.NONE.value
+        and getattr(result, "contact_converged", True)
+    )
+    factor = governing.fos / max(governing.target, 1e-9)
+    if not plain or not np.isfinite(factor) or factor <= 0:
+        return text
+    most = factor * total
+    step = 10.0 ** (np.floor(np.log10(most)) - 1)  # two digits, rounded down
+    shown = fmt(us, "mass", float(np.floor(most / step) * step), ",.4g")
+    if factor >= 1:
+        if factor > 20:
+            return text
+        text += " " + tr(
+            "같은 자리에 같은 비율로 모두 약 {mass}까지 올려도 강도는 권장 안전율을 지킵니다"
+            "(처짐·좌굴은 따로 확인하세요).",
+            mass=shown,
+        )
+    else:
+        text += " " + tr("권장 안전율을 지키려면 모두 약 {mass} 이하로 줄여야 합니다.", mass=shown)
+    return text
+
+
 def _floor_notes(project: Project, result, us: str) -> list[str]:
     """What the floor did in a strength analysis: how hard it pushes, and whether the parts
     lift off or slide on it."""
@@ -916,13 +995,13 @@ def _floor_notes(project: Project, result, us: str) -> list[str]:
                 "바닥에 앵커 볼트로 고정하거나(3단계 고정) 무게를 늘리는 것을 검토하세요."
             )
         )
-    elif touching and closed < 0.5 * touching:
+    elif (margin := getattr(result, "floor_margin", None)) is not None and margin < TIPPING:
         notes.append(
             tr(
-                "바닥에 닿아 있던 곳의 절반 넘게 들렸습니다(눌린 곳 약 {share:.0f}%). 한쪽으로 "
-                "기울거나 넘어지기 쉬운 상태입니다. 받침면을 넓히거나 바닥에 고정하는 것을 "
-                "검토하세요.",
-                share=closed / touching * 100,
+                "무게가 받침의 한쪽 끝으로 몰려 있습니다(가장 가까운 가장자리까지 받침 폭의 "
+                "{share:.0f}%). 조금만 밀거나 기대도 넘어질 수 있습니다. 받침을 넓히거나 바닥에 "
+                "고정하는 것을 검토하세요.",
+                share=max(margin, 0.0) * 100,
             )
         )
     side = float(np.hypot(force[0], force[1]))
@@ -958,6 +1037,7 @@ class ModalSummary:
 
 
 def summarize_modal(project: Project, result) -> ModalSummary:
+    project = analysis_project(project)
     freqs = result.frequencies
     f_op = project.operating_frequency
     notes = _contact_note(project)
@@ -1046,6 +1126,7 @@ class ThermalSummary:
 
 
 def summarize_thermal(project: Project, result, materials: dict) -> ThermalSummary:
+    project = analysis_project(project)
     T = result.temperature
     mesh = result.mesh
     # over time the verdict follows the hottest moment, not just the end
@@ -1157,6 +1238,7 @@ class BucklingSummary:
 
 
 def summarize_buckling(project: Project, result, pack: StandardPack) -> BucklingSummary:
+    project = analysis_project(project)
     lam = float(result.factors[0])
     target = pack.target_buckling
     v = verdict(lam, target)

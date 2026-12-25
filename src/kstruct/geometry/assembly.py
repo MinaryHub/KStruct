@@ -21,7 +21,15 @@ from OCP.TopoDS import TopoDS_Shape
 
 from kstruct.geometry.face_info import faces_centroid, outward_normal
 from kstruct.geometry.tessellate import faces_of
-from kstruct.model import IDENTITY_PLACEMENT, FaceRef, Floor, Part, Project, Wall
+from kstruct.model import (
+    IDENTITY_PLACEMENT,
+    ConnectionKind,
+    FaceRef,
+    Floor,
+    Part,
+    Project,
+    Wall,
+)
 
 # --- placement matrices ------------------------------------------------------------------
 
@@ -105,6 +113,9 @@ def move_part(part: Part, m: np.ndarray) -> None:
     set_placement(part, placement_of(m @ matrix(part.placement)))
 
 
+RESTING_FRICTION = 0.3  # between a thing and what it stands on, until the user says
+
+
 # --- extent ----------------------------------------------------------------------------
 
 
@@ -124,6 +135,16 @@ def volume(shape: TopoDS_Shape) -> float:
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape, props)
     return abs(float(props.Mass()))
+
+
+def centre_of_volume(shape: TopoDS_Shape) -> np.ndarray:
+    """Centre of mass of a solid of one material (mm)."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return np.array(props.CentreOfMass().Coord())
 
 
 def lowest_point(project: Project) -> float:
@@ -458,6 +479,10 @@ def reconnect(project: Project, moved: set[int] | None = None) -> list:
 
     kept = [c for c in project.connections if not again(c)]
     found = find_touching_faces(active_project(project), only=moved)
+    loads = {p.id for p in project.parts if p.weight_only}
+    for c in found:  # a thing put on something rests there, it is not glued on
+        if any(r.part_id in loads for r in (*c.faces_a, *c.faces_b)):
+            c.kind, c.friction = ConnectionKind.CONTACT, RESTING_FRICTION
     return kept + keep_connection_kinds(project.connections, found)
 
 

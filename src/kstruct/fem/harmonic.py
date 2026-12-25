@@ -187,6 +187,9 @@ def solve_harmonic(
     progress: Progress | None = None,
 ) -> StaticResult:
     """The worst state over the sweep; the whole response is in `result.harmonic`."""
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     from kstruct.fem.floor import touches_floor
 

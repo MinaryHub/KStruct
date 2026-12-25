@@ -25,10 +25,11 @@ from PySide6.QtGui import (
 )
 
 from kstruct import __version__, standards
+from kstruct.fem.carried import analysis_project
 from kstruct.fem.mesh import MESH_PRESETS
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import N_, tr, tr_data
-from kstruct.model import THERMAL_LOADS, LoadKind, Project, active_project
+from kstruct.model import THERMAL_LOADS, LoadKind, Project
 from kstruct.report.describe import (
     describe_connection,
     describe_fixture,
@@ -98,7 +99,7 @@ def _header(project: Project, mesh) -> str:
     return tr(
         "<p>모델: {source} &nbsp;|&nbsp; 작성일: {date} &nbsp;|&nbsp; KStruct {version}<br>"
         "적용 기준: {pack}{custom} &nbsp;|&nbsp; 단위: {units} &nbsp;|&nbsp; "
-        "메시: {quality} (모델 대각선/{divisions:g}, 두께 방향 {layers}개 이상), "
+        "메시: {quality} (기준 크기 = 모델 대각선/{divisions:g}), "
         "2차 사면체 요소 {tets:,}개, 절점 {nodes:,}개</p>",
         source=source,
         date=f"{dt.date.today():%Y-%m-%d}",
@@ -108,7 +109,6 @@ def _header(project: Project, mesh) -> str:
         units=units,
         quality=quality,
         divisions=preset.divisions,
-        layers=preset.layers,
         tets=len(mesh.tets),
         nodes=mesh.n_nodes,
     )
@@ -240,7 +240,7 @@ def _part_rows(project: Project, s, us: str, amplitude: str) -> list[str]:
     )
     cap = tr("항복강도") if s.ductile else tr("압축 강도") if s.crushing else tr("인장강도")
     judged = f"<td><b>{{}}</b> / {s.target:g}</td>"
-    aside = s.ductile and s.hotspot_fos is not None  # the peak itself is not judged
+    aside = s.forgiving and s.hotspot_fos is not None  # the peak itself is not judged
     stress = amplitude + fmt(us, "stress", s.max_stress, ",.1f")
     note = tr("모서리 한 점의 값, 판정에 쓰지 않음") if aside else crit
     rows = [
@@ -662,7 +662,7 @@ def build_html(
     # the result was computed on the visible parts and the conditions that refer only to
     # them: report exactly that (a hidden part's fixture used to crash the report, its
     # loads were listed although they were not applied)
-    project = active_project(project)
+    project = analysis_project(project)
     if isinstance(result, BucklingResult):
         return _buckling_html(project, result, summary, images, materials or {})
     if isinstance(result, ModalResult):

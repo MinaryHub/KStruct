@@ -71,6 +71,11 @@ def modal_system(project: Project, mesh: FEMesh, materials: dict[int, Material])
     K = K + c.penalty_matrix(n_dof, scale) + c.spring_matrix()
     K = K + bolt_stiffness_and_preload(build_bolts(project, mesh), n_dof)[0]
     M = mass_matrix(mesh, materials)
+    if project.carried:  # what stands on it swings with it
+        from kstruct.fem.carried import carried_mass
+
+        extra = carried_mass(project, mesh)
+        M = M if extra is None else (M + extra).tocsr()
     free = np.flatnonzero(~c.fixed)
     return ModalSystem(K, M, free, K[free][:, free].tocsc(), M[free][:, free].tocsc(), c, scale)
 
@@ -150,6 +155,9 @@ def solve_modal(
     n_modes: int = 6,
     progress: Progress | None = None,
 ) -> ModalResult:
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n_dof = mesh.n_nodes * 3
     report(0.05, tr("경계조건 준비 중"))

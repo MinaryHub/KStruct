@@ -53,14 +53,15 @@ def _unrefs(data: list[list[int]]) -> list[FaceRef]:
 
 
 def mesh_key(project: Project, brep_bytes: dict[int, bytes]) -> str:
-    """Identifies the mesh a project state would produce: visible part geometry, mesh
+    """Identifies the mesh a project state would produce: visible part geometry (not of
+    what is only a load), mesh
     preset and refinements. A stored mesh is only reused when the key still matches."""
     h = hashlib.sha256()
     h.update(project.mesh_quality.encode())
     for r in project.mesh_refinements:
         h.update(json.dumps([_refs(r.faces), r.size]).encode())
     for p in project.parts:
-        if p.visible:
+        if p.visible and not p.weight_only:
             h.update(f"{p.id}:".encode())
             h.update(hashlib.sha256(brep_bytes[p.id]).digest())
             if tuple(p.placement) != IDENTITY_PLACEMENT:  # moved: the mesh moves with it
@@ -120,6 +121,7 @@ def to_document(project: Project) -> dict:
                 "visible": p.visible,
                 "placement": list(p.placement),
                 "mass": p.mass,
+                "weight_only": p.weight_only,
             }
             for p in project.parts
         ],
@@ -323,6 +325,7 @@ def from_document(doc: dict, shapes: dict) -> Project:
         )
         if pd.get("mass") is not None:
             part.mass = float(pd["mass"])
+        part.weight_only = bool(pd.get("weight_only", False))
         placement = tuple(float(x) for x in pd.get("placement", IDENTITY_PLACEMENT))
         if len(placement) != 12:
             raise ValueError("placement")

@@ -30,8 +30,8 @@ FIXTURE_NAMES = {
 }
 # whole sentences per kind ({a}, {b}: the two face lists)
 CONNECTION_TEXTS = {
-    ConnectionKind.BONDED: N_("접합: {a} ↔ {b}"),
-    ConnectionKind.CONTACT: N_("접촉: {a} ↔ {b}"),
+    ConnectionKind.BONDED: N_("붙음: {a} ↔ {b}"),
+    ConnectionKind.CONTACT: N_("얹힘: {a} ↔ {b}"),
     ConnectionKind.BOLT: N_("볼트: {a} ↔ {b}"),
 }
 
@@ -126,13 +126,19 @@ def supports(project: Project) -> list[str]:
     return out + ([floor] if floor else []) + walls
 
 
-def describe_connection(project: Project, c: Connection, faces: FaceNamer | None = None) -> str:
-    faces = faces or plain_faces(project)
-    a, b = faces(c.faces_a), faces(c.faces_b)
+def describe_connection(project: Project, c: Connection) -> str:
+    """The two parts and how they hold together. Without face numbers: the panel lights
+    the faces up in the 3D view, and which faces touch follows from where the parts are."""
+
+    def names(refs: list[FaceRef]) -> str:
+        ids = dict.fromkeys(r.part_id for r in refs)
+        return ", ".join(tr_data(project.part(i).name) for i in ids)
+
+    a, b = names(c.faces_a), names(c.faces_b)
     if c.kind == ConnectionKind.CONTACT and c.friction > 0:
-        return tr("접촉 (마찰 μ={mu:g}): {a} ↔ {b}", mu=c.friction, a=a, b=b)
+        return tr("얹힘 (마찰 μ={mu:g}): {a} ↔ {b}", mu=c.friction, a=a, b=b)
     if c.kind == ConnectionKind.CONTACT:
-        return tr("접촉 (마찰 없음): {a} ↔ {b}", a=a, b=b)
+        return tr("얹힘 (마찰 없음): {a} ↔ {b}", a=a, b=b)
     return tr(CONNECTION_TEXTS[c.kind], a=a, b=b)
 
 

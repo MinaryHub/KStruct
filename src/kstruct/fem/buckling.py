@@ -87,6 +87,9 @@ def solve_buckling(
     n_modes: int = 4,
     progress: Progress | None = None,
 ) -> BucklingResult:
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     static = solve_static(
         project, mesh, materials, lambda f, m: report(0.4 * f, tr("하중 상태 계산: {m}", m=m))

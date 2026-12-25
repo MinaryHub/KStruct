@@ -13,7 +13,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from kstruct import standards
-from kstruct.model import AnalysisKind, Project, active_project
+from kstruct.fem.carried import analysis_project
+from kstruct.model import AnalysisKind, Project
 from kstruct.project_io import to_document
 
 # document entries no solver reads: judgement, wording and display only
@@ -34,7 +35,7 @@ _HARMONIC_ONLY = ("damping_ratio", "harmonic_range", "operating_frequency")
 def result_key(project: Project) -> str | None:
     """Text that is equal for two project states exactly when a run gives the same numbers;
     None when the project cannot be solved as it is (no part, a part without material)."""
-    p = active_project(project)
+    p = analysis_project(project)
     if not p.parts or any(part.material_id is None for part in p.parts):
         return None
     doc = to_document(p)
@@ -64,6 +65,15 @@ def result_key(project: Project) -> str | None:
             "material": repr(materials[part.id]),
         }
         for part in p.parts
+    ]
+    doc["carried"] = [
+        [
+            [[x.id, id(x.base_shape), list(x.placement), body.masses[x.id]] for x in body.parts],
+            [repr(c) for c in body.connections],
+            repr(body.planes),
+            repr(body.loads if p.analysis == AnalysisKind.STATIC else body.loads[active]),
+        ]
+        for body in p.carried
     ]
     return json.dumps(doc, sort_keys=True)
 

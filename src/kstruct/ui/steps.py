@@ -37,10 +37,12 @@ from kstruct import standards
 from kstruct.fem.bolts import grades as bolt_grades
 from kstruct.fem.bolts import hole_axis, recommended_preload, suggest_size
 from kstruct.fem.bolts import sizes as bolt_sizes
+from kstruct.fem.carried import part_mass
 from kstruct.fem.constraints import ConstraintError
 from kstruct.fem.fatigue import RELIABILITY_FACTORS, SURFACE_FACTORS
 from kstruct.geometry import faces_of
 from kstruct.geometry.assembly import (
+    RESTING_FRICTION,
     aligned_holes,
     bounds,
     default_floor,
@@ -73,6 +75,7 @@ from kstruct.model import (
     LoadCase,
     LoadKind,
     MeshRefinement,
+    Project,
     Wall,
     active_project,
 )
@@ -87,6 +90,7 @@ from kstruct.ui import theme
 from kstruct.ui.dialogs import MaterialDialog, load_user_library, save_user_library
 from kstruct.ui.help import HelpButton, HelpDialog, topic, with_help
 from kstruct.ui.response_curve import ResponseCurve
+from kstruct.ui.shelf import ItemShelf
 from kstruct.ui.unit_spin import UnitSpinBox
 from kstruct.ui.widgets import Chips, SafetyGauge, Section
 from kstruct.units import fmt, quantity, system_of
@@ -105,7 +109,7 @@ CONNECTION_LABELS = {
     ConnectionKind.BONDED: N_("접합 (붙어 있음 — 용접·접착)"),
     ConnectionKind.CONTACT: N_("얹힘·접촉 (무게로 눌려 붙음, 당기면 떨어짐·미끄러짐)"),
 }
-DEFAULT_FRICTION = 0.3  # a resting (gravity) contact holds by friction: dry steel on steel
+DEFAULT_FRICTION = RESTING_FRICTION  # a resting contact holds by friction: dry steel on steel
 UNIT_LABELS = [
     (None, N_("기준에 따름")),
     ("SI", N_("SI (mm · N · MPa · °C)")),
@@ -307,20 +311,25 @@ class FacePicker(QFrame):
 
 
 class FaceHighlighter(QObject):
-    """Paints the faces of the list entry under the mouse (else the current one) in the
-    3D view, so it is clear which faces an entry like "고정: 면#3, 면#7" is about."""
+    """Paints the faces of the list entry under the mouse (else the one that was chosen) in
+    the 3D view, so it is clear which faces an entry like "고정: 면#3, 면#7" is about."""
 
     def __init__(self, app: MainWindow, widget: QListWidget, faces_for_row) -> None:
         super().__init__(widget)
         self.app, self.widget, self.faces_for_row = app, widget, faces_for_row
         widget.setMouseTracking(True)
         widget.itemEntered.connect(lambda item: self.show(widget.row(item)))
-        widget.currentRowChanged.connect(self.show)
+        self.chosen = False  # the row a refresh makes current was not chosen by anyone
+        widget.currentRowChanged.connect(self._choose)
         widget.viewport().installEventFilter(self)
+
+    def _choose(self, row: int) -> None:
+        self.chosen = row >= 0
+        self.show(row)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt override)
         if event.type() == QEvent.Type.Leave:
-            self.show(self.widget.currentRow())
+            self.show(self.widget.currentRow() if self.chosen else -1)
         return False
 
     def show(self, row: int) -> None:
@@ -350,6 +359,16 @@ class StepPanel(QWidget):
 
     def refresh(self) -> None:
         """Re-read the project into the widgets."""
+
+    def point_at(self, target: QWidget) -> None:
+        """A frame around one of the panel's widgets for a moment: look here."""
+        frame = QFrame(target)
+        frame.setObjectName("tourHighlight")
+        frame.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        frame.setGeometry(target.rect())
+        frame.show()
+        frame.raise_()
+        QTimer.singleShot(2500, frame, frame.deleteLater)
 
     def guide(self) -> tuple[str, str]:
         """What to do now, for the strip above the panel: (widgets.StepGuide state, text)."""
@@ -557,18 +576,111 @@ class BoltBox(Section):
             self.size.setCurrentIndex(self.size.findData(name))
 
 
+FIX_SIDES = (
+    ("bottom", N_("아래쪽을 바닥에 고정")),
+    ("-x", N_("왼쪽(−X)을 벽에 고정")),
+    ("+x", N_("오른쪽(+X)을 벽에 고정")),
+    ("-y", N_("앞쪽(−Y)을 벽에 고정")),
+    ("+y", N_("뒤쪽(+Y)을 벽에 고정")),
+    ("holes", N_("구멍을 볼트로 고정")),
+)
+
+
+class PartBox(Section):
+    """What can be done with the chosen part: hold it still, copy it, say what it weighs and
+    whether it is part of the structure or just something put on it."""
+
+    def __init__(self, panel: OpenStep) -> None:
+        super().__init__(tr("선택한 부품"), "part.selected", opened=True)
+        self.panel = panel
+        self.app = panel.app
+        self.part_id: int | None = None
+        box = self.content
+        self.role = QComboBox()
+        self.role.addItem(tr("튼튼한지 계산할 부품"), False)
+        self.role.addItem(tr("무게만 주는 물건 (사람·짐)"), True)
+        self.role.activated.connect(self._role_chosen)
+        box.addWidget(with_help(self.role, "part.role"))
+        self.own_mass = QCheckBox(tr("무게 직접 입력"))
+        self.own_mass.toggled.connect(self._mass_edited)
+        self.mass = UnitSpinBox()
+        self.mass.setRange(0.0, 1e7)
+        self.mass.setDecimals(2)
+        self.mass.editingFinished.connect(self._mass_edited)
+        box.addWidget(_row(self.own_mass, with_help(self.mass, "part.mass")))
+        self.fix = QPushButton(tr("고정하기"))
+        menu = QMenu(self.fix)
+        for where, label in FIX_SIDES:
+            menu.addAction(tr(label), lambda w=where: self.app.fix_part(self.part_id, w))
+        menu.addSeparator()
+        self.release = menu.addAction(
+            tr("이 부품의 고정 풀기"), lambda: self.app.unfix_part(self.part_id)
+        )
+        self.fix.setMenu(menu)
+        self.fix_row = with_help(self.fix, "part.fix")
+        box.addWidget(self.fix_row)
+
+    def show_part(self, part) -> None:
+        self.setVisible(part is not None)
+        self.part_id = part.id if part is not None else None
+        if part is None:
+            return
+        project = self.app.project
+        fixed = any(r.part_id == part.id for f in project.fixtures for r in f.faces)
+        words = [tr_data(part.name)]
+        if fixed:
+            words.append(tr("고정됨"))
+        self.set_status(" · ".join(words))
+        mass = quantity(system_of(project), "mass")
+        for w in (self.role, self.own_mass, self.mass):
+            w.blockSignals(True)
+        self.role.setCurrentIndex(int(part.weight_only))
+        self.own_mass.setChecked(part.mass is not None)
+        # a thing without a material has no other weight than the one typed in
+        self.own_mass.setEnabled(not (part.weight_only and part.material_id is None))
+        self.mass.setSuffix(f" {mass.unit}")
+        self.mass.show_exact(part_mass(project, part) or 0.0, mass)
+        self.mass.setEnabled(part.mass is not None or part.weight_only)
+        for w in (self.role, self.own_mass, self.mass):
+            w.blockSignals(False)
+        self.fix_row.setVisible(not part.weight_only)
+        self.release.setEnabled(fixed)
+
+    def _role_chosen(self) -> None:
+        self.app.set_part_role(self.part_id, bool(self.role.currentData()))
+
+    def _mass_edited(self) -> None:
+        project = self.app.project
+        if project is None or self.part_id is None:
+            return
+        part = project.part(self.part_id)
+        q = quantity(system_of(project), "mass")
+        only = part.weight_only and part.material_id is None
+        typed = self.mass.exact(q) if self.own_mass.isChecked() or only else None
+        if typed is not None and part.mass is None and typed == (part_mass(project, part) or 0.0):
+            if not self.own_mass.isChecked():
+                return  # nothing was changed
+        self.app.set_part_mass(self.part_id, typed if typed else None)
+
+
 class OpenStep(StepPanel):
     def __init__(self, app: MainWindow) -> None:
         super().__init__(app, tr("1. 모델·조립"), "step.open")
-        self.open_btn = _primary(QPushButton(tr("파일 열기…")))
+        self.open_btn = QPushButton(tr("파일 열기…"))
         self.open_btn.clicked.connect(app.open_file)
-        self.add(with_help(self.open_btn, "step.open"))
+        self.open_row = self.add(with_help(self.open_btn, "step.open"))
         self.add_part_btn = QPushButton(tr("부품 추가…"))
         self.add_part_btn.clicked.connect(app.add_part_file)
         self.add_part_box = with_help(self.add_part_btn, "assembly.add")
         self.shape_btn = QPushButton(tr("기본 도형…"))
         self.shape_btn.clicked.connect(self._add_shape)
         self.add(_row(self.add_part_box, with_help(self.shape_btn, "assembly.shape")))
+
+        self.shelf_box = Section(tr("물건 꺼내기"), "assembly.shelf", opened=True)
+        self.shelf = ItemShelf()
+        self.shelf.chosen.connect(lambda item_id: app.add_item(item_id))
+        self.shelf_box.content.addWidget(self.shelf)
+        self.add(self.shelf_box)
 
         # before a model is open: which files work, and nothing else to wade through
         self.start_box = QWidget()
@@ -577,8 +689,8 @@ class OpenStep(StepPanel):
         start.addWidget(
             _hint(
                 tr(
-                    "파일을 이 창에 끌어다 놓아도 열립니다. 파일이 없다면 오른쪽의 예제를 "
-                    "눌러 보거나 '기본 도형'으로 간단한 모양을 만들어 보세요."
+                    "CAD 파일은 이 창에 끌어다 놓아도 열립니다. 어떻게 하는지 먼저 보려면 "
+                    "오른쪽의 예제를 눌러 보세요."
                 )
             )
         )
@@ -601,6 +713,7 @@ class OpenStep(StepPanel):
         self.parts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.parts.customContextMenuRequested.connect(self._parts_menu)
         self.add(self.parts)
+        self.part_box = self.add(PartBox(self))
 
         self._build_connection_box()
         self.bolt_box = self.add(BoltBox(self))
@@ -613,7 +726,9 @@ class OpenStep(StepPanel):
     def guide(self) -> tuple[str, str]:
         project = self.app.project
         if project is None:
-            return "todo", tr("파일을 열거나, 오른쪽의 예제를 눌러 시작하세요.")
+            return "todo", tr(
+                "아래 '물건 꺼내기'에서 자재를 골라 조립을 시작하거나, CAD 파일을 여세요."
+            )
         parts = project.visible_parts()
         if not parts:
             return "warn", tr("모든 부품이 꺼져 있습니다. 목록에서 해석할 부품을 체크하세요.")
@@ -628,9 +743,19 @@ class OpenStep(StepPanel):
                     "붙이세요. (따로 고정할 부품이면 그대로 두세요)",
                     name=tr_data(loose[0].name),
                 )
+            if not project.connections and not project.bolts:
+                return "todo", tr(
+                    "부품이 아직 서로 떨어져 있습니다. 3D 화면에서 끌어 붙이거나 다른 부품 위에 "
+                    "올려놓으세요."
+                )
             return "done", tr(
-                "부품이 서로 닿은 곳을 찾아 연결했습니다. '부품 사이 연결'이 실제와 같은지 "
-                "확인하고 다음 단계로 가세요."
+                "닿은 곳을 찾아 연결했습니다. '부품 사이 연결'이 실제와 같은지 확인하고 '바로 "
+                "시뮬레이션'을 누르세요. 힘을 직접 주려면 다음 단계로 가세요."
+            )
+        if parts[0].material_id is not None:
+            return "done", tr(
+                "위에 물건을 올리거나 고정한 뒤 '바로 시뮬레이션'을 누르세요. 힘을 직접 주려면 "
+                "다음 단계로 가세요."
             )
         return "done", tr("모델이 준비됐습니다. 다음 단계에서 재료를 고르세요.")
 
@@ -697,6 +822,10 @@ class OpenStep(StepPanel):
         self.no_overlap = QCheckBox(tr("부품끼리 겹치지 않게"))
         self.no_overlap.setChecked(True)
         self.no_overlap.toggled.connect(lambda on: setattr(self.app.viewer, "collisions", on))
+        self.landing = QCheckBox(tr("다른 부품 위로 끌면 그 위에 올려놓기"))
+        self.landing.setChecked(True)
+        self.landing.toggled.connect(lambda on: setattr(self.app.viewer, "landing", on))
+        layout.addWidget(with_help(self.landing, "assembly.landing"))
         layout.addWidget(with_help(self.snap, "assembly.snap"))
         layout.addWidget(with_help(self.no_overlap, "assembly.no_overlap"))
         self.drop_btn = QPushButton(tr("아래로 내려놓기"))
@@ -875,6 +1004,7 @@ class OpenStep(StepPanel):
                 self.parts.setCurrentRow(row)
                 self.parts.blockSignals(False)
         part = self._target_part()
+        self.part_box.show_part(part)
         self.target_label.setText(
             tr("움직일 부품: {name}", name=tr_data(part.name)) if part is not None else ""
         )
@@ -926,6 +1056,13 @@ class OpenStep(StepPanel):
             if not np.any(np.abs(d) > gap):
                 return
         self.app.move_part(part.id, translation(d))
+
+    def turn_part(self, axis: int = 2) -> None:
+        """A quarter turn of the part the tools move."""
+        self._turn(axis)
+
+    def drop_part(self) -> None:
+        self._drop()
 
     def _turn(self, axis: int) -> None:
         part = self._need_part()
@@ -1010,9 +1147,7 @@ class OpenStep(StepPanel):
         current = self.parts.currentRow()
         self.parts.clear()
         for part in project.parts if project else []:
-            item = QListWidgetItem(
-                tr("{name}  (면 {n}개)", name=tr_data(part.name), n=len(faces_of(part.shape)))
-            )
+            item = QListWidgetItem(self._part_line(project, part))
             item.setData(Qt.ItemDataRole.UserRole, part.id)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if part.visible else Qt.CheckState.Unchecked)
@@ -1024,7 +1159,7 @@ class OpenStep(StepPanel):
         self.start_box.setVisible(not opened)
         self.parts_title.setVisible(opened)
         _fit_list(self.parts, 8)
-        theme.mark(self.open_btn, primary="false" if opened else "true")
+        self.open_row.setVisible(not opened)  # the tool bar opens other files
         self.add_part_btn.setEnabled(opened)
         self.add_part_box.setVisible(opened)
         self.assembly_box.setVisible(opened)
@@ -1074,15 +1209,27 @@ class OpenStep(StepPanel):
         self.connections.blockSignals(True)
         self.connections.clear()
         for c in project.connections if project else []:
-            self.connections.addItem(describe_connection(project, c, self.describe_faces))
-        self.connections.blockSignals(False)
+            self.connections.addItem(describe_connection(project, c))
         if project and project.connections:
             self.connections.setCurrentRow(min(max(row, 0), len(project.connections) - 1))
+        self.connections.blockSignals(False)
         _fit_list(self.connections, 5)
         self._show_connection_status()
         self._connection_selected()
         self.bolt_box.refresh()
         self.update_selection(self.app.viewer.selection if project else [])
+
+    @staticmethod
+    def _part_line(project: Project, part) -> str:
+        """One line of the part list: its name and what it weighs."""
+        kg = part_mass(project, part)
+        name = tr_data(part.name)
+        if kg is None:
+            return tr("{name}  (재료를 고르세요)", name=name)
+        mass = fmt(system_of(project), "mass", kg, ".3g")
+        if part.weight_only:
+            return tr("{name}  ({mass}, 올려놓은 물건)", name=name, mass=mass)
+        return f"{name}  ({mass})"
 
     def update_selection(self, refs: list[FaceRef]) -> None:
         self.update_parts(self.app.viewer.selected_parts)
@@ -1144,9 +1291,7 @@ class OpenStep(StepPanel):
         self.app.project.connections[row].friction = float(value)
         self.changed.emit()
         self.connections.item(row).setText(
-            describe_connection(
-                self.app.project, self.app.project.connections[row], self.describe_faces
-            )
+            describe_connection(self.app.project, self.app.project.connections[row])
         )
 
     def _toggled(self, item: QListWidgetItem) -> None:
@@ -1183,6 +1328,11 @@ class OpenStep(StepPanel):
         menu.addAction(tr("반투명 (클릭이 통과)"), lambda: viewer.set_part_translucent(pid, True))
         menu.addAction(tr("모든 부품 다시 보이기"), viewer.show_all_parts)
         menu.addSeparator()
+        if not self.app.project.part(pid).weight_only:
+            fix = menu.addMenu(tr("고정하기"))
+            for where, label in FIX_SIDES:
+                fix.addAction(tr(label), lambda w=where: self.app.fix_part(pid, w))
+        menu.addAction(tr("복제"), lambda: self.app.duplicate_part(pid))
         menu.addAction(tr("아래로 내려놓기"), lambda: self._drop_part(pid))
         if len(self.app.project.parts) > 1:
             menu.addAction(tr("이 부품 삭제"), lambda: self.app.remove_part(pid))
@@ -1280,7 +1430,7 @@ class MaterialStep(StepPanel):
         self.layout_.addStretch(1)
 
     def guide(self) -> tuple[str, str]:
-        parts = self.app.project.visible_parts()
+        parts = self.app.project.structural_parts()
         missing = [p for p in parts if p.material_id is None]
         if not missing:
             return "done", tr("재료를 정했습니다. 다음 단계에서 붙잡힌 곳을 고르세요.")
@@ -1335,7 +1485,8 @@ class MaterialStep(StepPanel):
         parts = self.app.project.parts
         row = parts.index(part)
         for i in [*range(row + 1, len(parts)), *range(row)]:
-            if parts[i].material_id is None and parts[i].visible:
+            p = parts[i]
+            if p.material_id is None and p.visible and not p.weight_only:
                 self.parts.setCurrentRow(i)
                 return
 
@@ -1367,6 +1518,8 @@ class MaterialStep(StepPanel):
         for part in project.parts:
             m = mats.get(part.material_id)
             status = tr_data(self._pack().material_name(m)) if m else tr("⚠ 재료 미지정")
+            if part.weight_only:
+                status = tr("올려놓은 물건 (재료가 필요 없음)")
             self.parts.addItem(f"{tr_data(part.name)} — {status}")
         self.parts.blockSignals(False)
         self.parts.setCurrentRow(min(row, len(project.parts) - 1))
@@ -2548,7 +2701,7 @@ class MeshStep(StepPanel):
         from kstruct.geometry.tessellate import bounding_diagonal
 
         project = self.app.project
-        parts = project.visible_parts() or project.parts
+        parts = project.structural_parts() or project.parts
         diag = max(bounding_diagonal(p.shape) for p in parts) if parts else 100.0
         return diag / MESH_PRESETS[project.mesh_quality].divisions / 3
 

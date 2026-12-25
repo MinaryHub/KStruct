@@ -503,6 +503,7 @@ def solve_nonlinear(
         evaluate,
         thermal_pulls,
     )
+    from kstruct.fem.carried import analysis_project
     from kstruct.fem.contact import CONTACT_PENALTY_FACTOR, build_contact
     from kstruct.fem.static import (
         StaticResult,
@@ -511,6 +512,7 @@ def solve_nonlinear(
     )
     from kstruct.fem.thermal import has_thermal_loads, solve_thermal
 
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     reason = unsupported(project)
     if reason:

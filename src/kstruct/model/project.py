@@ -32,7 +32,7 @@ class FaceRef:
 class Material:
     id: str
     name: str
-    category: str  # "steel", "stainless", "aluminum", "cast_iron", "titanium", "copper", "plastic"
+    category: str  # "steel", "stainless", "aluminum", "cast_iron", "titanium", "copper", "plastic", "wood"
     youngs_modulus: float  # MPa
     poisson_ratio: float
     density: float  # t/mm³
@@ -53,6 +53,12 @@ class Material:
     # analysis; None = estimated from yield and tensile strength (fem/plasticity.py)
     tangent_modulus: float | None = None
     designations: dict[str, str] = field(default_factory=dict, hash=False, compare=False)
+
+    @property
+    def forgiving(self) -> bool:
+        """A stress peak in one point only flattens the material there: metals yield, wood
+        is crushed. A brittle material would crack from it."""
+        return self.ductile or self.category == "wood"
 
 
 class FixtureKind(Enum):
@@ -177,6 +183,9 @@ class Part:
     # the part's mass entered by hand (kg; None: density x volume). A box standing in for
     # a 20 kg load weighs 20 kg whatever its material: its density is scaled to match
     mass: float | None = None
+    # only a load (a person, a box on a shelf): a rigid body whose weight goes into what it
+    # touches; not meshed, no stresses of its own (fem/carried.py)
+    weight_only: bool = False
 
     @property
     def base_shape(self) -> TopoDS_Shape:
@@ -251,12 +260,18 @@ class Project:
     # the floor the assembly stands on (None: no floor, the parts are held by fixtures only)
     floor: Floor | None = None
     walls: list[Wall] = field(default_factory=list)  # upright walls beside the assembly
+    # never saved: what the structure carries, filled in by fem.carried.analysis_project
+    carried: list = field(default_factory=list, repr=False, compare=False)
 
     def part(self, part_id: int) -> Part:
         return next(p for p in self.parts if p.id == part_id)
 
     def visible_parts(self) -> list[Part]:
         return [p for p in self.parts if p.visible]
+
+    def structural_parts(self) -> list[Part]:
+        """The visible parts whose strength is calculated (not what is only a load)."""
+        return [p for p in self.parts if p.visible and not p.weight_only]
 
     @property
     def case(self) -> LoadCase:

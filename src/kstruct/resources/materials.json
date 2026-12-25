@@ -529,6 +529,78 @@
    },
    "ko": "PEEK (고온·고강도 플라스틱)",
    "tmax": 250
+  },
+  {
+   "id": "softwood",
+   "category": "wood",
+   "E": 11000,
+   "nu": 0.3,
+   "density": 420,
+   "yield": 14.5,
+   "uts": 14.5,
+   "ucs": 21,
+   "alpha": 5e-06,
+   "k": 0.13,
+   "cp": 1600,
+   "ductile": false,
+   "names": {
+    "iso": "C24 (EN 338)",
+    "en": "C24 (EN 338)",
+    "ks": "C24 (EN 338)",
+    "jis": "C24 (EN 338)",
+    "astm": "C24 (EN 338)",
+    "gb": "C24 (EN 338)"
+   },
+   "ko": "소나무류 각재 (나뭇결 방향 값, 어림용)",
+   "tmax": 65
+  },
+  {
+   "id": "plywood",
+   "category": "wood",
+   "E": 5000,
+   "nu": 0.3,
+   "density": 600,
+   "yield": 20,
+   "uts": 20,
+   "ucs": 20,
+   "alpha": 6e-06,
+   "k": 0.13,
+   "cp": 1600,
+   "ductile": false,
+   "names": {
+    "iso": "Plywood",
+    "en": "Plywood",
+    "ks": "합판",
+    "jis": "合板",
+    "astm": "Plywood",
+    "gb": "胶合板"
+   },
+   "ko": "합판 (어림용: 방향마다 다름)",
+   "tmax": 65
+  },
+  {
+   "id": "mdf",
+   "category": "wood",
+   "E": 2100,
+   "nu": 0.3,
+   "density": 750,
+   "yield": 18,
+   "uts": 18,
+   "ucs": 12,
+   "alpha": 1.2e-05,
+   "k": 0.14,
+   "cp": 1700,
+   "ductile": false,
+   "names": {
+    "iso": "MDF",
+    "en": "MDF",
+    "ks": "MDF",
+    "jis": "MDF",
+    "astm": "MDF",
+    "gb": "MDF"
+   },
+   "ko": "MDF (가구용 판, 어림용)",
+   "tmax": 60
   }
  ]
 }

@@ -236,6 +236,9 @@ def solve_thermal(
     materials: dict[int, Material],
     progress: Progress | None = None,
 ) -> ThermalResult:
+    from kstruct.fem.carried import analysis_project
+
+    project = analysis_project(project)
     report = progress or (lambda frac, msg: None)
     n = mesh.n_nodes
     loads = [ld for ld in project.loads if ld.kind in THERMAL_LOADS]
