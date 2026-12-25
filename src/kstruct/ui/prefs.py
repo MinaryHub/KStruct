@@ -20,7 +20,10 @@ def prefs_path() -> Path:
 
 
 def autosave_path() -> Path:
-    return data_dir() / "autosave.kst"
+    """This process's autosave file. Two windows of the program do not share one: each
+    holds the lock beside its own, so neither offers to "recover" nor removes the work of
+    the other while that is still running."""
+    return _slot()
 
 
 def load_prefs() -> dict:
@@ -84,6 +87,31 @@ def set_theme(name: str) -> None:
     save_prefs(prefs)
 
 
+def text_size() -> str:
+    """A key of ui.theme.TEXT_SIZES."""
+    from kstruct.ui.theme import TEXT_SIZES
+
+    size = load_prefs().get("text_size", "normal")
+    return size if size in TEXT_SIZES else "normal"
+
+
+def set_text_size(size: str) -> None:
+    prefs = load_prefs()
+    prefs["text_size"] = size
+    save_prefs(prefs)
+
+
+def contrast() -> bool:
+    """High-contrast colours (of the light or the dark look)."""
+    return bool(load_prefs().get("contrast", False))
+
+
+def set_contrast(on: bool) -> None:
+    prefs = load_prefs()
+    prefs["contrast"] = bool(on)
+    save_prefs(prefs)
+
+
 def colorblind() -> bool:
     """Colour maps that stay readable with red-green colour blindness (result view)."""
     return bool(load_prefs().get("colorblind", False))
@@ -119,6 +147,48 @@ def write_autosave(project, source: Path | None) -> Path:
     meta = {"source": str(source) if source else None, "time": dt.datetime.now().isoformat()}
     autosave_path().with_suffix(".json").write_text(json.dumps(meta), "utf-8")
     return path
+
+
+_lock: tuple[Path, object] | None = None  # (autosave file, its QLockFile)
+MAX_SLOTS = 20
+
+
+def _slot(skip: Path | None = None) -> Path:
+    global _lock
+    folder = data_dir()
+    if _lock is not None and _lock[0].parent == folder and skip is None:
+        return _lock[0]
+    from PySide6.QtCore import QLockFile
+
+    slots = [folder / f"autosave{f'-{i}' if i else ''}.kst" for i in range(MAX_SLOTS)]
+    # one left by a program that is gone comes first: it is waiting to be recovered
+    for path in sorted(slots, key=lambda p: not p.is_file()):
+        if path == skip or (skip is not None and path.is_file()):
+            continue
+        lock = QLockFile(str(path.with_suffix(".lock")))
+        lock.setStaleLockTime(0)  # only a dead owner makes it stale, not its age
+        if lock.tryLock(0):
+            if _lock is not None:
+                _lock[1].unlock()
+            _lock = (path, lock)
+            return path
+    return slots[0]  # an unwritable folder: nothing to protect either
+
+
+def set_autosave_aside() -> None:
+    """Keep the pending autosave for the next start; this session writes to another."""
+    _slot(skip=autosave_path())
+
+
+def discard_damaged_autosave() -> None:
+    """An autosave that cannot be read is moved out of the way, not deleted: someone who
+    knows the format may still get the work out of it."""
+    path = autosave_path()
+    try:
+        path.replace(path.with_suffix(".damaged"))
+    except OSError as e:
+        log.warning("cannot set the damaged autosave aside: %s", e)
+    clear_autosave()
 
 
 def pending_autosave() -> dict | None:

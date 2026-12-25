@@ -249,6 +249,8 @@ def _fetch(asset: Asset, tok: str | None, out: Path, progress=None, cancelled=No
                 done += len(chunk)
                 if progress is not None:
                     progress(done, total)
+        if total and done != total:
+            raise UpdateError(tr("다운로드가 중간에 끊겼습니다. 다시 시도하세요."))
         os.replace(partial, out)
     except (UpdateError, Cancelled):
         partial.unlink(missing_ok=True)
@@ -297,8 +299,13 @@ def download(
     _fetch(asset, tok, out, progress, cancelled)
     sums_asset = release.asset("SHA256SUMS.txt")
     if sums_asset is None:
-        log.warning("release %s has no SHA256SUMS.txt: %s not verified", release.tag, asset.name)
-        return out
+        out.unlink(missing_ok=True)
+        raise UpdateError(
+            tr(
+                "이 릴리스에는 체크섬 파일(SHA256SUMS.txt)이 없어 받은 파일이 맞는지 확인할 수 "
+                "없으므로 설치하지 않습니다. 릴리스 페이지에서 직접 받으세요."
+            )
+        )
     sums_path = folder / f"SHA256SUMS-{release.version}.txt"
     _fetch(sums_asset, tok, sums_path)
     expected = expected_sha256(sums_path.read_text("utf-8", errors="replace"), asset.name)

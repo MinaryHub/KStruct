@@ -310,7 +310,7 @@ def test_us_units_input_and_results(qtbot):
     shape = window.project.parts[0].shape
     window._go(mw.STEP_LOAD)
     loads = window.panels[mw.STEP_LOAD]
-    assert "lbf" in loads.value_label.text()
+    assert loads.value.suffix() == " lbf"
     window.viewer.set_selection([FaceRef(0, face_at(shape, (90, 30, 8)))])
     loads.direction.setCurrentIndex(7)  # -Z
     loads.value.setValue(100.0)  # lbf
@@ -397,7 +397,7 @@ def test_load_value_survives_step_changes(qtbot):
     window.project.standard = "astm"  # units changed: the number must be reset
     window._go(mw.STEP_FIXTURE)
     window._go(mw.STEP_LOAD)
-    assert "psi" in loads.value_label.text()
+    assert loads.value.suffix() == " psi"
 
 
 def test_rotating_loads_from_the_panel(qtbot):
@@ -415,7 +415,7 @@ def test_rotating_loads_from_the_panel(qtbot):
     loads = window.panels[mw.STEP_LOAD]
 
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.BEARING))
-    assert "N" in loads.value_label.text() and loads.direction.isVisible()
+    assert loads.value.suffix() == " N" and loads.direction.isVisible()
     window.viewer.set_selection([hole])
     loads.value.setValue(500)
     loads.direction.setCurrentIndex(2)  # +X
@@ -425,7 +425,7 @@ def test_rotating_loads_from_the_panel(qtbot):
     assert "베어링 하중 500.0 N" in loads.items.item(0).text()
 
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.TORQUE))
-    assert "N·m" in loads.value_label.text()
+    assert loads.value.suffix() == " N·m"
     window.viewer.set_selection([hole])
     loads.axis.setCurrentIndex(0)  # the hole's own axis (z)
     loads.value.setValue(2.5)  # N·m
@@ -436,7 +436,7 @@ def test_rotating_loads_from_the_panel(qtbot):
     assert "토크 2.5 N·m" in loads.items.item(1).text()
 
     loads.kind.setCurrentIndex(loads.kind.findData(LoadKind.CENTRIFUGAL))
-    assert "rpm" in loads.value_label.text()
+    assert loads.value.suffix() == " rpm"
     window.viewer.set_selection([])
     loads.axis.setCurrentIndex(3)  # Z axis through the model centre
     loads.value.setValue(1500)
@@ -582,7 +582,8 @@ def test_section_view_and_previous_comparison(qtbot, tmp_path):
     window._go(mw.STEP_SOLVE)
     window.solve()
     qtbot.waitUntil(lambda: window.result is not None, timeout=120_000)
-    assert window.previous is not None and window.previous["fos"] == pytest.approx(first)
+    (before,) = window.previous.values()
+    assert before["fos"] == pytest.approx(first)
     assert "이전 해석과 비교" in panel.summary.text() and "거침 메시" in panel.summary.text()
 
 

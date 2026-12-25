@@ -24,6 +24,7 @@ def solve_estimate(project: Project, mesh: FEMesh) -> tuple[str, bool]:
     contact = project.analysis == AnalysisKind.STATIC and (
         any(c.kind == ConnectionKind.CONTACT for c in project.connections)
         or project.floor is not None
+        or any(not w.attached for w in project.walls)
     )
     nonlinear = project.analysis == AnalysisKind.STATIC and (
         project.plasticity or project.large_deformation

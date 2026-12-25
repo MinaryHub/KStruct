@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from kstruct.fem.mesh import FEMesh
+from kstruct.paths import replacing, with_extension
 from kstruct.units import quantity, system_of
 
 
@@ -71,17 +72,36 @@ def export_csv(path: str | Path, project, result, summary=None) -> Path:
     cols = result_columns(project, result, summary)
     data = np.column_stack([np.asarray(v, dtype=float) for _, v in cols])
     header = ",".join(name for name, _ in cols)
-    np.savetxt(path, data, delimiter=",", header=header, comments="", fmt="%.6g")
+    with replacing(path) as tmp:
+        # with a byte order mark, or Excel reads "°C" in the system code page
+        np.savetxt(
+            tmp,
+            data,
+            delimiter=",",
+            header=header,
+            comments="",
+            fmt="%.6g",
+            encoding="utf-8-sig",
+        )
     return path
 
 
 def export_vtu(path: str | Path, project, result, summary=None) -> Path:
-    """Quadratic tetrahedra with every column as point data (ParaView, VisIt, PyVista)."""
+    """Quadratic tetrahedra with every column as point data (ParaView, VisIt, PyVista).
+
+    Coordinates and displacements are in the same length unit, so that "warp by vector"
+    with the displacement array draws the true deformed shape; the array names carry the
+    units."""
     from kstruct.ui.viewer import volume_grid
 
-    path = Path(path)
-    grid = volume_grid(result.mesh, result.mesh.nodes)
-    for name, values in result_columns(project, result, summary):
-        grid.point_data[name.split(" [")[0]] = np.asarray(values, dtype=float)
-    grid.save(str(path))
+    path = with_extension(path, ".vtu")  # the writer goes by the extension
+    length = quantity(system_of(project), "length")
+    grid = volume_grid(result.mesh, length.show(result.mesh.nodes))
+    for name, values in result_columns(project, result, summary)[3:]:  # x, y, z are the points
+        grid.point_data[name] = np.asarray(values, dtype=float)
+    static = getattr(result, "static", result)  # a buckling result carries its static one
+    if getattr(static, "displacement", None) is not None:
+        grid.point_data[f"displacement [{length.unit}]"] = length.show(static.displacement)
+    with replacing(path) as tmp:
+        grid.save(str(tmp))
     return path

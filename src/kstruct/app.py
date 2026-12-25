@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 import platform
 import sys
 from pathlib import Path
@@ -131,11 +133,21 @@ def main() -> None:
     prewarm()  # the first mesh then does not wait for a worker process and Netgen
     window.check_updates_quietly()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    if args:
+    # work that was not saved comes first, also when a file was double-clicked
+    if not window.offer_recovery() and args:
         window.load(Path(args[0]))
-    elif window.offer_recovery():
-        pass
-    sys.exit(app.exec())
+    code = app.exec()
+    from kstruct.ui import worker
+
+    if worker.running():
+        # The window is closed, but a factorization cannot be interrupted: end the program
+        # here instead of leaving it behind for minutes.
+        from kstruct.fem.mesh import drop_pool
+
+        drop_pool()
+        logging.shutdown()
+        os._exit(code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

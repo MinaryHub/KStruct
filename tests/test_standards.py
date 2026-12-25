@@ -45,3 +45,16 @@ def test_resonance_verdicts():
     cases = {0.0: None, 105.0: Verdict.FAIL, 118.0: Verdict.WARN, 170.0: Verdict.OK}
     for f_op, expected in cases.items():
         assert summarize_modal(Project(operating_frequency=f_op), result).verdict == expected
+
+
+def test_strengths_are_those_of_the_named_grade():
+    """The pack's name for S355 is another steel with its own guaranteed strengths."""
+    from kstruct.model import Project
+
+    def steel(pack):
+        return standards.project_materials(Project(standard=pack))["s355"]
+
+    assert steel("iso").yield_strength == 355
+    assert (steel("jis").yield_strength, steel("jis").tensile_strength) == (325, 490)
+    assert (steel("astm").yield_strength, steel("astm").tensile_strength) == (345, 450)
+    assert steel("jis").youngs_modulus == steel("iso").youngs_modulus

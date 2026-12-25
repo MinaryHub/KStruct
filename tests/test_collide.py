@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from kstruct.geometry.assembly import rotation
+from kstruct.geometry.assembly import drop_distance, rotation
 from kstruct.geometry.collide import body, intersects, limit, overlapping, travel, turned
 from kstruct.geometry.samples import _box
-from kstruct.model import Part, Project
+from kstruct.model import Floor, Part, Project
 
 TOL = 1e-6
 
@@ -94,3 +94,16 @@ def test_the_floor_and_walls_stop_a_part_like_another_part():
     # a part already through the floor (placed with the check off) can come out
     sunk = body(_box(0, 0, -3, 20, 20, 20))
     assert limit(sunk, [], np.zeros(3), [0.0, 0.0, 5.0], TOL, planes) == pytest.approx([0, 0, 5])
+
+
+@pytest.mark.parametrize("offset", [0.0, 3.7, 12.5])
+def test_long_bars_that_cross_stop_exactly_where_their_edges_meet(offset):
+    """No corner of either is near the other, and points sampled along the edges miss."""
+    a = _box(-500 + offset, -2.5, 150, 1000, 5, 5)
+    b = _box(-2.5, -487, 0, 5, 1000, 5)
+    down = np.array([0.0, 0.0, -1.0])
+    assert travel(body(a), [body(b)], down, 400.0, 1e-3) == pytest.approx(145.0)
+    project = Project(parts=[Part(0, "a", a), Part(1, "b", b)], floor=Floor(0.0))
+    assert drop_distance(project, 0) == pytest.approx(145.0)
+    for lower, overlap in ((145.0, False), (147.0, True)):
+        assert intersects(body(a).moved(lower * down), body(b), 1e-3) is overlap

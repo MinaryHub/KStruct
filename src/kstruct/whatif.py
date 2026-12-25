@@ -15,13 +15,16 @@ from dataclasses import replace
 
 from kstruct.fem.static import StaticResult
 from kstruct.i18n import tr
-from kstruct.model import FixtureKind, LoadKind, Material, Project
+from kstruct.model import FixtureKind, LoadKind, Material, Project, with_case
 
 NU_TOLERANCE = 1e-3  # Poisson's ratios closer than this give the same stress field
 
 
 def why_not_exact(project: Project, result: StaticResult, new: Material) -> str | None:
     """The reason the swap needs a new analysis, or None when it is exact."""
+    if result.cases is not None:  # the envelope is exact when every case in it is
+        reasons = (why_not_exact(with_case(project, i), r, new) for i, r in enumerate(result.cases))
+        return next((r for r in reasons if r is not None), None)
     if result.nonlinear is not None:
         return tr("항복·대변형 해석은 재료에 따라 응력 분포가 달라집니다.")
     if result.harmonic is not None:
@@ -35,7 +38,8 @@ def why_not_exact(project: Project, result: StaticResult, new: Material) -> str 
             old=current.poisson_ratio,
             new=new.poisson_ratio,
         )
-    if result.thermal is not None:
+    uniform = any(ld.kind == LoadKind.TEMPERATURE and ld.magnitude for ld in project.loads)
+    if result.thermal is not None or uniform:
         return tr("열응력은 탄성계수와 열팽창계수에 따라 달라집니다.")
     body = {LoadKind.GRAVITY, LoadKind.CENTRIFUGAL}
     if any(ld.kind in body for ld in project.loads) and current.density != new.density:

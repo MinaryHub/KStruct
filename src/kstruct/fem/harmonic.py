@@ -28,9 +28,9 @@ import numpy as np
 from kstruct.fem.assembly import SolverError, make_solver, rigid_body_modes
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.modal import RIGID_HZ, eigenmodes, modal_system
-from kstruct.fem.static import StaticResult, _load_vector, recover_stress
+from kstruct.fem.static import StaticResult, StressRecovery, _load_vector
 from kstruct.i18n import tr
-from kstruct.model import Material, Project
+from kstruct.model import LoadKind, Material, Project
 
 Progress = Callable[[float, str], None]
 
@@ -149,17 +149,7 @@ class HarmonicResult:
         c = sysm.constraints
         w2 = (2 * np.pi * freq) ** 2
         residual = sysm.K @ u - w2 * (sysm.M @ u) - self._force
-        out = []
-        for dofs, equations in zip(c.fixture_dofs, c.fixture_equations, strict=True):
-            r = np.zeros(3, dtype=complex)
-            np.add.at(r, dofs % 3, residual[dofs])
-            if len(equations):
-                r += c.penalty_forces(u.real, equations, sysm.scale)
-                r += 1j * c.penalty_forces(u.imag, equations, sysm.scale)
-            out.append(np.abs(r))
-        for i, Ks in c.springs:
-            out[i] = np.abs((Ks @ u).reshape(-1, 3).sum(axis=0))
-        return out
+        return [np.abs(r) for r in c.support_forces(residual, u)[1]]
 
 
 def sweep(f_lo: float, f_hi: float, natural: np.ndarray, damping: float, extra=()) -> np.ndarray:
@@ -190,15 +180,17 @@ def solve_harmonic(
 
     report(0.05, tr("강성·질량 행렬 조립 중"))
     system = modal_system(project, mesh, materials)
-    free = system.free
-    f = _load_vector(project, mesh, materials)
+    # weight does not shake: it was added to the amplitude when a new model came with it
+    shaking = [ld for ld in project.loads if ld.kind != LoadKind.GRAVITY]
+    f = _load_vector(project, mesh, materials, shaking)
     if not np.any(f):
-        raise SolverError(tr("진동시킬 하중이 없습니다. 5단계에서 하중을 넣어 주세요."))
+        raise SolverError(tr("진동시킬 하중이 없습니다. 4단계에서 하중을 넣어 주세요."))
 
     report(0.15, tr("정적 변형 계산 중"))
-    solve = make_solver(system.Kf.tocsr(), rigid_body_modes(mesh.nodes)[free])
-    u_static = np.zeros(len(f))
-    u_static[free] = solve(f[free])
+    T = system.T
+    f_free = T.T @ f
+    solve = make_solver(system.Kf, rigid_body_modes(mesh.nodes)[system.unknowns])
+    u_static = T @ solve(f_free)
     size = np.ptp(mesh.nodes, axis=0).max()
     if np.abs(u_static).max() > 1e3 * size:
         raise SolverError("unstable")
@@ -223,12 +215,13 @@ def solve_harmonic(
     n_dof = len(f)
     m = len(omega2)
     basis = np.zeros((n_dof, m + 1))
-    basis[free, :m] = phi
-    p = phi.T @ f[free]
+    basis[:, :m] = T @ phi
+    p = phi.T @ f_free
     basis[:, m] = u_static - basis[:, :m] @ (p / omega2)  # static share of the other modes
     stress = np.empty((mesh.n_nodes * 6, m + 1))
+    recover = StressRecovery(mesh, materials)
     for j in range(m + 1):
-        stress[:, j] = recover_stress(mesh, materials, basis[:, j]).ravel()
+        stress[:, j] = recover(basis[:, j]).ravel()
         report(0.55 + 0.25 * (j + 1) / (m + 1), tr("응답 합성 중"))
 
     extra = [project.operating_frequency] if project.operating_frequency > 0 else []

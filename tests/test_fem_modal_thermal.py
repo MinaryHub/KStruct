@@ -195,3 +195,36 @@ def test_temperature_dependent_conductivity_bends_the_profile():
     mid = np.isclose(x, L / 2)
     assert r.temperature[mid] == pytest.approx(209.43, abs=1.0)
     assert r.iterations > 1
+
+
+def test_every_free_body_has_six_rigid_modes_of_its_own():
+    """Two bars nothing connects: twelve motions at 0 Hz, and each bending frequency of the
+    pair four times (two bars x two directions)."""
+    a, b = _box(0, 0, 0, 200, 10, 10), _box(0, 50, 0, 200, 10, 10)
+    project = Project(parts=[Part(0, "a", a), Part(1, "b", b)])
+    mesh = generate_mesh(project, "coarse")
+    result = solve_modal(project, mesh, {0: STEEL, 1: STEEL}, 4)
+    assert result.rigid_modes == 12
+    area, inertia = 100.0, 10.0**4 / 12
+    f = (
+        4.7300**2
+        / (2 * np.pi * 200**2)
+        * np.sqrt(STEEL.youngs_modulus * inertia / (STEEL.density * area))
+    )
+    assert result.frequencies == pytest.approx([f] * 4, rel=0.02)
+
+
+def test_modes_are_found_up_to_the_operating_frequency():
+    """...so that the verdict is about the mode next to it, not about the ones asked for."""
+    from kstruct.report.summary import summarize_modal
+    from kstruct.standards import Verdict
+
+    project = _bar()
+    project.fixtures = [Fixture(FixtureKind.FIXED, [_face(project, (0, 5, 5))])]
+    mesh = generate_mesh(project, "coarse")
+    many = solve_modal(project, mesh, {0: STEEL}, 12).frequencies
+    project.operating_frequency = float(many[7])
+    result = solve_modal(project, mesh, {0: STEEL}, 2)
+    n = len(result.frequencies)
+    assert n > 8 and result.frequencies == pytest.approx(many[:n] if n <= 12 else many, rel=1e-6)
+    assert summarize_modal(project, result).verdict == Verdict.FAIL  # was "safe": 2 modes only

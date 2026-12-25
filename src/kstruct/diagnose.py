@@ -4,7 +4,8 @@ that fixes it. Plain data in, plain data out (no Qt)."""
 from __future__ import annotations
 
 from kstruct.fem.assembly import SolverError
-from kstruct.model import ConnectionKind, Project
+from kstruct.geometry.assembly import bounds
+from kstruct.model import ConnectionKind, FaceRef, FixtureKind, Project
 
 # the wizard step to open for each kind of problem (main_window.STEP_*)
 FIX_FIXTURE, FIX_CONNECTION, FIX_LOAD = "fixture", "connection", "load"
@@ -25,6 +26,21 @@ def _groups(part_ids: list[int], joins: list[tuple[int, int]]) -> list[set[int]]
     return out
 
 
+def conflicting_fixtures(project: Project) -> list[FaceRef]:
+    """Faces held completely by one fixture and moved by another."""
+    held = {
+        (r.part_id, r.face_index)
+        for f in project.fixtures
+        if f.kind == FixtureKind.FIXED
+        for r in f.faces
+    }
+    moved = {}
+    for f in project.fixtures:
+        if f.kind == FixtureKind.DISPLACEMENT and any(f.displacement):  # None or 0: no clash
+            moved.update({(r.part_id, r.face_index): r for r in f.faces})
+    return [r for key, r in moved.items() if key in held]
+
+
 def _joins(project: Project, bonded_only: bool) -> list[tuple[int, int]]:
     pairs = [
         (c.faces_a[0].part_id, c.faces_b[0].part_id)
@@ -34,10 +50,29 @@ def _joins(project: Project, bonded_only: bool) -> list[tuple[int, int]]:
     return pairs + [(b.hole_a.part_id, b.hole_b.part_id) for b in project.bolts]
 
 
+def _resting(project: Project) -> list[tuple[int, bool]]:
+    """(part, attached) for the parts that touch the floor or a wall."""
+    planes = [(w.axis, w.position, w.side, w.attached) for w in project.walls]
+    if project.floor is not None:
+        planes.append((2, project.floor.height, 1, False))
+    if not planes or not project.parts:
+        return []
+    boxes = [bounds([p.shape]) for p in project.parts]
+    tol = 1e-4 * max(1.0, *(float((hi - lo).max()) for lo, hi in boxes))
+    return [
+        (part.id, attached)
+        for axis, level, side, attached in planes
+        for part, (lo, hi) in zip(project.parts, boxes, strict=True)
+        if abs((lo if side >= 0 else hi)[axis] - level) <= tol
+    ]
+
+
 def unheld_parts(project: Project, bonded_only: bool = False) -> list[int]:
-    """Parts that no fixture reaches through the connections (bonded_only: through bonded
-    connections and bolts only, i.e. the parts that only contact keeps in place)."""
+    """Parts that no fixture, floor or wall reaches through the connections (bonded_only:
+    no fixture or attached wall through bonded connections and bolts only, i.e. the parts
+    that only contact keeps in place)."""
     held = {ref.part_id for fx in project.fixtures for ref in fx.faces}
+    held |= {pid for pid, attached in _resting(project) if attached or not bonded_only}
     ids = [p.id for p in project.parts]
     out: set[int] = set()
     for group in _groups(ids, _joins(project, bonded_only)):

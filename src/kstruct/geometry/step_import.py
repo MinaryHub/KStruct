@@ -8,18 +8,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from OCP.BRep import BRep_Tool
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+from OCP.BRepLib import BRepLib
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.IGESControl import IGESControl_Reader
 from OCP.STEPControl import STEPControl_Reader
-from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SHAPE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Shape
 
 from kstruct.i18n import tr
 from kstruct.model import Part, Project
 
 STEP_SUFFIXES = {".step", ".stp"}
 IGES_SUFFIXES = {".iges", ".igs"}
+SEWING_TOLERANCE = 0.01  # mm, how far apart the edges of touching surfaces may be
 
 
 class GeometryImportError(Exception):
@@ -70,9 +74,10 @@ def _label_name(label) -> str:
     return ""
 
 
-def read_named_solids(path: Path) -> list[tuple[str, TopoDS_Shape]]:
-    """Solids of a STEP file with the names CAD systems write (XCAF), assemblies
-    flattened with their placements. Empty when the file carries no product structure."""
+def read_named_solids(path: Path) -> tuple[list[tuple[str, TopoDS_Shape]], list[str]]:
+    """Solids of a STEP file with the names CAD systems write (XCAF), assemblies flattened
+    with their placements (none when the file carries no product structure), and the names
+    of the bodies with open surfaces, which are left out."""
     from OCP.collections import Sequence_TDF_Label
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TCollection import TCollection_ExtendedString
@@ -84,9 +89,10 @@ def read_named_solids(path: Path) -> list[tuple[str, TopoDS_Shape]]:
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
     if reader.ReadFile(str(path)) != IFSelect_RetDone or not reader.Transfer(doc):
-        return []
+        return [], []
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     out: list[tuple[str, TopoDS_Shape]] = []
+    open_surfaces: list[str] = []
 
     def visit(label, location: TopLoc_Location, inherited: str) -> None:
         name = _label_name(label) or inherited
@@ -101,11 +107,9 @@ def read_named_solids(path: Path) -> list[tuple[str, TopoDS_Shape]]:
                 visit(components.Value(i), location, "")
             return
         shape = tool.GetShape_s(label).Moved(location)
-        explorer = TopExp_Explorer(shape, TopAbs_SOLID)
-        solids = []
-        while explorer.More():
-            solids.append(explorer.Current())
-            explorer.Next()
+        solids, surfaces = _bodies(shape)
+        if surfaces:
+            open_surfaces.append(name)
         for k, solid in enumerate(solids):
             out.append((name if len(solids) == 1 else f"{name} - {k + 1}", solid))
 
@@ -113,7 +117,42 @@ def read_named_solids(path: Path) -> list[tuple[str, TopoDS_Shape]]:
     tool.GetFreeShapes(roots)
     for i in range(1, roots.Length() + 1):
         visit(roots.Value(i), TopLoc_Location(), "")
+    return out, open_surfaces
+
+
+def _collect(shape: TopoDS_Shape, kind, avoid) -> list[TopoDS_Shape]:
+    explorer = TopExp_Explorer(shape, kind, avoid)
+    out = []
+    while explorer.More():
+        out.append(explorer.Current())
+        explorer.Next()
     return out
+
+
+def _bodies(shape: TopoDS_Shape) -> tuple[list[TopoDS_Shape], int]:
+    """(solids, number of open surfaces left over) of an imported shape. Surfaces that
+    enclose a volume (IGES files and some STEP exports hold nothing else) are solids whose
+    file does not say so; open ones cannot be analysed."""
+    solids = _collect(shape, TopAbs_SOLID, TopAbs_SHAPE)
+    loose = _collect(shape, TopAbs_SHELL, TopAbs_SOLID) + _collect(shape, TopAbs_FACE, TopAbs_SHELL)
+    if not loose:
+        return solids, 0
+    sewing = BRepBuilderAPI_Sewing(SEWING_TOLERANCE)
+    for s in loose:
+        sewing.Add(s)
+    sewing.Perform()
+    sewn = sewing.SewedShape()
+    if sewn.IsNull():
+        return solids, len(loose)
+    left = len(_collect(sewn, TopAbs_FACE, TopAbs_SHELL))
+    for shell in _collect(sewn, TopAbs_SHELL, TopAbs_SOLID):
+        if not BRep_Tool.IsClosed_s(shell):
+            left += 1
+            continue
+        solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell(shell)).Solid()
+        BRepLib.OrientClosedSolid_s(solid)
+        solids.append(solid)
+    return solids, left
 
 
 def _unique(names: list[str], stem: str) -> list[str]:
@@ -135,21 +174,18 @@ def load_cad(path: str | Path) -> Project:
         return load_mesh(path)
 
     named: list[tuple[str, TopoDS_Shape]] = []
+    left_out: list[str] = []
     if path.suffix.lower() in STEP_SUFFIXES:
         try:
-            named = read_named_solids(path)
+            named, left_out = read_named_solids(path)
         except Exception:  # fall back to the plain reader on any XCAF trouble
-            named = []
+            named, left_out = [], []
     if named:
         solids = [shape for _, shape in named]
         names = _unique([name for name, _ in named], path.stem)
     else:
-        shape = _read_shape(path)
-        solids = []
-        explorer = TopExp_Explorer(shape, TopAbs_SOLID)
-        while explorer.More():
-            solids.append(explorer.Current())
-            explorer.Next()
+        solids, surfaces = _bodies(_read_shape(path))
+        left_out = [""] * surfaces
         names = _unique([""] * len(solids), path.stem)
     if not solids:
         raise GeometryImportError(
@@ -157,6 +193,16 @@ def load_cad(path: str | Path) -> Project:
         )
 
     project = Project(source_path=path)
+    if left_out:
+        shown = [n for n in left_out if n]
+        project.import_notes.append(
+            tr(
+                "이 파일에는 속이 차지 않은 곡면이 {n}개 있어 빼고 불러왔습니다. 곡면만 있는 부품은 "
+                "해석할 수 없습니다. 빠진 부품이 필요하면 CAD에서 솔리드로 만들어 다시 저장해 주세요.",
+                n=len(left_out),
+            )
+            + ("\n" + ", ".join(shown[:10]) if shown else "")
+        )
     for i, (name, solid) in enumerate(zip(names, solids, strict=True)):
         project.parts.append(Part(id=i, name=name, shape=solid))
     return project

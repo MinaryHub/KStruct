@@ -1,8 +1,8 @@
 """Nodal force vectors of the rotating-machinery loads: torque, bearing load, centrifugal.
 
-Surface loads are integrated triangle by triangle with `tet10.tri6_load_weights` (uniform
-traction per flat TRI6), so each distribution is scaled to give the requested resultant
-exactly (Σ r × t dA = T for torque, Σ t dA = F for the bearing load).
+Surface loads are integrated over the curved TRI6 faces (6-point rule); each distribution
+is then scaled so that its nodal forces give the requested resultant exactly
+(Σ (r × f)·axis = T for torque, Σ f = F for the bearing load).
 """
 
 from __future__ import annotations
@@ -52,6 +52,21 @@ def _radial(points: np.ndarray, origin: np.ndarray, axis: np.ndarray) -> np.ndar
     return rel - np.outer(rel @ axis, axis)
 
 
+def _surface(mesh: FEMesh, tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(points (S, 6, 3), outward area vectors n·dA (S, 6, 3)) of the integration points."""
+    X = mesh.nodes[tris]
+    N = tet10.tri6_shape(*tet10.TRI_POINTS.T)
+    return N @ X, tet10.tri6_area_vectors(X) * tet10.TRI_WEIGHTS[:, None]
+
+
+def _nodal(mesh: FEMesh, tris: np.ndarray, force: np.ndarray) -> np.ndarray:
+    """(N, 3) nodal forces of the forces (S, 6, 3) at the integration points."""
+    N = tet10.tri6_shape(*tet10.TRI_POINTS.T)
+    f = np.zeros((mesh.n_nodes, 3))
+    np.add.at(f, tris.ravel(), (N.T @ force).reshape(-1, 3))
+    return f
+
+
 def torque_forces(project: Project, mesh: FEMesh, load: Load) -> np.ndarray:
     """Tangential traction growing linearly with the radius (the elastic torsion shear
     distribution), scaled so the moment about the axis equals load.magnitude (N·mm).
@@ -60,24 +75,22 @@ def torque_forces(project: Project, mesh: FEMesh, load: Load) -> np.ndarray:
     tris = mesh.tris[mesh.face_tris(load.faces)]
     if len(tris) == 0:
         raise SolverError(tr("하중을 줄 면이 메시에 없습니다. 메시를 다시 만들어 주세요."))
-    weights, _, area = tet10.tri6_load_weights(mesh.nodes[tris])
-    centers = mesh.nodes[tris[:, :3]].mean(axis=1)
-    radial = _radial(centers, origin, axis)
-    r = np.linalg.norm(radial, axis=1)
-    tangent = np.cross(axis, radial)  # |tangent| = r, direction of positive rotation
-    second_moment = float((area * r**2).sum())
-    if second_moment <= 0:
+    points, vectors = _surface(mesh, tris)
+    dA = np.linalg.norm(vectors, axis=2, keepdims=True)
+    radial = _radial(points.reshape(-1, 3), origin, axis).reshape(points.shape)
+    if float((dA[..., 0] * (radial**2).sum(axis=2)).sum()) <= 0:
         raise SolverError(tr("토크를 줄 면이 회전축 위에 있습니다. 축에서 떨어진 면을 고르세요."))
-    k = load.magnitude / second_moment  # traction = k * r, tangential
-    traction = k * tangent  # (S, 3): k * r * unit tangent
-    f = np.zeros((mesh.n_nodes, 3))
-    np.add.at(f, tris.ravel(), (weights[:, :, None] * traction[:, None, :]).reshape(-1, 3))
-    return f
+    # tangential, |cross| = r: grows with the radius
+    f = _nodal(mesh, tris, dA * np.cross(axis, radial))
+    moment = float((np.cross(mesh.nodes - origin, f) @ axis).sum())
+    return f * (load.magnitude / moment)
 
 
 def bearing_forces(project: Project, mesh: FEMesh, load: Load) -> np.ndarray:
-    """Pin-in-hole load: radial pressure p = p0·cosθ on the half of the hole that faces the
-    load direction (zero on the other half), scaled so the resultant equals load.vector."""
+    """Pin-in-hole load: radial pressure p = p0·cosθ on the half of the surface the other
+    part presses on (zero on the other half), scaled so the resultant equals load.vector.
+    In a hole that is the half facing the load direction (the pin pushes the wall
+    outward); on a shaft the half facing away from it (the bearing pushes inward)."""
     origin, axis = load_axis(project, load)
     force = np.asarray(load.vector, dtype=float)
     radial_force = force - (force @ axis) * axis  # only the radial component bears
@@ -95,24 +108,25 @@ def bearing_forces(project: Project, mesh: FEMesh, load: Load) -> np.ndarray:
     tris = mesh.tris[mesh.face_tris(load.faces)]
     if len(tris) == 0:
         raise SolverError(tr("하중을 줄 면이 메시에 없습니다. 메시를 다시 만들어 주세요."))
-    weights, _, area = tet10.tri6_load_weights(mesh.nodes[tris])
-    centers = mesh.nodes[tris[:, :3]].mean(axis=1)
-    radial = _radial(centers, origin, axis)
-    rhat = radial / np.linalg.norm(radial, axis=1, keepdims=True)
-    cos = np.maximum(rhat @ direction, 0.0)
-    denominator = float((area * cos**2).sum())
+    points, vectors = _surface(mesh, tris)
+    dA = np.linalg.norm(vectors, axis=2, keepdims=True)
+    radial = _radial(points.reshape(-1, 3), origin, axis).reshape(points.shape)
+    rhat = radial / np.linalg.norm(radial, axis=2, keepdims=True)
+    # into the material: away from the axis in a hole, toward it on a shaft (whose outward
+    # normal points away from the axis)
+    rhat = np.where((vectors * rhat).sum(axis=2, keepdims=True) > 0, -rhat, rhat)
+    cos = np.maximum(rhat @ direction, 0.0)[..., None]
+    denominator = float((dA * cos**2).sum())
     if denominator <= 0:
         raise SolverError(tr("베어링 하중 방향을 마주 보는 구멍 면이 없습니다."))
     p0 = np.linalg.norm(radial_force) / denominator
-    traction = (p0 * cos)[:, None] * rhat  # pushes the wall outward from the axis
-    f = np.zeros((mesh.n_nodes, 3))
-    np.add.at(f, tris.ravel(), (weights[:, :, None] * traction[:, None, :]).reshape(-1, 3))
+    f = _nodal(mesh, tris, p0 * cos * dA * rhat)
     # the mesh is not symmetric about the load direction, so the side components of the
     # cosine distribution do not cancel exactly (well under 1 %); spread that remainder
-    # over the loaded nodes so the resultant equals the requested force and the reported
-    # reactions balance it
+    # (and the small axial part of a slightly tilted force) over the loaded nodes so the
+    # resultant equals the requested force and the reported reactions balance it
     loaded = np.linalg.norm(f, axis=1)
-    error = f.sum(axis=0) - radial_force
+    error = f.sum(axis=0) - force
     f -= np.outer(loaded / loaded.sum(), error)
     return f
 
@@ -150,7 +164,7 @@ def rigid_face_forces(
     weights, _, _ = tet10.tri6_load_weights(mesh.nodes[tris])
     w = np.zeros(mesh.n_nodes)
     np.add.at(w, tris.ravel(), weights.ravel())
-    nodes = np.flatnonzero(w > 0)
+    nodes = np.flatnonzero(w)
     w = w[nodes]
     x = mesh.nodes[nodes]
     centroid = (w[:, None] * x).sum(axis=0) / w.sum()

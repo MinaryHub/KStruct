@@ -31,6 +31,17 @@ from kstruct.unitparse import arithmetic, convert, parse
         ("2 min", "s", 120.0),
         ("1e3", "N", 1000.0),
         ("1e2 kN", "N", 100_000.0),
+        ("1,5", "mm", 1.5),  # a decimal comma, not 15
+        ("0,125 in", "in", 0.125),
+        ("1,234,567.5", "N", 1_234_567.5),
+        ("1 1/2 in", "mm", 38.1),
+        ("1-1/2", "in", 1.5),  # as drawings in inches write it
+        ("=1-1/2", "in", 0.5),
+        ("10-1/2", "mm", 9.5),
+        ("5'", "in", 60.0),
+        ("500 g", "kg", 0.5),
+        ("2 kgf·m", "N·m", 19.6133),
+        ("314.159265 rad/s", "rpm", 3000.0),
     ],
 )
 def test_parse(text, unit, value):
@@ -50,6 +61,10 @@ def test_parse(text, unit, value):
         ("", "mm"),
         ("2**1000", ""),
         ("10 k", "N"),  # still typing
+        ("=(-8)^0.5", ""),  # complex
+        ("1e400", "N"),  # infinite
+        ("1,23,4", ""),
+        ("12,34.5", ""),
     ],
 )
 def test_rejected(text, unit):
@@ -61,6 +76,31 @@ def test_round_trip_conversions():
     for a, b in (("mm", "in"), ("N", "lbf"), ("MPa", "psi"), ("°C", "°F"), ("N·m", "lbf·in")):
         assert convert(convert(123.4, a, b), b, a) == pytest.approx(123.4, rel=1e-12)
     assert arithmetic("2 × 3 ÷ 4") == 1.5
+
+
+def test_temperature_change_has_no_offset(qtbot):
+    from kstruct.ui.unit_spin import UnitSpinBox
+
+    assert parse("90 °F", "°C", difference=True) == pytest.approx(50.0)
+    assert parse("90 °F", "°C") == pytest.approx(32.2222, rel=1e-5)
+    box = UnitSpinBox()
+    qtbot.addWidget(box)
+    box.set_unit("°C", difference=True)
+    assert box.valueFromText("90 °F") == pytest.approx(50.0)
+    box.set_unit("rpm", shown=False)  # the unit stands beside the box
+    assert box.suffix() == "" and box.valueFromText("50 Hz") == pytest.approx(3000.0)
+
+
+def test_number_box_says_why_it_keeps_the_old_value(qtbot):
+    from kstruct.ui.unit_spin import UnitSpinBox
+
+    box = UnitSpinBox()
+    qtbot.addWidget(box)
+    box.setRange(0, 100)
+    box.set_unit("mm")
+    assert box.rejection("12 mm") is None and box.rejection("1 in") is None
+    assert "5 kN" in box.rejection("5 kN")
+    assert "100" in box.rejection("3 m")
 
 
 def test_number_box_takes_units_and_arithmetic(qtbot):

@@ -10,6 +10,7 @@ rejected with ValueError. The arithmetic is evaluated from the syntax tree (numb
 from __future__ import annotations
 
 import ast
+import math
 import operator
 import re
 
@@ -28,7 +29,7 @@ _add("length", 10.0, "cm")
 _add("length", 1000.0, "m")
 _add("length", 1e-3, "µm", "um")
 _add("length", _IN, "in", "inch", '"')
-_add("length", 12 * _IN, "ft")
+_add("length", 12 * _IN, "ft", "'")
 _add("force", 1.0, "N")
 _add("force", 1e3, "kN")
 _add("force", 1e6, "MN")
@@ -47,8 +48,11 @@ _add("temperature", 5 / 9, "°F", "F", "degF", offset=-32 * 5 / 9)
 _add("temperature", 1.0, "K", offset=-273.15)
 _add("torque", 1.0, "N·mm", "Nmm", "N*mm")
 _add("torque", 1e3, "N·m", "Nm", "N*m")
-_add("torque", _LBF * _IN, "lbf·in", "lbf*in", "lbfin")
-_add("torque", _LBF * 12 * _IN, "lbf·ft", "lbf*ft", "lbfft")
+_add("torque", 1e6, "kN·m", "kNm", "kN*m")
+_add("torque", 9806.65, "kgf·m", "kgfm", "kgf*m")
+_add("torque", 98.0665, "kgf·cm", "kgfcm", "kgf*cm")
+_add("torque", _LBF * _IN, "lbf·in", "lbf*in", "lbfin", "in·lbf", "in*lbf")
+_add("torque", _LBF * 12 * _IN, "lbf·ft", "lbf*ft", "lbfft", "ft·lbf", "ft*lbf")
 _add("stiffness", 1.0, "N/mm")
 _add("stiffness", 1e-3, "N/m")
 _add("stiffness", 1e3, "kN/mm")
@@ -56,11 +60,16 @@ _add("stiffness", _LBF / _IN, "lbf/in")
 _add("frequency", 1.0, "Hz")
 _add("frequency", 1e3, "kHz")
 _add("frequency", 1 / 60, "rpm")
+_add("frequency", 1 / (2 * math.pi), "rad/s")
 _add("time", 1.0, "s", "sec")
 _add("time", 60.0, "min")
 _add("time", 3600.0, "h")
 _add("power", 1.0, "W")
 _add("power", 1e3, "kW")
+_add("mass", 1.0, "kg")
+_add("mass", 1e-3, "g")
+_add("mass", 1e3, "t")
+_add("mass", 0.45359237, "lb", "lbs", "lbm")
 
 _OPS = {
     ast.Add: operator.add,
@@ -70,7 +79,12 @@ _OPS = {
     ast.Pow: operator.pow,
 }
 # the number part, then optionally a unit made of letters, symbols and a trailing digit
-_SPLIT = re.compile(r"^(?P<expr>.*?)\s*(?P<unit>[A-Za-zµ°\"][A-Za-zµ°·*/²2]*)?\s*$")
+_SPLIT = re.compile(r"^(?P<expr>.*?)\s*(?P<unit>[A-Za-zµ°\"'][A-Za-zµ°·*/²2]*)?\s*$")
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d*)?")
+_THOUSANDS = re.compile(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?")
+_DECIMAL_COMMA = re.compile(r"\d+,\d+")
+_MIXED = re.compile(r"^([+-]?)\s*(\d+)([ -])\s*(\d+)\s*/\s*(\d+)$")
+_INCHES = ("in", "inch", '"', "ft", "'")
 
 
 def _evaluate(node: ast.AST) -> float:
@@ -89,20 +103,48 @@ def _evaluate(node: ast.AST) -> float:
     raise ValueError("not arithmetic")
 
 
+def _commas(match: re.Match) -> str:
+    """A number with commas: "1,500" has a thousands comma and "1,5" a decimal one
+    (dropping it made that 15). Anything else is refused."""
+    number = match[0]
+    if "," not in number:
+        return number
+    if _THOUSANDS.fullmatch(number):
+        return number.replace(",", "")
+    if _DECIMAL_COMMA.fullmatch(number):
+        return number.replace(",", ".")
+    raise ValueError(f"unclear commas in {number!r}")
+
+
 def arithmetic(text: str) -> float:
-    """Value of a plain arithmetic expression (× and ÷ accepted, commas as thousands)."""
-    text = text.replace("×", "*").replace("÷", "/").replace(",", "").replace("^", "**")
+    """Value of a plain arithmetic expression (× and ÷ accepted; "1,500" and "1,5")."""
+    text = _NUMBER.sub(_commas, text)
+    text = text.replace("×", "*").replace("÷", "/").replace("^", "**")
     if not text.strip():
         raise ValueError("empty")
     try:
         tree = ast.parse(text.strip(), mode="eval")
-        return _evaluate(tree)
+        value = _evaluate(tree)
     except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as e:
         raise ValueError(str(e)) from e
+    # a root of a negative number is complex, and "1e400" is infinite
+    if isinstance(value, complex) or not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
 
 
-def convert(value: float, source: str, target: str) -> float:
-    """value in unit `source` expressed in unit `target` (same kind of quantity)."""
+def _mixed(text: str, unit: str) -> float | None:
+    """ "1 1/2", and in inches also "1-1/2" (how drawings write it), as 1.5."""
+    match = _MIXED.match(text.strip())
+    if match is None or (match[3] == "-" and unit not in _INCHES) or int(match[5]) == 0:
+        return None
+    value = int(match[2]) + int(match[4]) / int(match[5])
+    return -value if match[1] == "-" else value
+
+
+def convert(value: float, source: str, target: str, difference: bool = False) -> float:
+    """value in unit `source` expressed in unit `target` (same kind of quantity). With
+    `difference` it is a change (a temperature rise): 90 °F is 50 °C, not 32.2 °C."""
     if source == target:
         return value
     if source not in _UNITS or target not in _UNITS:
@@ -111,23 +153,30 @@ def convert(value: float, source: str, target: str) -> float:
     kind_t, f_t, o_t = _UNITS[target]
     if kind_s != kind_t:
         raise ValueError(f"{source} is not a {kind_t}")
+    if difference:
+        return value * f_s / f_t
     return (value * f_s + o_s - o_t) / f_t
 
 
-def parse(text: str, unit: str = "") -> float:
+def parse(text: str, unit: str = "", difference: bool = False) -> float:
     """Number typed into a box that shows `unit` ("" for a plain number)."""
     text = text.strip()
-    if text.startswith("="):
+    formula = text.startswith("=")
+    if formula:
         text = text[1:]
+    elif (value := _mixed(text, unit)) is not None:
+        return value
     try:
         return arithmetic(text)  # no unit ("1e2" is a number, not 1 of unit "e2")
     except ValueError:
         pass
     match = _SPLIT.match(text)
     expr, typed = match["expr"], match["unit"]
-    value = arithmetic(expr)
+    value = None if formula or not typed else _mixed(expr, typed)
+    if value is None:
+        value = arithmetic(expr)
     if not typed or typed == unit:
         return value
     if not unit or unit not in _UNITS:
         raise ValueError(f"this box takes no unit {typed!r}")
-    return convert(value, typed, unit)
+    return convert(value, typed, unit, difference)

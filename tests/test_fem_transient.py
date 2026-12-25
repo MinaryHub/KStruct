@@ -87,12 +87,17 @@ def test_transient_needs_heat_capacity_but_no_reference():
     mass = RHO * (100 * 10 * 10) * 1e-9  # kg
     expected_rise = q * 120.0 / (mass * CP)
     from kstruct.fem.tet10 import mass_lumped_volume
+    from kstruct.fem.thermal import capacity
 
+    w = capacity(mesh, {0: STEEL})
+    mean_rise = (w * (r.temperature - 20.0)).sum() / w.sum()
+    assert mean_rise == pytest.approx(expected_rise, rel=1e-6)  # energy is conserved
+    # ... and so does the volume average of the interpolated field
     vol = mass_lumped_volume(mesh.nodes[mesh.tets])
     w = np.zeros(mesh.n_nodes)
     np.add.at(w, mesh.tets.ravel(), vol.ravel())
     mean_rise = (w * (r.temperature - 20.0)).sum() / w.sum()
-    assert mean_rise == pytest.approx(expected_rise, rel=1e-6)  # energy is conserved
+    assert mean_rise == pytest.approx(expected_rise, rel=2e-3)
     with pytest.raises(SolverError, match="비열"):
         solve_thermal(project, mesh, {0: replace(STEEL, specific_heat=0.0)})
 

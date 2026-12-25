@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from OCP.BRep import BRep_Builder
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
@@ -21,7 +22,7 @@ from OCP.ShapeFix import ShapeFix_Solid
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopoDS import TopoDS, TopoDS_Shape, TopoDS_Shell, TopoDS_Vertex, TopoDS_Wire
 
-from kstruct.geometry.step_import import GeometryImportError
+from kstruct.geometry.step_import import GeometryImportError, _unique
 from kstruct.i18n import tr
 from kstruct.model import Part, Project
 
@@ -40,6 +41,14 @@ def _read_triangles(path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
             return [(m.name, m.vertices, m.triangles) for m in read_fbx(path)]
         except FbxError as e:
             raise GeometryImportError(str(e)) from e
+
+    if suffix == ".obj":
+        from kstruct.geometry.obj import ObjError, read_obj
+
+        try:
+            return [part for item in read_obj(path) for part in _by_group(*item)]
+        except (ObjError, OSError) as e:
+            raise GeometryImportError(tr("파일을 읽을 수 없습니다: {name}", name=path.name)) from e
 
     import trimesh
 
@@ -60,8 +69,20 @@ def _read_triangles(path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
         }.get(unit.rstrip("s").replace("inche", "inch").replace("feet", "foot"), 1.0)
     out = []
     for name, geom in _named(scene):
-        out.append((name, np.asarray(geom.vertices) * scale, np.asarray(geom.faces)))
+        vertices = np.asarray(geom.vertices) * scale
+        if suffix in _METRE_FORMATS:  # Y is up by specification; here gravity acts along -Z
+            vertices = vertices[:, [0, 2, 1]] * [1.0, -1.0, 1.0]
+        out.append((name, vertices, np.asarray(geom.faces)))
     return out
+
+
+def _by_group(name, vertices, triangles, groups) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """OBJ groups are parts in some files and patches of one surface in others: parts when
+    each of them is closed."""
+    parts = [triangles[groups == g] for g in np.unique(groups)]
+    if len(parts) > 1 and all(_clean(vertices, t).is_watertight for t in parts):
+        return [(name, vertices, t) for t in parts]
+    return [(name, vertices, triangles)]
 
 
 def _named(scene):
@@ -76,17 +97,82 @@ def _named(scene):
 
 
 def _clean(vertices: np.ndarray, triangles: np.ndarray):
-    """Merge duplicate vertices, drop degenerate triangles, fix winding; returns trimesh.
+    """Merge duplicate vertices, drop degenerate and repeated triangles; returns trimesh.
+    The winding is kept as it is in the file: it tells a cavity from a body (`_bodies`).
 
     Holes are deliberately not filled: automatic filling can silently change the shape
     (e.g. cut a corner off), which is worse than asking the user for a closed model.
     """
     import trimesh
 
-    mesh = trimesh.Trimesh(vertices, triangles, process=True, validate=True)
+    mesh = trimesh.Trimesh(vertices, triangles, process=True, validate=False)
     mesh.merge_vertices()
-    trimesh.repair.fix_normals(mesh)
+    mesh.update_faces(mesh.nondegenerate_faces() & mesh.unique_faces())
+    mesh.remove_unreferenced_vertices()
     return mesh
+
+
+def _bodies(mesh) -> list[tuple[object, list]]:
+    """(outer surface, cavities) of every separate body in the mesh, in file order.
+
+    An STL has no notion of parts: an exported assembly is one list of triangles, and used
+    to come in as a single "part" of disconnected pieces. A closed surface inside another
+    is a cavity of it when it faces inwards (or the file's winding says nothing)."""
+    import trimesh
+
+    pieces = trimesh.graph.connected_components(
+        mesh.face_adjacency, nodes=np.arange(len(mesh.faces)), min_len=1
+    )
+    pieces = sorted((np.sort(p) for p in pieces), key=lambda p: p[0])
+    shells, inward = [], []
+    for faces in pieces:
+        shell = mesh.submesh([faces], append=True, repair=False)
+        consistent = shell.is_winding_consistent
+        inward.append(not consistent or shell.volume < 0)
+        trimesh.repair.fix_normals(shell)
+        shells.append(shell)
+    if len(shells) == 1:
+        return [(shells[0], [])]
+    # normally outer surfaces face outwards; some files have everything inside out
+    largest = max(range(len(shells)), key=lambda i: abs(shells[i].volume))
+    if inward[largest]:
+        inward = [not i or not s.is_watertight for i, s in zip(inward, shells, strict=True)]
+    home: dict[int, int] = {}
+    for i, s in enumerate(shells):
+        if not inward[i] or not s.is_watertight:
+            continue
+        around = [
+            j
+            for j, other in enumerate(shells)
+            if j != i
+            and not inward[j]
+            and other.is_watertight
+            and np.all(other.bounds[0] <= s.bounds[0])
+            and np.all(other.bounds[1] >= s.bounds[1])
+            and _contains(other, s.vertices[0])
+        ]
+        if around:
+            home[i] = min(around, key=lambda j: abs(shells[j].volume))
+    return [
+        (s, [shells[k] for k, j in home.items() if j == i])
+        for i, s in enumerate(shells)
+        if i not in home
+    ]
+
+
+def _contains(shell, point: np.ndarray) -> bool:
+    """Is the point inside the closed surface? By its winding number (no ray to graze an
+    edge): the solid angles of the triangles add up to 4π inside and to 0 outside."""
+    a, b, c = (shell.triangles[:, k] - point for k in range(3))
+    la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+    det = np.einsum("ij,ij->i", a, np.cross(b, c))
+    div = (
+        la * lb * lc
+        + np.einsum("ij,ij->i", a, b) * lc
+        + np.einsum("ij,ij->i", b, c) * la
+        + np.einsum("ij,ij->i", c, a) * lb
+    )
+    return abs(2 * np.arctan2(det, div).sum()) > 2 * np.pi
 
 
 def mesh_to_solid(vertices: np.ndarray, triangles: np.ndarray) -> TopoDS_Shape:
@@ -130,8 +216,14 @@ def load_mesh(path: str | Path) -> Project:
     if path.suffix.lower() not in MESH_SUFFIXES:
         raise GeometryImportError(tr("지원하지 않는 파일 형식입니다: {suffix}", suffix=path.suffix))
     project = Project(source_path=path)
-    for i, (name, vertices, triangles) in enumerate(_read_triangles(path)):
-        mesh = _clean(vertices, triangles)
+    bodies = []
+    for name, vertices, triangles in _read_triangles(path):
+        found = _bodies(_clean(vertices, triangles))
+        name = name or path.stem
+        for k, (outer, cavities) in enumerate(found):
+            bodies.append((name if len(found) == 1 else f"{name} - {k + 1}", outer, cavities))
+    names = _unique([name for name, _, _ in bodies], path.stem)
+    for i, (name, (_, mesh, cavities)) in enumerate(zip(names, bodies, strict=True)):
         if len(mesh.faces) > MAX_TRIANGLES:
             raise GeometryImportError(
                 tr(
@@ -151,6 +243,8 @@ def load_mesh(path: str | Path) -> Project:
                 )
             )
         shape = mesh_to_solid(mesh.vertices, mesh.faces)
+        for cavity in cavities:
+            shape = BRepAlgoAPI_Cut(shape, mesh_to_solid(cavity.vertices, cavity.faces)).Shape()
         project.parts.append(Part(id=i, name=name, shape=shape))
     if not project.parts:
         raise GeometryImportError(tr("파일에 형상이 없습니다."))

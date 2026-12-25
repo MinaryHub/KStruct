@@ -128,6 +128,12 @@ def test_download_checks_the_checksum(monkeypatch, tmp_path):
     with pytest.raises(update.Cancelled):
         update.download(release, tmp_path, "tok", cancelled=lambda: True)
 
+    # nothing to check it against: not installed
+    bare = _release("KStruct-Setup-9.0.0.1.exe")
+    with pytest.raises(update.UpdateError, match="SHA256SUMS"):
+        update.download(bare, tmp_path, "tok")
+    assert not (tmp_path / "KStruct-Setup-9.0.0.1.exe").exists()
+
     with pytest.raises(update.UpdateError, match="설치 파일이 없습니다"):
         update.download(_release("KStruct-9.0.0.1-macOS.dmg"), tmp_path)
 

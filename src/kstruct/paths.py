@@ -13,6 +13,8 @@ import logging.handlers
 import os
 import platform
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from kstruct.i18n import tr
@@ -33,6 +35,30 @@ def data_dir() -> Path:
         base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "kstruct"
     base.mkdir(parents=True, exist_ok=True)
     return base
+
+
+@contextmanager
+def replacing(path: Path) -> Iterator[Path]:
+    """A temporary file beside `path` that takes its place when the block ends without an
+    error. A full disk or a file held open by another program then costs neither the file
+    that was there nor a half-written one left in its place (OSError is raised)."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.stem}.part{path.suffix}")  # the suffix: some writers look
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def with_extension(path: str | Path, extension: str) -> Path:
+    """The file name with the extension added unless it has it. (Path.with_suffix would
+    turn "bracket_v1.2" into "bracket_v1.kst" — over version 1's file.)"""
+    path = Path(path)
+    if path.suffix.lower() == extension.lower():
+        return path
+    return path.with_name(path.name + extension)
 
 
 def log_path() -> Path:

@@ -53,6 +53,20 @@ def plain_faces(project: Project) -> FaceNamer:
     return name
 
 
+def _vector(values: list[float]) -> tuple[str, str, str, str]:
+    """(size, x, y, z) in words. Small ones keep their digits: a load of 0.3 lbf used to
+    read "0.3 lbf (+0, +0, -0)"."""
+    size = sum(v * v for v in values) ** 0.5
+
+    def component(v: float) -> str:
+        if abs(v) <= 1e-9 * size:  # left over from turning the load with its part
+            return "0"
+        return f"{v:+,.0f}" if abs(v) >= 1000 else f"{v:+.4g}"
+
+    text = f"{size:,.1f}" if size >= 10 or size == 0 else f"{size:.4g}"
+    return text, *(component(v) for v in values)
+
+
 def describe_fixture(project: Project, fx: Fixture, faces: FaceNamer | None = None) -> str:
     faces = faces or plain_faces(project)
     system = system_of(project)
@@ -131,10 +145,9 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
     system = system_of(project)
     if ld.kind == LoadKind.FORCE:
         fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
+        mag, fx, fy, fz = _vector([fq.show(c) for c in ld.vector])
         return tr(
-            "힘 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}): {faces}",
+            "힘 {mag} {unit} ({fx}, {fy}, {fz}): {faces}",
             mag=mag,
             unit=fq.unit,
             fx=fx,
@@ -160,10 +173,9 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
         )
     if ld.kind == LoadKind.BEARING:
         fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
+        mag, fx, fy, fz = _vector([fq.show(c) for c in ld.vector])
         return tr(
-            "베어링 하중 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}): {faces}",
+            "베어링 하중 {mag} {unit} ({fx}, {fy}, {fz}): {faces}",
             mag=mag,
             unit=fq.unit,
             fx=fx,
@@ -173,12 +185,11 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
         )
     if ld.kind == LoadKind.REMOTE:
         fq = quantity(system, "force")
-        fx, fy, fz = (fq.show(c) for c in ld.vector)
-        mag = (fx**2 + fy**2 + fz**2) ** 0.5
+        mag, fx, fy, fz = _vector([fq.show(c) for c in ld.vector])
         lq = quantity(system, "length")
         px, py, pz = (lq.show(c) for c in (ld.point or (0.0, 0.0, 0.0)))
         return tr(
-            "원격 하중 {mag:,.1f} {unit} ({fx:+.0f}, {fy:+.0f}, {fz:+.0f}), "
+            "원격 하중 {mag} {unit} ({fx}, {fy}, {fz}), "
             "작용점 ({px:.4g}, {py:.4g}, {pz:.4g}) {length}: {faces}",
             mag=mag,
             unit=fq.unit,
@@ -193,10 +204,9 @@ def describe_load(project: Project, ld: Load, faces: FaceNamer | None = None) ->
         )
     if ld.kind == LoadKind.MOMENT:
         mq = quantity(system, "torque")
-        mx, my, mz = (mq.show(c) for c in ld.vector)
-        mag = (mx**2 + my**2 + mz**2) ** 0.5
+        mag, mx, my, mz = _vector([mq.show(c) for c in ld.vector])
         return tr(
-            "모멘트 {mag:,.4g} {unit} ({mx:+.4g}, {my:+.4g}, {mz:+.4g}): {faces}",
+            "모멘트 {mag} {unit} ({mx}, {my}, {mz}): {faces}",
             mag=mag,
             unit=mq.unit,
             mx=mx,

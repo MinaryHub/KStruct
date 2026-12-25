@@ -63,3 +63,21 @@ def test_cases_that_need_a_new_analysis_are_refused():
     assert "강제 변위" in why_not_exact(project, result, STRONG)
     two = replace(result, materials={0: STEEL, 1: STRONG})
     assert "재료가 달라" in why_not_exact(_bar(), two, STRONG)
+
+
+def test_a_uniform_temperature_and_the_envelope_need_a_new_analysis():
+    from kstruct.fem.static import envelope, solve_cases
+    from kstruct.model import LoadCase
+
+    project = _bar()
+    mesh = generate_mesh(project, "coarse")
+    project.loads.append(Load(LoadKind.TEMPERATURE, magnitude=80.0))
+    result = solve_static(project, mesh, {0: STEEL})
+    assert "열응력" in why_not_exact(project, result, STRONG)
+
+    # the envelope is only as exact as every case in it, not the one shown last
+    project = _bar()
+    hot = [*project.loads, Load(LoadKind.TEMPERATURE, magnitude=80.0)]
+    project.cases = [LoadCase("a", list(project.loads)), LoadCase("b", hot)]
+    env = envelope(solve_cases(project, mesh, {0: STEEL}))
+    assert "열응력" in why_not_exact(project, env, STRONG)

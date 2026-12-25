@@ -16,7 +16,7 @@ _A, _B = 0.5854101966249685, 0.1381966011250105
 GAUSS_POINTS = np.array([[_B, _B, _B], [_A, _B, _B], [_B, _A, _B], [_B, _B, _A]])
 GAUSS_WEIGHTS = np.full(4, 1.0 / 24.0)
 
-# natural coordinates of the 10 nodes (for stress recovery at nodes)
+# natural coordinates of the 10 nodes
 NODE_POINTS = np.array(
     [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
     + [
@@ -32,6 +32,23 @@ NODE_POINTS = np.array(
     ],
     dtype=float,
 )
+
+# linear extrapolation from the 4 Gauss points to the 4 corners: L(corner) = M · values
+_TO_CORNERS = np.linalg.inv(
+    np.column_stack([1.0 - GAUSS_POINTS.sum(axis=1), GAUSS_POINTS])  # (gauss, L0..L3)
+)
+
+
+def to_nodes(values: np.ndarray) -> np.ndarray:
+    """(E, 10, k) element nodal values from Gauss point values (E, 4, k): the linear field
+    through the four points (for strains of a straight-edged element, exactly the field
+    inside it). Evaluating the gradients at the nodes themselves instead fails on
+    strongly curved elements, whose mapping all but collapses at a corner: a pin bonded
+    to a plate showed 1350 MPa where 111 were."""
+    corners = np.einsum("cg,egk->eck", _TO_CORNERS, values)
+    a, b = zip(*EDGES, strict=True)
+    return np.concatenate([corners, 0.5 * (corners[:, list(a)] + corners[:, list(b)])], axis=1)
+
 
 # d L_i / d(r, s, t)
 _DL = np.array([[-1, -1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
@@ -114,6 +131,34 @@ def stiffness(X: np.ndarray, D: np.ndarray) -> np.ndarray:
     return K
 
 
+def isotropic_blocks(grads: np.ndarray, dv: np.ndarray, E: np.ndarray, nu: np.ndarray):
+    """Σ_g Bᵀ D B dv for an isotropic elastic material, as node blocks (E, 10, 10, 3, 3).
+
+    grads: (g, E, 10, 3) shape-function gradients, dv: (g, E) volume weights. With
+    H_ai,bj = Σ_g ∂ᵢN_a ∂ⱼN_b dv the block is λ H_ab + μ H_abᵀ + μ tr(H_ab) I: one product
+    of (30, g) matrices instead of g products with the 6×6 elasticity matrix.
+    """
+    n_el, n_g = grads.shape[1], grads.shape[0]
+    A = np.moveaxis(grads, 0, -1).reshape(n_el, 30, n_g)
+    H = (A * dv.T[:, None, :]) @ A.transpose(0, 2, 1)
+    H = H.reshape(n_el, 10, 3, 10, 3).transpose(0, 1, 3, 2, 4)
+    lam = (E * nu / ((1 + nu) * (1 - 2 * nu)))[:, None, None, None, None]
+    mu = (E / (2 * (1 + nu)))[:, None, None, None, None]
+    K = lam * H + mu * H.transpose(0, 1, 2, 4, 3)
+    trace = mu[..., 0, 0] * (H[..., 0, 0] + H[..., 1, 1] + H[..., 2, 2])
+    for i in range(3):
+        K[..., i, i] += trace
+    return K
+
+
+def stiffness_blocks(X: np.ndarray, E: np.ndarray, nu: np.ndarray) -> np.ndarray:
+    """Element stiffness as node blocks (E, 10, 10, 3, 3) for per-element E and ν."""
+    points = [gradients(X, p) for p in GAUSS_POINTS]
+    grads = np.stack([g for g, _ in points])
+    dv = np.stack([det * w for (_, det), w in zip(points, GAUSS_WEIGHTS, strict=True)])
+    return isotropic_blocks(grads, dv, E, nu)
+
+
 def mass_lumped_volume(X: np.ndarray) -> np.ndarray:
     """Consistent nodal volume weights (E, 10): integral of N_i over each element."""
     out = np.zeros((X.shape[0], 10))
@@ -123,19 +168,28 @@ def mass_lumped_volume(X: np.ndarray) -> np.ndarray:
     return out
 
 
-def consistent_mass(X: np.ndarray, rho: np.ndarray) -> np.ndarray:
-    """Consistent mass matrices (E, 30, 30) for per-element density rho (E,).
+def mass_diagonal(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(diagonal of ∫N_a N_b dV (E, 10), element volumes (E,)); Keast rule."""
+    dets = np.stack(
+        [gradients(X, p)[1] * w for p, w in zip(_KEAST_POINTS, _KEAST_WEIGHTS, strict=True)],
+        axis=1,
+    )
+    N = np.array([shape_functions(p) for p in _KEAST_POINTS])
+    return dets @ N**2, dets.sum(axis=1)
 
-    N_i N_j is degree 4, so this uses the 11-point Keast rule.
+
+def nodal_mass(X: np.ndarray, rho: np.ndarray) -> np.ndarray:
+    """Consistent mass ∫ρ N_a N_b (E, 10, 10) for per-element density rho (E,); the same for
+    x, y and z.
+
+    N_a N_b is degree 4, so this uses the 11-point Keast rule.
     """
-    M = np.zeros((X.shape[0], 30, 30))
-    eye = np.eye(3)
-    for p, w in zip(_KEAST_POINTS, _KEAST_WEIGHTS, strict=True):
-        _, det = gradients(X, p)
-        N = shape_functions(p)
-        NN = np.kron(np.outer(N, N), eye)
-        M += np.einsum("e,ij->eij", rho * det * w, NN)
-    return M
+    dets = np.stack(
+        [gradients(X, p)[1] * w for p, w in zip(_KEAST_POINTS, _KEAST_WEIGHTS, strict=True)]
+    )
+    N = np.array([shape_functions(p) for p in _KEAST_POINTS])
+    products = np.einsum("ga,gb->gab", N, N).reshape(len(N), 100)
+    return ((dets * rho).T @ products).reshape(-1, 10, 10)
 
 
 # Keast 11-point rule (degree 4) for the reference tetrahedron, weights sum to 1/6
@@ -161,18 +215,80 @@ _KEAST_WEIGHTS = np.array(
 )
 
 
+# 6-point degree-4 rule on the unit triangle (barycentric), weights sum to 1
+_A6, _WA6 = 0.445948490915965, 0.223381589678011
+_B6, _WB6 = 0.091576213509771, 0.109951743655322
+TRI_POINTS = np.array(
+    [
+        [_A6, _A6, 1 - 2 * _A6],
+        [_A6, 1 - 2 * _A6, _A6],
+        [1 - 2 * _A6, _A6, _A6],
+        [_B6, _B6, 1 - 2 * _B6],
+        [_B6, 1 - 2 * _B6, _B6],
+        [1 - 2 * _B6, _B6, _B6],
+    ]
+)
+TRI_WEIGHTS = np.array([_WA6] * 3 + [_WB6] * 3)
+
+
+def tri6_shape(l0, l1, l2) -> np.ndarray:
+    """TRI6 shape functions (..., 6) at barycentric points; the midsides are opposite the
+    corners: (1,2) (0,2) (0,1)."""
+    return np.stack(
+        [
+            l0 * (2 * l0 - 1),
+            l1 * (2 * l1 - 1),
+            l2 * (2 * l2 - 1),
+            4 * l1 * l2,
+            4 * l0 * l2,
+            4 * l0 * l1,
+        ],
+        axis=-1,
+    )
+
+
+def tri6_derivatives(l0, l1, l2) -> tuple[np.ndarray, np.ndarray]:
+    """∂N/∂l1 and ∂N/∂l2 (..., 6) with l0 = 1 - l1 - l2."""
+    zero = np.zeros_like(l0)
+    d1 = np.stack([1 - 4 * l0, 4 * l1 - 1, zero, 4 * l2, -4 * l2, 4 * (l0 - l1)], axis=-1)
+    d2 = np.stack([1 - 4 * l0, zero, 4 * l2 - 1, 4 * l1, 4 * (l0 - l2), -4 * l1], axis=-1)
+    return d1, d2
+
+
+def tri6_area_vectors(X: np.ndarray) -> np.ndarray:
+    """(S, 6, 3) ∂x/∂l1 × ∂x/∂l2 / 2 at TRI_POINTS: length = area density of the curved
+    face (its weighted sum is the area), direction = outward normal."""
+    d1, d2 = tri6_derivatives(*TRI_POINTS.T)  # (6 points, 6 nodes)
+    return 0.5 * np.cross(d1 @ X, d2 @ X)
+
+
+def _without_dust(weights: np.ndarray, area: np.ndarray) -> np.ndarray:
+    # the corner weights of a flat face are exactly zero; keep them so
+    scale = area.reshape(-1, *[1] * (weights.ndim - 1))
+    return np.where(np.abs(weights) < 1e-12 * scale, 0.0, weights)
+
+
 def tri6_load_weights(X: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For boundary TRI6 faces (S, 6, 3): nodal weights of a uniform traction, the
-    area-weighted unit normal (pointing out of the solid), and the area.
+    """For boundary TRI6 faces (S, 6, 3): nodal weights ∫N dA of a uniform traction, the
+    unit normal of the corner triangle (pointing out of the solid), and the area. Both
+    integrals follow the curved face: over the corner triangles a coarse cylinder has
+    several per cent too little area to cool by.
 
     For a flat TRI6, a uniform traction q gives nodal forces 0 at corners and q*A/3 at
     midside nodes.
     """
-    v1 = X[:, 1] - X[:, 0]
-    v2 = X[:, 2] - X[:, 0]
-    cross = np.cross(v1, v2)
-    area = 0.5 * np.linalg.norm(cross, axis=1)
-    normal = cross / (2 * area[:, None])
-    weights = np.zeros((len(X), 6))
-    weights[:, 3:] = area[:, None] / 3.0
-    return weights, normal, area
+    cross = np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0])
+    normal = cross / np.linalg.norm(cross, axis=1, keepdims=True)
+    density = np.linalg.norm(tri6_area_vectors(X), axis=2) * TRI_WEIGHTS  # (S, points)
+    area = density.sum(axis=1)
+    weights = density @ tri6_shape(*TRI_POINTS.T)
+    return _without_dust(weights, area), normal, area
+
+
+def tri6_pressure_weights(X: np.ndarray) -> np.ndarray:
+    """(S, 6, 3) ∫N n dA with the outward normal n of the curved face: the nodal forces of
+    a unit traction along the normal (exact: the integrand is a degree-4 polynomial)."""
+    vectors = tri6_area_vectors(X)
+    N = tri6_shape(*TRI_POINTS.T)
+    weights = np.einsum("p,pa,spk->sak", TRI_WEIGHTS, N, vectors)
+    return _without_dust(weights, np.linalg.norm(vectors, axis=2) @ TRI_WEIGHTS)

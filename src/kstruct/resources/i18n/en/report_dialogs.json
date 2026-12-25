@@ -102,7 +102,6 @@
  "업데이트 확인 중 오류: {error}": "Error while checking for updates: {error}",
  "없음": "None",
  "연성재 (휘다가 파손; 주철·다이캐스팅·세라믹은 해제)": "Ductile (bends before breaking; uncheck for cast iron, die castings, ceramics)",
- "연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도로 안전율을 계산": "Safety factors use von Mises stress and yield strength for ductile materials, and maximum principal stress and tensile strength for brittle materials",
  "열 조건": "Thermal conditions",
  "열전달 해석 보고서": "Heat transfer analysis report",
  "열전도율": "Thermal conductivity",
@@ -156,7 +155,6 @@
  "판정": "Verdict",
  "포아송비 ν": "Poisson's ratio ν",
  "폰 미세스 응력": "von Mises stress",
- "피로 한도 (0 = 인장강도의 절반으로 추정)": "Fatigue limit (0 = estimate as half the tensile strength)",
  "하중": "Loads",
  "하중 배수": "Load factor",
  "하중 배수 = 좌굴이 일어나는 하중 ÷ 현재 하중. 현재 하중 합계 {total}.": "Load factor = buckling load ÷ current load. Current total load {total}.",
@@ -171,5 +169,13 @@
   "상자·원기둥·파이프를 바닥 위에 놓습니다. 무게를 직접 넣으면 그 무게의 물건(짐, 장비)으로 계산합니다.": "Puts a box, round bar or pipe on the floor. With a mass entered, it counts as an object of that weight (a load, equipment).",
   "모양": "Shape",
   "나중에 지정 (2단계)": "Choose later (step 2)",
-  "무게 직접 입력": "Enter the mass"
+  "무게 직접 입력": "Enter the mass",
+ "하중 배수 = 좌굴이 일어나는 하중 ÷ 현재 하중. 하중이 서로 평형이라 합계는 0입니다.": "Load factor = buckling load ÷ current load. The loads balance each other, so their total is zero.",
+ "과도(시간에 따른) 열전도 유한요소해석": "transient heat conduction finite element analysis",
+ "<p>아래 상세 결과는 모든 케이스의 포락입니다: 곳마다 가장 불리한 케이스의 응력과 가장 큰 변형을 모은 것으로, 어느 한 순간의 상태가 아닙니다.</p>": "<p>The detailed results below are the envelope of all cases: the stress of the worst case and the largest deformation at every point, not the state at any one moment.</p>",
+ "압축 주응력": "compressive principal stress",
+ "압축강도": "compressive strength",
+ "반력은 케이스마다 다릅니다. 케이스를 골라 보고서를 만들면 나옵니다.": "Reactions differ from case to case. Choose a case and make its report to see them.",
+ "연성재는 폰 미세스 응력과 항복강도로, 취성재는 최대 주응력과 인장강도(눌리는 곳은 압축강도)로 안전율을 계산": "Safety factors use von Mises stress and yield strength for ductile materials, and maximum principal stress and tensile strength (compressive strength where squeezed) for brittle materials",
+ "피로 한도 (0 = 인장강도로 추정)": "Fatigue limit (0 = estimate from the tensile strength)"
 }

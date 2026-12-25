@@ -59,7 +59,7 @@ def test_plate_with_a_hole_in_tension():
     hole, load, material = summary.advice
     assert "구멍(지름 20 mm)" in hole and "3배" in hole
     k = summary.parts[0].governing_fos / summary.parts[0].target
-    assert f"{k:.2f}배" in load
+    assert f"{math.floor(k * 100) / 100:.2f}배" in load  # never more than the target allows
     assert "항복강도" in material
 
     # the load factor is exact: scaling the load by it lands on the target
@@ -90,8 +90,64 @@ def test_scalings_are_only_claimed_for_linear_loads():
     project.loads.append(Load(LoadKind.TEMPERATURE, [], magnitude=50.0))
 
     class R:
-        nonlinear = thermal = None
+        nonlinear = thermal = cases = None
 
     assert not linear_in_loads(project, R())
     project.loads.pop()
     assert linear_in_loads(project, R())
+
+
+def test_load_factor_covers_every_part_and_the_repeated_load():
+    """Two bars in one pull: the brittle one is further below its (higher) target although
+    the ductile one has the lower safety factor; with a repeated load fatigue decides."""
+    from dataclasses import replace
+
+    a, b = _box(0, 0, 0, 100, 10, 10), _box(0, 50, 0, 100, 10, 10)
+    project = Project(parts=[Part(0, "강", a, "s235"), Part(1, "주철", b, "fc250")])
+    ends = []
+    for pid, shape, y in ((0, a, 5), (1, b, 55)):
+        project.fixtures.append(
+            Fixture(FixtureKind.ROLLER, [FaceRef(pid, face_at(shape, (0, y, 5)))])
+        )
+        for point in ((50, y - 5, 5), (50, y, 0)):
+            project.fixtures.append(
+                Fixture(FixtureKind.ROLLER, [FaceRef(pid, face_at(shape, point))])
+            )
+        ends.append([FaceRef(pid, face_at(shape, (100, y, 5)))])
+
+    def loads(k=1.0):
+        return [
+            Load(LoadKind.FORCE, ends[0], vector=(k * 100 * 235 / 1.3, 0, 0)),  # 1.3 of 1.5
+            Load(LoadKind.FORCE, ends[1], vector=(k * 100 * 250 / 1.57, 0, 0)),  # 1.57 of 3
+        ]
+
+    for cycle in ("none", "pulsating", "reversed"):
+        project = replace(project, load_cycle=cycle)
+        project.loads = loads()
+        _, summary = _run(project, "coarse")
+        ratios = [s.governing_fos / s.target for s in summary.parts]
+        ratios += [s.fatigue_fos / s.target for s in summary.parts if s.fatigue_fos is not None]
+        k = math.floor(min(ratios) * 100) / 100
+        assert any(f"{k:.2f}배" in line for line in summary.advice)
+        project.loads = loads(k)
+        _, scaled = _run(project, "coarse")
+        assert scaled.verdict.name == "OK"
+
+
+def test_candidate_for_a_crushed_brittle_part_is_strong_enough_both_ways():
+    """Grey iron squeezed: judged by its compressive strength, and so is what replaces it."""
+    from kstruct.report.advice import _capacity
+
+    shape = _box(0, 0, 0, 20, 20, 20)
+    project = Project(parts=[Part(0, "블록", shape, "fc250")])
+    for point in ((0, 10, 10), (10, 0, 10), (10, 10, 0)):
+        project.fixtures.append(Fixture(FixtureKind.ROLLER, [FaceRef(0, face_at(shape, point))]))
+    top = [FaceRef(0, face_at(shape, (10, 10, 20)))]
+    project.loads = [Load(LoadKind.PRESSURE, top, magnitude=500.0)]
+    _, summary = _run(project, "coarse")
+    (part,) = summary.parts
+    assert part.crushing and part.governing_fos == pytest.approx(840 / 500, rel=1e-6)
+    assert "압축강도" in summary.advice[-1]
+    for m in standards.materials().values():
+        if not m.ductile and _capacity(m, True) < part.target * 500:
+            assert m.name not in summary.advice[-1]

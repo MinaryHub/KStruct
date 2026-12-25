@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,8 +15,11 @@ from kstruct.fem.assembly import (
     SolverError,
     d_matrices,
     direct_limit,
+    direct_preferred,
     element_dofs,
+    factorized,
     make_solver,
+    nodal_average,
     part_property,
     require_direct,
     rigid_body_modes,
@@ -29,7 +33,7 @@ from kstruct.fem.bolts import (
     locked_pulls,
 )
 from kstruct.fem.constraints import Constraints, build_constraints
-from kstruct.fem.contact import ContactSolver, build_contact, stabilizer_springs
+from kstruct.fem.contact import ContactSolver, build_contact, soften, stabilizer_springs
 from kstruct.fem.floor import plane_contacts
 from kstruct.fem.loads import (
     bearing_forces,
@@ -39,17 +43,18 @@ from kstruct.fem.loads import (
 )
 from kstruct.fem.mesh import FEMesh
 from kstruct.fem.thermal import ThermalResult, has_thermal_loads, solve_thermal
-from kstruct.i18n import tr
+from kstruct.i18n import N_, tr
 from kstruct.model import ConnectionKind, LoadKind, Material, Project, with_case
 
 Progress = Callable[[float, str], None]
 
 THERMAL_STRAIN = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
 FOS_CAP = 100.0  # safety factors above this are shown as "100+"
-# Free DOFs from which a plain static solve uses p-multigrid CG instead of a sparse
-# factorization (measured: 33k DOF 0.9 s vs 1.4-2.2 s, 85k DOF 2.6 s vs 15 s). Contact
-# solves keep the factorization: they change the matrix every iteration.
-ITERATIVE_MIN_DOF = 30_000
+# A plain static solve with ties, pins or slanted supports eliminates them exactly instead
+# of using penalty rows (_exact_solver); contact solves, which change the matrix every
+# iteration, keep the penalty rows. From this many free DOFs on that is an iterative solve
+# where MKL is missing or the model is very large.
+EXACT_MIN_DOF = 30_000
 # share of the work of the loads that may end up in the contact solver's stabilising
 # springs before a part counts as not held. A held part stores next to nothing in them
 # (stiffness 1e-9 of the largest diagonal: measured ≤ 1.4 %); a part that tips over or
@@ -86,6 +91,7 @@ class StaticResult:
     # attached to, or that nothing touches) and the force each pushes with (None: none)
     walls: list | None = None
     wall_reactions: list | None = None
+    cases: list | None = None  # an envelope: the results of the load cases it is made of
 
     @property
     def von_mises(self) -> np.ndarray:
@@ -141,19 +147,23 @@ class StaticResult:
         return fos
 
 
-def _load_vector(project: Project, mesh: FEMesh, materials: dict[int, Material]) -> np.ndarray:
+def _load_vector(
+    project: Project, mesh: FEMesh, materials: dict[int, Material], loads=None
+) -> np.ndarray:
+    """(3N,) nodal forces of `loads` (default: the project's)."""
     f = np.zeros((mesh.n_nodes, 3))
-    for load in project.loads:
+    for load in project.loads if loads is None else loads:
         if load.kind in (LoadKind.FORCE, LoadKind.PRESSURE):
             tris = mesh.tris[mesh.face_tris(load.faces)]
             if len(tris) == 0:
                 raise SolverError(tr("하중을 줄 면이 메시에 없습니다. 메시를 다시 만들어 주세요."))
-            weights, normal, area = tet10.tri6_load_weights(mesh.nodes[tris])
+            X = mesh.nodes[tris]
             if load.kind == LoadKind.FORCE:
-                traction = np.broadcast_to(np.asarray(load.vector) / area.sum(), normal.shape)
+                weights, _, area = tet10.tri6_load_weights(X)
+                nodal = weights[:, :, None] * (np.asarray(load.vector) / area.sum())
             else:
-                traction = -load.magnitude * normal
-            np.add.at(f, tris.ravel(), (weights[:, :, None] * traction[:, None, :]).reshape(-1, 3))
+                nodal = -load.magnitude * tet10.tri6_pressure_weights(X)
+            np.add.at(f, tris.ravel(), nodal.reshape(-1, 3))
         elif load.kind == LoadKind.GRAVITY:
             X = mesh.nodes[mesh.tets]
             rho = part_property(mesh, materials, "density")
@@ -172,6 +182,12 @@ def _load_vector(project: Project, mesh: FEMesh, materials: dict[int, Material])
         elif load.kind == LoadKind.MOMENT:
             f += rigid_face_forces(mesh, load.faces, np.zeros(3), np.asarray(load.vector))
     return f.ravel()
+
+
+NO_EXPANSION = N_(
+    "온도 하중이 있지만 재료의 열팽창 계수가 0이라 힘이 생기지 않습니다. "
+    "재료에 열팽창 계수를 넣어 주세요."
+)
 
 
 def temperature_change(
@@ -204,29 +220,50 @@ def _thermal_load(mesh: FEMesh, materials: dict[int, Material], dT: np.ndarray) 
     return f
 
 
+class StressRecovery:
+    """Nodal stresses of displacement fields of one mesh: strains at each element's Gauss
+    points, extrapolated to its nodes (tet10.to_nodes), averaged over the elements. The
+    gradients are computed once for any number of fields."""
+
+    def __init__(self, mesh: FEMesh, materials: dict[int, Material]):
+        self.mesh = mesh
+        E = part_property(mesh, materials, "youngs_modulus")
+        nu = part_property(mesh, materials, "poisson_ratio")
+        self.lam = (E * nu / ((1 + nu) * (1 - 2 * nu)))[:, None, None]
+        self.mu = (E / (2 * (1 + nu)))[:, None, None]
+        self.alpha = part_property(mesh, materials, "thermal_expansion")
+        X = mesh.nodes[mesh.tets]
+        grads = [tet10.gradients(X, p)[0].transpose(0, 2, 1) for p in tet10.GAUSS_POINTS]
+        self.grads = np.concatenate(grads, axis=1)  # (E, 4 points · 3, 10)
+
+    def __call__(self, u: np.ndarray, dT: np.ndarray | None = None) -> np.ndarray:
+        tets = self.mesh.tets
+        H = (self.grads @ u.reshape(-1, 3)[tets]).reshape(len(tets), 4, 3, 3)  # ∂u_j/∂x_i
+        eps = np.stack(
+            [
+                H[..., 0, 0],
+                H[..., 1, 1],
+                H[..., 2, 2],
+                H[..., 0, 1] + H[..., 1, 0],
+                H[..., 1, 2] + H[..., 2, 1],
+                H[..., 2, 0] + H[..., 0, 2],
+            ],
+            axis=-1,
+        )
+        eps = tet10.to_nodes(eps)  # (E, 10, 6)
+        if dT is not None:
+            eps -= (self.alpha[:, None] * dT[tets])[:, :, None] * THERMAL_STRAIN
+        sig = self.mu * eps
+        sig[..., :3] *= 2
+        sig[..., :3] += self.lam * eps[..., :3].sum(axis=-1, keepdims=True)
+        return nodal_average(self.mesh, sig)
+
+
 def recover_stress(
     mesh: FEMesh, materials: dict[int, Material], u: np.ndarray, dT: np.ndarray | None = None
 ) -> np.ndarray:
-    """Nodal stresses: evaluated at each element's nodes, averaged over elements."""
-    X = mesh.nodes[mesh.tets]
-    ue = u[element_dofs(mesh.tets)]
-    D = d_matrices(mesh, materials, slice(None))
-    alpha = part_property(mesh, materials, "thermal_expansion")
-    sig = np.empty((len(mesh.tets), 10, 6))
-    for k, p in enumerate(tet10.NODE_POINTS):
-        dNdx, _ = tet10.gradients(X, p)
-        eps = (tet10.strain_matrix(dNdx) @ ue[:, :, None])[:, :, 0]
-        if dT is not None:
-            eps = eps - np.outer(alpha * dT[mesh.tets[:, k]], THERMAL_STRAIN)
-        sig[:, k] = (D @ eps[:, :, None])[:, :, 0]
-    # scatter-average with one sparse product (np.add.at is an order of magnitude slower)
-    n_entries = mesh.tets.size
-    scatter = sp.csr_matrix(
-        (np.ones(n_entries), (mesh.tets.ravel(), np.arange(n_entries))),
-        shape=(mesh.n_nodes, n_entries),
-    )
-    count = np.asarray(scatter.sum(axis=1)).ravel()
-    return (scatter @ sig.reshape(-1, 6)) / np.maximum(count, 1)[:, None]
+    """(N, 6) nodal stresses of one displacement field."""
+    return StressRecovery(mesh, materials)(u, dT)
 
 
 @dataclass
@@ -240,7 +277,8 @@ class _Stiffness:
     Kp: object  # K + penalty equations
     free: np.ndarray
     near_null: np.ndarray
-    scale: float
+    scale: float  # largest stiffness diagonal (contact springs)
+    diagonal: np.ndarray  # of K (penalty equations)
     mesh: FEMesh | None = None
     solver: Callable | None = None  # full-size rhs -> u, made on first use
     # True when `solver` enforces the constraints exactly (eliminated) instead of by
@@ -263,16 +301,17 @@ def _stiffness(
         K = K + bolt_stiffness_and_preload(connectors, n_dof)[0]
     if c.springs:
         K = K + c.spring_matrix()  # elastic supports are stiffness, not constraints
-    scale = K.diagonal().max()
+    diagonal = K.diagonal()
     free = np.flatnonzero(~c.fixed)
     return _Stiffness(
         constraints=c,
         connectors=connectors,
         K=K,
-        Kp=K + c.penalty_matrix(n_dof, scale),
+        Kp=K + c.penalty_matrix(n_dof, diagonal),
         free=free,
         near_null=rigid_body_modes(mesh.nodes)[free],
-        scale=scale,
+        scale=float(diagonal.max()),
+        diagonal=diagonal,
         mesh=mesh,
     )
 
@@ -290,15 +329,27 @@ def _penalty_solver(st: _Stiffness) -> Callable:
     return run
 
 
-def _iterative_solver(st: _Stiffness) -> Callable | None:
-    """p-multigrid CG on the system with the constraints eliminated, or None when the
-    constraints cannot be eliminated or the coarse problem is singular."""
+def _exact_solver(st: _Stiffness) -> Callable | None:
+    """Solver of the system with the constraints eliminated: a factorization up to
+    PARDISO_PREFERRED_DOF (EXACT_MIN_DOF without MKL), p-multigrid CG beyond. None when
+    the constraints cannot be eliminated or the system is singular."""
     eliminated = st.constraints.elimination()
     if eliminated is None:
         return None
     T, unknowns = eliminated
     TT = T.T.tocsr()
     A = (TT @ st.K @ T).tocsr()
+    if direct_preferred(len(unknowns)):
+        factored = factorized(A)
+        if factored is None:
+            return None
+        return lambda rhs: T @ factored(TT @ rhs)
+    if len(unknowns) < EXACT_MIN_DOF:
+        try:
+            factored = make_solver(A, None)
+        except SolverError:
+            return None
+        return lambda rhs: T @ factored(TT @ rhs)
     # coarse unknowns: every corner DOF that is not fixed (a tied corner keeps its column:
     # it then only steers the midside nodes next to it, which keeps rigid motions in the
     # coarse space)
@@ -447,13 +498,14 @@ def solve_static(
     # the floor and the walls the parts lean on: contacts with planes that stay put
     supports, idle_planes = _planes_within_reach(project, mesh, constraints)
     contact_connections = [x for x in project.connections if x.kind == ConnectionKind.CONTACT]
-    contacts = [build_contact(mesh, x) for x in contact_connections]
+    contacts = [build_contact(mesh, x, project) for x in contact_connections]
 
     report(0.1, tr("강성행렬 조립 중"))
     st = shared or _stiffness(project, mesh, materials, constraints)
     c, connectors, K, Kp = st.constraints, st.connectors, st.K, st.Kp
     free, near_null, scale = st.free, st.near_null, st.scale
     contacts = [*contacts, *(cs for _, cs in supports)]
+    soften(contacts, mesh, materials)
     touching = [int(cs.active.sum()) for _, cs in supports]  # pairs touching at the start
     f_mech = _load_vector(project, mesh, materials)
     thermal = None
@@ -471,19 +523,22 @@ def solve_static(
     u_set = c.prescribed()  # displacement imposed by DISPLACEMENT fixtures (else zero)
     moved = bool(np.any(u_set))
     if not np.any(f) and not moved and not any(c.bolt.preload for c in connectors):
+        if dT is not None and np.any(dT):
+            raise SolverError(tr(NO_EXPANSION))
         raise SolverError(tr("하중이 없습니다. 힘, 압력, 중력 또는 온도 하중을 추가하세요."))
 
     report(0.4, tr("연립방정식 푸는 중"))
     size = np.ptp(mesh.nodes, axis=0).max()
 
     def linear_solver():
-        """Solver for full-size right-hand sides, set up once per _Stiffness: p-multigrid
-        CG for large models, a factorization of K + penalty terms otherwise (and whenever
-        the iteration is not suitable, e.g. a part that is not held: the factorization
-        diagnoses that)."""
+        """Solver for full-size right-hand sides, set up once per _Stiffness: with the
+        constraints eliminated where there are any (_exact_solver), a factorization of K +
+        penalty terms otherwise (and whenever the former is not suitable, e.g. a part that
+        is not held: the factorization diagnoses that)."""
         if st.solver is None:
-            iterative = _iterative_solver(st) if len(free) >= ITERATIVE_MIN_DOF else None
-            if iterative is None:
+            tied = bool(st.constraints.penalty_rows)
+            exact = _exact_solver(st) if tied or len(free) >= EXACT_MIN_DOF else None
+            if exact is None:
                 st.solver = _penalty_solver(st)
             else:
                 st.exact = True
@@ -491,7 +546,7 @@ def solve_static(
                 def guarded(rhs):
                     if st.exact:
                         try:
-                            return iterative(rhs)
+                            return exact(rhs)
                         except multigrid.NotSuitable as e:
                             log.warning("iterative solver gave up (%s): factorizing instead", e)
                             st.exact, st.iterations = False, 0
@@ -585,50 +640,28 @@ def solve_static(
     report(0.85, tr("응력 계산 중"))
     stress = recover_stress(mesh, materials, u, dT)
 
+    # what the supports push with: the residual less what the ties, pins and contacts carry
     residual = K @ u - f
-    # exact constraints carry multipliers instead of penalty spring forces
-    needs = st.exact and contact_solver is None and any(len(e) for e in c.fixture_equations)
-    multipliers = c.multiplier_forces(residual) if needs else None
-    if needs and multipliers is None:
-        raise SolverError("not converged")
-    reactions = []
-    spring_force = {i: -(Ks @ u) for i, Ks in c.springs}  # what each support pushes with
-    for i, (dofs, equations) in enumerate(zip(c.fixture_dofs, c.fixture_equations, strict=True)):
-        r = np.zeros(3)
-        np.add.at(r, dofs % 3, residual[dofs])
-        if i in spring_force:
-            r += spring_force[i].reshape(-1, 3).sum(axis=0)
-            reactions.append(r)
-            continue
-        if len(equations) == 0:
-            reactions.append(r)
-        elif multipliers is not None:
-            reactions.append(r + multipliers[equations.start : equations.stop].sum(axis=0))
-        else:
-            reactions.append(r + c.penalty_forces(u, equations, scale))
+    links, ends = None, [0]
+    if contact_solver is not None:
+        # the stabilising springs' last share (none where they were let go of) is no support
+        pull = np.zeros(n_dof)
+        pull[free] = contact_solver.stabilizer * (u[free] - contact_solver.stab_anchor)
+        residual = residual + pull
+        pairs = [cs.links(u, contact_solver.alpha, contact_solver.alpha_t) for cs in contacts]
+        rows = sp.vstack([C for C, _ in pairs], format="csr")
+        links = rows, np.concatenate([force for _, force in pairs])
+        ends = np.cumsum([0] + [len(force) for _, force in pairs])
+    support, reactions, carried = c.support_forces(residual, u, links)
     applied = f_mech.reshape(-1, 3).sum(axis=0)
     floor_state = floor_reaction = None
     walls = getattr(project, "walls", [])
     wall_states: list = [None] * len(walls)
     wall_reactions: list = [None] * len(walls)
-    # a node in the corner of the floor and a wall belongs to both planes
-    slaves = [cs.dofs[:, 0] // 3 for _, cs in supports]
-    shared = np.zeros(mesh.n_nodes, dtype=int)
-    for nodes in slaves:
-        shared[nodes] += 1
-    for (plane, cs), first, nodes in zip(supports, touching, slaves, strict=True):
-        # what the plane pushes with: K u - f on its nodes is the contact force (exact; free
-        # DOFs only: a fixed DOF's residual belongs to its fixture); at a node it shares
-        # with another plane, its own springs' share of it
-        own = nodes[shared[nodes] == 1]
-        rows = (own[:, None] * 3 + np.arange(3)).ravel()
-        rows = rows[~c.fixed[rows]]
-        force = np.zeros(3)
-        np.add.at(force, rows % 3, residual[rows])
-        both = nodes[shared[nodes] > 1]
-        if len(both):
-            springs = cs.force(u, contact_solver.alpha, contact_solver.alpha_t).reshape(-1, 3)
-            force += springs[both].sum(axis=0)
+    first_plane = len(contacts) - len(supports)
+    for i, ((plane, cs), first) in enumerate(zip(supports, touching, strict=True)):
+        pairs_of = slice(ends[first_plane + i], ends[first_plane + i + 1])
+        force = (rows[pairs_of].T @ carried[pairs_of]).reshape(-1, 3).sum(axis=0)
         plane_state = (int(cs.active.sum()), first, int(round(cs.slip_share() * cs.active.sum())))
         if plane.wall is None:
             floor_state, floor_reaction = plane_state, force
@@ -636,7 +669,7 @@ def solve_static(
             wall_states[plane.wall], wall_reactions[plane.wall] = plane_state, force
     for i, dofs in c.wall_dofs.items():  # attached walls: the support force at their DOFs
         force = np.zeros(3)
-        np.add.at(force, dofs % 3, residual[dofs])
+        np.add.at(force, dofs % 3, support[dofs])
         wall_reactions[i] = force
     if supports:
         contacts = contacts[: len(contacts) - len(supports)]
@@ -691,7 +724,8 @@ def solve_cases(
             def sub(frac, msg, i=i, prefix=prefix):
                 report((i + frac) / n, prefix + msg)
 
-            results.append(solve_nonlinear(with_case(project, i), mesh, materials, sub))
+            with _naming(case, n):
+                results.append(solve_nonlinear(with_case(project, i), mesh, materials, sub))
         return results
     shared = None
     if project.cases:
@@ -704,15 +738,27 @@ def solve_cases(
         def sub(frac, msg, i=i, prefix=prefix):
             report((i + frac) / n, prefix + msg)
 
-        results.append(solve_static(with_case(project, i), mesh, materials, sub, shared=shared))
+        with _naming(case, n):
+            results.append(solve_static(with_case(project, i), mesh, materials, sub, shared=shared))
     return results
+
+
+@contextmanager
+def _naming(case, n: int):
+    """An error of one of several load cases says which (`e.case`, for the message)."""
+    try:
+        yield
+    except SolverError as e:
+        if n > 1:
+            e.case = case.name
+        raise
 
 
 def envelope(results: list[StaticResult]) -> StaticResult:
     """The worst of several load cases at every node: the stress state of the case with
     the lowest safety factor there (the highest von Mises stress for ductile parts) and
-    the largest displacement. Reactions, bolt forces and contact states belong to single
-    cases and are left out."""
+    the largest displacement, and every bolt in the case that loads it most. Reactions and
+    contact states belong to single cases and are left out."""
     first = results[0]
     fos = np.stack([r.safety_factor for r in results])  # (cases, N)
     weakest = np.argmin(fos, axis=0)
@@ -726,6 +772,7 @@ def envelope(results: list[StaticResult]) -> StaticResult:
     stress = np.stack([r.stress for r in results])[weakest, nodes]
     disp = np.stack([r.displacement for r in results])
     largest = np.argmax(np.linalg.norm(disp, axis=2), axis=0)
+    bolts = [r.bolts or [] for r in results]
     return StaticResult(
         mesh=first.mesh,
         materials=first.materials,
@@ -733,4 +780,7 @@ def envelope(results: list[StaticResult]) -> StaticResult:
         stress=stress,
         reactions=[np.zeros(3) for _ in first.reactions],
         applied_load=np.zeros(3),
+        bolts=[min(b, key=lambda x: x.safety_factor) for b in zip(*bolts, strict=True)] or None,
+        contact_converged=all(r.contact_converged for r in results),
+        cases=list(results),
     )
