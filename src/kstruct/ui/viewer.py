@@ -133,7 +133,7 @@ class ModelViewer(QWidget):
 
         self._theme = theme.current()
         self.plotter.set_background(self._theme.viewer_bottom, top=self._theme.viewer_top)
-        self.plotter.add_axes()
+        self._triad = self.plotter.add_axes()
         self.plotter.enable_anti_aliasing("ssaa")
 
         self._project: Project | None = None
@@ -446,6 +446,9 @@ class ModelViewer(QWidget):
         """Recolour the background, the part edges and the scalar bar text (ui.theme.Theme)."""
         self._theme = t
         self.plotter.set_background(t.viewer_bottom, top=t.viewer_top)
+        for axis in "XYZ":  # the letters of the little axes in the corner
+            caption = getattr(self._triad, f"Get{axis}AxisCaptionActor2D")()
+            caption.GetCaptionTextProperty().SetColor(*pv.Color(t.viewer_text).float_rgb)
         for actors in self._actors.values():
             if len(actors) > 1:
                 actors[1].prop.color = t.viewer_text

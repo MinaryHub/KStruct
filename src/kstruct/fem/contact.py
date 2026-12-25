@@ -69,6 +69,7 @@ NEWTON_TOL = 1e-9  # done: force left over, relative to the contact forces
 NEWTON_ACCEPT = 1e-5  # good enough where round-off or a kink stops it earlier
 NEWTON_STALL = 12  # steps without real progress
 SAME_PLACE = 1e-8  # of the largest displacement: two solves cannot agree better
+NEWTON_TRIES = 6  # answers in a row the sweeps may correct before they go on alone
 NEWTON_GROWTH = 12  # times the pairs that close are added to the problem
 RELEASE_PASSES = 40  # moves of the stabilising springs' anchors on the contact points
 RELEASE_TOL = 5e-6  # settled: moved by less than this share of the largest displacement
@@ -607,6 +608,7 @@ class ContactSolver:
         rows = np.unique(np.concatenate([cs.dofs[:, :3].ravel() for cs in contacts]))
         self._slave_rows = rows
         self._K_slave = K[rows].tocsr()
+        self._by_gap = [self._not_alone(cs) for cs in contacts]
         # how many update columns (back-substitutions) one refactorization is worth; set
         # from the factorization's size, never from wall-clock time (that made the result
         # of a contact solve change from run to run)
@@ -626,6 +628,34 @@ class ContactSolver:
         self._by_points = False  # the state of this solve came from _settle_points
         self._exact_next = False  # the next solve is not to be a low-rank update
         self._compliance: tuple = (np.zeros(0, dtype=int), np.zeros((0, 0)))
+
+    def _not_alone(self, cs: ContactSet) -> np.ndarray:
+        """(P,) pairs whose force K u - f on the slave node does not show: the node is held
+        along the normal (the support's reaction is in it: a pin whose fixed end sits in the
+        hole) or another pair acts on it as well (a corner between two contacts). Judged by
+        that sum they opened and closed for ever."""
+        fixed = self.position[cs.dofs[:, :3]] < 0
+        touches = np.zeros(self.n_dof, dtype=int)
+        for other in self.contacts:
+            ends = other.dofs[np.abs(other.coefs) > 1e-9]
+            touches += np.bincount(ends, minlength=self.n_dof)
+        across = np.abs(cs.coefs[:, :3]) > 1e-9
+        others = (touches.reshape(-1, 3)[cs.dofs[:, 0] // 3].max(axis=1)) > 1
+        return (fixed & across).any(axis=1) | others
+
+    def _normal_spring(self, k: int, g: np.ndarray, residual: np.ndarray) -> np.ndarray:
+        """(P,) what the normal spring of each pair of set k carries: negative = pressed.
+        From equilibrium where the pair is alone on its node (K u - f there is -alpha*g*n
+        without the round-off alpha would amplify), else from the gap itself."""
+        cs = self.contacts[k]
+        spring = -np.einsum("pi,pi->p", cs.coefs[:, :3], residual[cs.dofs[:, :3]])
+        by_gap = self._by_gap[k]
+        if by_gap.any():
+            moves = (self.position[cs.dofs[by_gap]] >= 0) & (np.abs(cs.coefs[by_gap]) > 1e-9)
+            # two held points: nothing passes between them, their gap is round-off
+            closed = cs.active[by_gap] & moves.any(axis=1)
+            spring[by_gap] = np.where(closed, self.alpha * g[by_gap], 0.0)
+        return spring
 
     # --- assembly --------------------------------------------------------------------
 
@@ -887,6 +917,7 @@ class ContactSolver:
         changes = 0  # iterations that changed the springs (each needs a new solve matrix)
         sweeps = 0  # iterations that only moved anchors / friction forces (same matrix)
         due = self._newton_after
+        answers = 0
         self._by_points = False
         while True:
             K_c = self._penalty_matrix()
@@ -906,10 +937,9 @@ class ContactSolver:
             geom_tol = 1e-6 * max(np.abs(u).max(), 1e-30)
             changed = False  # the springs changed (pairs opened / closed, gross slide)
             forces_changed = False  # only anchors or Coulomb forces moved (same matrix)
-            for cs, count in zip(self.contacts, flips, strict=True):
+            for k, (cs, count) in enumerate(zip(self.contacts, flips, strict=True)):
                 g = cs.gap(u)
-                # K u - f on the slave node is -alpha*g*n (the spring pushing it back)
-                spring = -np.einsum("pi,pi->p", cs.coefs[:, :3], residual[cs.dofs[:, :3]])
+                spring = self._normal_spring(k, g, residual)
                 # release threshold: 0.1 % of the largest contact pressure. Pairs far from
                 # the loaded area carry round-off-sized forces of either sign; releasing
                 # them on a tiny tension only to re-engage them one iteration later used
@@ -970,7 +1000,10 @@ class ContactSolver:
                         # judged with a fresh factorization: a part barely held in the
                         # last factorized state leaves an update accurate to a few newtons
                         self._exact_next = True
-                        due = sweeps + 1  # the next sweep checks it: only new pairs move
+                        # the next sweep checks it: only new pairs move. Corrected again
+                        # and again it is of no help, the sweeps have to get there
+                        answers += 1
+                        due = sweeps + 1 if answers < NEWTON_TRIES else 2 * sweeps
                     else:
                         self._newton_after = NEWTON_AFTER
                         due = 2 * sweeps

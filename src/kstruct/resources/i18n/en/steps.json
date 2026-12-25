@@ -356,5 +356,6 @@
  "연결 삭제": "Delete connection",
  "부품 위치 맞추기": "Put parts in place",
  "3D 화면에서 부품을 끌면 바닥과 나란히 움직이고(Shift: 위아래로), 다른 부품 가까이 가면 맞춰 붙습니다. 부품을 클릭하면 나오는 화살표로 한 방향씩, 고리로 돌릴 수 있습니다.": "Drag a part in the 3D view to move it along the floor (Shift: up and down); near another part it snaps into place. Click a part to get arrows for moving it one way at a time and rings for turning it.",
- "다른 부품 위로 끌면 그 위에 올려놓기": "Put a part on top when it is dragged over another"
+ "다른 부품 위로 끌면 그 위에 올려놓기": "Put a part on top when it is dragged over another",
+ "쓰지 않음": "Not used"
 }

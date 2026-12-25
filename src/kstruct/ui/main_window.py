@@ -1203,7 +1203,7 @@ class MainWindow(QMainWindow):
                 log.exception("could not save the project for the bug report")
                 project_file = None
         extra = {"error.txt": detail} if detail else {}
-        save_bug_report(self, project_file, extra)
+        self._write(tr("문제 보고 파일"), lambda: save_bug_report(self, project_file, extra))
 
     # --- navigation ------------------------------------------------------------------
 

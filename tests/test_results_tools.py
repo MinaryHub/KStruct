@@ -59,7 +59,8 @@ def test_csv_and_vtu_export(tmp_path):
     project, mesh, result = _beam()
     summary = summarize(project, result, standards.effective_pack(project))
     csv = export_csv(tmp_path / "r.csv", project, result, summary)
-    lines = csv.read_text("utf-8").splitlines()
+    assert csv.read_bytes().startswith(b"\xef\xbb\xbf")  # Excel shows Korean names right
+    lines = csv.read_text("utf-8-sig").splitlines()
     header = lines[0].split(",")
     assert header[:3] == ["x [mm]", "y [mm]", "z [mm]"]
     assert "von Mises [MPa]" in header and "safety factor [-]" in header

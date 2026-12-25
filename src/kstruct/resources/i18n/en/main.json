@@ -236,7 +236,7 @@
  "고른 진동수: {f:,.1f} Hz": "Chosen frequency: {f:,.1f} Hz",
  "응답 곡선 (진동수별 최대 응력)": "Response curve (largest stress per frequency)",
  "진동수 (Hz) · 세로: 최대 응력 ({unit}, 로그)": "Frequency (Hz) · vertical: largest stress ({unit}, log)",
- "진동 응답 — 흔들리는 하중에 얼마나 떨리고 버틸까?": "Vibration response — how much will it shake under vibrating loads, and hold?",
+ "진동 응답 — 흔들리는 하중에 얼마나 떨리고 버틸까?": "Vibration response — how much will it shake?",
  "진동 응답 설정": "Vibration response settings",
  "감쇠비": "Damping ratio",
  "자동": "Auto",

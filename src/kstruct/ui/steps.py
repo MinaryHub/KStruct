@@ -3084,9 +3084,10 @@ class SolveStep(StepPanel):
         if mesh is None or project is None:
             self.estimate.setVisible(False)
         else:
+            from kstruct.fem.carried import analysis_project
             from kstruct.fem.estimate import solve_estimate
 
-            text, warning = solve_estimate(project, mesh)
+            text, warning = solve_estimate(analysis_project(project), mesh)
             colour = t.warn if warning else t.muted
             self.estimate.setText(f"<span style='color:{colour}'>{text}</span>")
             self.estimate.setVisible(True)
@@ -3101,7 +3102,7 @@ class SolveStep(StepPanel):
         if project.large_deformation:
             words.append(tr("큰 변형"))
         strength = project.analysis == AnalysisKind.STATIC
-        self.static_box.set_status(" · ".join(words) if words and strength else tr("기본"))
+        self.static_box.set_status(" · ".join(words) if words and strength else tr("쓰지 않음"))
         if project.analysis == AnalysisKind.BUCKLING:
             shown = f"{pack.target_buckling:g}"
         else:

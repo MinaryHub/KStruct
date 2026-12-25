@@ -44,7 +44,7 @@ def test_measure_tool_in_the_window(qtbot):
     first = viewer.measure_at(top, (90, 30, 8))
     assert first.startswith("점 1: 평면, 면적")
     second = viewer.measure_at(top, (60, 10, 8))
-    assert second.startswith("거리 36.056 mm (ΔX -30.000 mm, ΔY -20.000 mm, ΔZ +0.000 mm)")
+    assert second.startswith("거리 36.056 mm (ΔX -30.000 mm, ΔY -20.000 mm, ΔZ 0.000 mm)")
     assert len(viewer._measure_actors) == 3  # two points and the line
     assert window.statusBar().currentMessage() == second
     viewer.measure_at(top, (50, 10, 8))  # a third click starts over

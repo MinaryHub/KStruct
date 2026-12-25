@@ -114,7 +114,9 @@ def test_pin_in_a_hole_is_not_squeezed_by_the_mesh(friction):
         p.connections = [Connection(ConnectionKind.CONTACT, a, b, friction)]
         r = solve_static(p, mesh, materials(p))
         assert r.contact_converged
-        assert sum(r.reactions)[0] == pytest.approx(-1000.0, abs=3.0)  # friction: 0.1 %
+        # the pin is held where it sits in the hole: its fixed nodes are contact points too,
+        # and the support's reaction must not be taken for their contact force
+        assert sum(r.reactions)[0] == pytest.approx(-1000.0, abs=0.5)
         peaks.append(r.von_mises.max())
     assert 5 < min(peaks) and max(peaks) < 20
     assert peaks[0] == pytest.approx(peaks[1], rel=0.1)
