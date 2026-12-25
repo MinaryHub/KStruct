@@ -190,6 +190,8 @@ class ModelViewer(QWidget):
         self._anim_symmetric = False  # modes swing both ways, static loads go 0 -> 1
         self._anim_phase = 0.0
         self._animated = False
+        self._bar_timer = QTimer(self, singleShot=True, interval=0)
+        self._bar_timer.timeout.connect(self._place_bar)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(40)
         self._anim_timer.timeout.connect(self._anim_step)
@@ -1081,7 +1083,7 @@ class ModelViewer(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
         super().resizeEvent(event)
         if self._result_actor is not None:
-            QTimer.singleShot(0, self, self._place_bar)
+            self._bar_timer.start()
 
     def _in_view(self, points: np.ndarray) -> bool:
         renderer = self.plotter.renderer
@@ -1143,6 +1145,7 @@ class ModelViewer(QWidget):
         render().
         """
         self._anim_timer.stop()
+        self._bar_timer.stop()
         self.plotter.close()
 
     def set_animated(self, on: bool) -> None:

@@ -363,13 +363,6 @@ class StepPanel(QWidget):
         self.layout_ = QVBoxLayout(self)
         self.layout_.addWidget(_title(title, key))
 
-    def event(self, event: QEvent) -> bool:
-        # what appears, unfolds or gets a longer text may need a wider side bar: known
-        # only once the layout has been asked again, after the step was opened
-        if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
-            QTimer.singleShot(0, self, self.app.fit_side)
-        return super().event(event)
-
     def add(self, widget: QWidget, stretch: int = 0) -> QWidget:
         self.layout_.addWidget(widget, stretch)
         return widget
@@ -385,7 +378,11 @@ class StepPanel(QWidget):
         frame.setGeometry(target.rect())
         frame.show()
         frame.raise_()
-        QTimer.singleShot(2500, frame, frame.deleteLater)
+        # a timer of its own: QTimer.singleShot with a context object keeps the slot's owner
+        # for ever when the context goes first
+        timer = QTimer(frame, singleShot=True, interval=2500)
+        timer.timeout.connect(frame.deleteLater)
+        timer.start()
 
     def guide(self) -> tuple[str, str]:
         """What to do now, for the strip above the panel: (widgets.StepGuide state, text)."""
