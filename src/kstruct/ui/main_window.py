@@ -1881,6 +1881,7 @@ class MainWindow(QMainWindow):
 
             return call
 
+        self._autosave()  # there is none during the job, which may run out of memory
         self._busy = True
         self._job_state = (inputs, inputs(), idle, changed)
         self._job = run_job(job, ending(done), ending(failed), on_progress)

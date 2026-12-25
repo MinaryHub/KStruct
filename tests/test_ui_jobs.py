@@ -480,3 +480,14 @@ def test_the_hint_of_a_step_goes_with_the_step(qtbot):
     assert "힘을 받는 면" in window.statusBar().currentMessage()
     window._go(mw.STEP_OPEN)
     assert "힘을 받는 면" not in window.statusBar().currentMessage()
+
+
+def test_unsaved_work_is_written_down_before_a_long_run(qtbot, held, monkeypatch, tmp_path):
+    """There is no autosave while a job runs, and a job that takes all the memory takes the
+    program with it."""
+    monkeypatch.setenv("KSTRUCT_DATA_DIR", str(tmp_path))
+    window = _window(qtbot)
+    assert prefs.pending_autosave() is None
+    _start_held(window, qtbot, held)
+    assert prefs.pending_autosave() is not None
+    held.release.set()
