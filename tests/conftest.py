@@ -35,3 +35,16 @@ def _release_windows():
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
     gc.collect()
+
+
+@pytest.fixture
+def english(monkeypatch):
+    """The program in English. The variable goes first on the way back: while it is set, it
+    overrides set_language, and every later test would see English."""
+    from kstruct import i18n
+
+    monkeypatch.setenv("KSTRUCT_LANG", "en")
+    i18n.set_language("en")
+    yield
+    monkeypatch.delenv("KSTRUCT_LANG")
+    i18n.set_language("ko")

@@ -204,14 +204,8 @@ def test_saving_for_the_phone_from_the_panel(qtbot, tmp_path, monkeypatch):
     assert "브래킷.ksr" in said[0] and "android.apk" in said[0]
 
 
-def test_an_english_file_has_no_korean(qtbot, tmp_path, monkeypatch):
-    monkeypatch.setenv("KSTRUCT_LANG", "en")  # the window sets the language when it opens
-    i18n.set_language("en")
-    try:
-        window = _window(qtbot, _two_cases)
-        _, header, _ = _export(window, tmp_path / "en")
-    finally:
-        i18n.set_language("ko")
+def test_an_english_file_has_no_korean(qtbot, tmp_path, english):
+    _, header, _ = _export(_window(qtbot, _two_cases), tmp_path / "en")
     assert header["language"] == "en"
     assert not re.search("[가-힣]", json.dumps(header, ensure_ascii=False))
 

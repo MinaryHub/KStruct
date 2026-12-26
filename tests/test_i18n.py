@@ -125,15 +125,6 @@ def test_english_help_covers_every_topic():
             assert not HANGUL.search(topic[field]), (key, field)
 
 
-@pytest.fixture
-def english(monkeypatch):
-    monkeypatch.setenv("KSTRUCT_LANG", "en")
-    i18n.set_language("en")
-    yield
-    monkeypatch.delenv("KSTRUCT_LANG")
-    i18n.set_language("ko")
-
-
 def test_tr_formats_and_falls_back(english):
     assert i18n.tr("저장") == "Save"
     assert i18n.tr_data("사용자가 입력한 이름") == "사용자가 입력한 이름"
