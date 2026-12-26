@@ -1,9 +1,13 @@
 import ast
+import gc
 import re
+import weakref
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication
 
 from kstruct import standards
 from kstruct.geometry.face_info import face_info
@@ -42,6 +46,36 @@ def test_no_button_hands_its_checked_state_to_a_slot():
                 ):
                     connected.add(slot)
     assert connected and not connected & takes
+
+
+def test_no_single_shot_with_a_context_object():
+    """QTimer.singleShot(ms, context, slot): when the context is destroyed before the timer
+    fires, PySide never lets go of the slot, and so of the whole window it belongs to."""
+    for py in UI_SRC.rglob("*.py"):
+        for node in ast.walk(ast.parse(py.read_text("utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "singleShot":
+                assert len(node.args) == 2, f"{py.name}:{node.lineno}: use a QTimer of its own"
+
+
+@pytest.mark.parametrize("sample", ["bracket", "bench"])
+def test_a_closed_window_is_let_go(qtbot, sample):
+    """Closed windows that stayed in memory left stale wrappers of dead Qt objects behind;
+    in a long test run a new widget at the same address then crashed the program (CI)."""
+    from kstruct.ui.main_window import MainWindow
+
+    window = MainWindow()
+    window.ask_before_close = False
+    window.show()
+    window.open_sample(sample)
+    QApplication.processEvents()
+    kept = [weakref.ref(window), weakref.ref(window.viewer.plotter)]
+    window.close()
+    window.deleteLater()
+    del window
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    gc.collect()
+    assert [ref() for ref in kept] == [None, None]
 
 
 def test_face_info_plane():
