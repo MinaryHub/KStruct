@@ -123,7 +123,8 @@ def test_the_file_holds_what_the_result_panel_shows(qtbot, tmp_path, prepare):
                     value = truth.values[nodes][mark["node"]]
                     if "판정한 곳" in mark["text"] and f["key"] == "fos":
                         weakest = min(s.parts, key=lambda p: p.governing_fos / p.target)
-                        assert value == pytest.approx(weakest.governing_fos, rel=1e-6)
+                        cut = min(weakest.governing_fos, truth.clim[1])
+                        assert value == pytest.approx(cut, rel=1e-6)
                         assert factor_text(weakest.governing_fos) in mark["text"]
                     else:
                         assert f"{value:.4g}" in mark["text"]

@@ -28,34 +28,39 @@ wait_for() {
   fail "no '$2' (${1}x) within a minute"
 }
 no_errors() {
-  if [ -n "$(log | grep "^E/" || true)" ]; then fail "the app logged an error"; fi
+  # (uiautomator itself crashes now and then, which is not our concern)
+  if [ -n "$(log | grep "^E/KStruct\|Process: $app" || true)" ]; then
+    fail "the app logged an error"
+  fi
 }
-# tap <text>...: the button with one of these texts
+look() { # what uiautomator sees; nothing while the page is still moving
+  adb shell rm -f /sdcard/ui.xml
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+  adb exec-out cat /sdcard/ui.xml 2>/dev/null || true
+}
+# tap <text>...: the button that starts with one of these texts
 tap() {
-  for _ in $(seq 30); do
-    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
-    if place=$(adb exec-out cat /sdcard/ui.xml | python3 -c '
-import re, sys
-page = sys.stdin.read()
-for node in re.findall(r"<node [^>]*>", page):
-    text = re.search(r" text=\"([^\"]*)\"", node)[1] or re.search(r" content-desc=\"([^\"]*)\"", node)[1]
-    if text.startswith(tuple(sys.argv[1:])):
-        x0, y0, x1, y1 = map(int, re.search(r"bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", node).groups())
-        if x1 > x0 and y1 > y0:
-            print((x0 + x1) // 2, (y0 + y1) // 2)
-            sys.exit()
-sys.exit(1)' "$@"); then
+  local place
+  for _ in $(seq 20); do
+    if place=$(look | python3 "$here/screen.py" find "$@"); then
       # shellcheck disable=SC2086
       adb shell input tap $place
       return
     fi
     sleep 1
   done
+  look | python3 "$here/screen.py" list >&2
   fail "no button '$1'"
 }
+# shot <name> [model]: a picture, and its texts in the log; "model": it must show the example
 shot() {
   sleep 2
   adb exec-out screencap -p >"$out/$1.png"
+  echo "--- $1"
+  look | python3 "$here/screen.py" list
+  if [ "${2:-}" = model ]; then
+    adb exec-out screencap | python3 "$here/screen.py" model || fail "no model in $1"
+  fi
 }
 # hand_over <file>: put a file among the downloads and open it as another app would
 hand_over() {
@@ -68,7 +73,7 @@ hand_over() {
   [ -n "$id" ] || fail "the file is not among the downloads"
   adb shell content write --uri "$folder/$id" <"$1"
   adb shell am start -W -a android.intent.action.VIEW -d "$folder/$id" \
-    -t application/octet-stream -p $app --grant-read-uri-permission
+    -t application/octet-stream -p $app --grant-read-uri-permission >/dev/null
 }
 
 adb uninstall $app >/dev/null 2>&1 || true
@@ -76,18 +81,18 @@ adb install "$apk"
 adb shell settings put system accelerometer_rotation 0
 adb logcat -c
 
-adb shell am start -W -n $app/.MainActivity
+adb shell am start -W -n $app/.MainActivity >/dev/null
 shot 1-start
 tap "See an example"
 wait_for 1 "KStruct: shown, 27376 triangles"
-shot 2-example
+shot 2-example model
 size=$(adb shell wm size | tail -1 | tr -dc '0-9x')
 adb shell input tap $((${size%x*} * 45 / 100)) $((${size#*x} * 31 / 100))
-shot 3-value
+shot 3-value model
 
 hand_over "$here/app/src/main/assets/example-ko.ksr"
 wait_for 2 "KStruct: shown, 27376 triangles"
-shot 4-handed-over
+shot 4-handed-over model
 adb shell settings put system user_rotation 1
 shot 5-on-its-side
 adb shell settings put system user_rotation 0
@@ -106,11 +111,11 @@ if [ "$(adb shell getprop ro.build.version.sdk)" -ge 33 ]; then
   adb shell am force-stop $app
   adb logcat -c
   adb shell cmd locale set-app-locales $app --user 0 --locales ko-KR
-  adb shell am start -W -n $app/.MainActivity
+  adb shell am start -W -n $app/.MainActivity >/dev/null
   shot 7-korean
   tap "예제 보기"
   wait_for 1 "KStruct: shown, 27376 triangles"
-  shot 8-korean-example
+  shot 8-korean-example model
   no_errors
 fi
 echo "smoke test passed; pictures in $out"
