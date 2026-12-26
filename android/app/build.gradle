@@ -5,50 +5,50 @@ plugins {
 }
 
 // the version of the desktop program that writes the files, as packaging/build.py stamps it
-def release = (rootProject.file('../pyproject.toml').getText('UTF-8') =~ /(?m)^version\s*=\s*"([\d.]+)"/)[0][1]
-def (major, minor, patch) = release.tokenize('.')*.toInteger()
+def program = (rootProject.file('../pyproject.toml').getText('UTF-8') =~ /(?m)^version\s*=\s*"([\d.]+)"/)[0][1]
+def (major, minor, patch) = program.tokenize('.')*.toInteger()
 def number = System.getenv('KSTRUCT_BUILD_NUMBER')
-def fullVersion = number ? "${release}.${number}" : release
+def fullVersion = number ? "${program}.${number}" : program
 
 // Android installs an update only over an app signed with the same key (docs/RELEASE.md).
 // Without a key of our own the APK is signed with the throw-away key of the build machine.
 def keystore = System.getenv('KSTRUCT_ANDROID_KEYSTORE')
 
 android {
-    namespace 'io.github.minaryhub.kstruct'
-    compileSdk 35
+    namespace = 'io.github.minaryhub.kstruct'
+    compileSdk = 35
 
     defaultConfig {
-        applicationId 'io.github.minaryhub.kstruct'
-        minSdk 24
-        targetSdk 35
-        versionCode major * 1000000 + minor * 1000 + patch
-        versionName fullVersion
+        applicationId = 'io.github.minaryhub.kstruct'
+        minSdk = 24
+        targetSdk = 35
+        versionCode = major * 1000000 + minor * 1000 + patch
+        versionName = fullVersion
     }
     signingConfigs {
         if (keystore) {
             release {
-                storeFile file(keystore)
-                storePassword System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('KSTRUCT_ANDROID_KEY_ALIAS') ?: 'kstruct'
-                keyPassword System.getenv('KSTRUCT_ANDROID_KEY_PASSWORD') ?: System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
+                storeFile = file(keystore)
+                storePassword = System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
+                keyAlias = System.getenv('KSTRUCT_ANDROID_KEY_ALIAS') ?: 'kstruct'
+                keyPassword = System.getenv('KSTRUCT_ANDROID_KEY_PASSWORD') ?: System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
             }
         }
     }
     buildTypes {
         release {
-            signingConfig keystore ? signingConfigs.release : signingConfigs.debug
+            signingConfig = keystore ? signingConfigs.release : signingConfigs.debug
         }
     }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures {
-        buildConfig true
+        buildConfig = true
     }
     lint {
-        abortOnError true
+        abortOnError = true
         // a newer Android or Gradle plugin must not break the build of an old commit
         disable 'OldTargetApi', 'GradleDependency', 'AndroidGradlePluginVersion'
     }

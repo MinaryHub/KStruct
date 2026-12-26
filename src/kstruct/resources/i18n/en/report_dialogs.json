@@ -191,7 +191,7 @@
  "휴대폰에서 보기": "View on a phone",
  "<b>저장했습니다. 이제 휴대폰에서 이렇게 여세요 (안드로이드)</b>": "<b>Saved. How to open it on your phone (Android)</b>",
  "앱 받는 곳의 QR 코드": "QR code of the app's download page",
- "처음 한 번만: 휴대폰 카메라로 이 그림을 비추면 받는 곳이 열립니다. 목록에서 이름이 <b>android.apk</b>로 끝나는 파일을 받아 설치하세요.": "The first time only: point the phone's camera at this picture to open the download page. Download the file whose name ends in <b>android.apk</b> and install it.",
+ "처음 한 번만: 휴대폰 카메라로 이 그림을 비추면 받는 곳이 열립니다. 목록에서 이름이 <b>android.apk</b>로 끝나는 파일을 받아 설치하세요. '알 수 없는 앱'을 허용할지 물으면 허용합니다.": "The first time only: point the phone's camera at this picture to open the download page. Download the file whose name ends in <b>android.apk</b> and install it. If the phone asks whether to allow unknown apps, allow it.",
  "<b>{file}</b> 파일을 메신저·메일·USB로 휴대폰에 보냅니다.": "Send the file <b>{file}</b> to the phone by messenger, mail or USB.",
  "KStruct 앱에서 '결과 파일 열기'를 눌러 받은 파일을 고릅니다.": "In the KStruct app, tap 'Open a result file' and pick the file.",
  "앱은 인터넷 없이 동작하고, 받은 결과를 어디로도 보내지 않습니다.": "The app works without internet and sends your results nowhere.",
