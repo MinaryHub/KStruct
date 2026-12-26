@@ -196,6 +196,7 @@
  "KStruct 앱에서 '결과 파일 열기'를 눌러 받은 파일을 고릅니다.": "In the KStruct app, tap 'Open a result file' and pick the file.",
  "앱은 인터넷 없이 동작하고, 받은 결과를 어디로도 보내지 않습니다.": "The app works without internet and sends your results nowhere.",
  "파일이 있는 폴더 열기": "Open the file's folder",
+ "{value} 이상": "{value} or more",
  " (판정 제외)": " (not judged)",
  "판정한 곳 {value}": "Judged here {value}",
  "이름 없는 모델": "Unnamed model",

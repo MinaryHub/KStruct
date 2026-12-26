@@ -59,9 +59,18 @@ class ResultField:
     clim: tuple[float, float] | None = None
     unit: str = ""
     extreme: str = "max"  # which end to mark: "max", "min", "both" or "none"
+    capped: bool = False  # larger values are cut off at the top of clim
 
     def range(self) -> tuple[float, float]:
         return self.clim or (float(self.values.min()), float(self.values.max()))
+
+    def text(self, value: float) -> str:
+        """A value of this field as shown at a place on the model."""
+        out = f"{value:.4g} {self.unit}".rstrip()
+        # a hair below the top: values come back from the screen in single precision
+        if self.capped and value >= self.clim[1] * (1 - 1e-6):
+            return tr("{value} 이상", value=out)
+        return out
 
 
 def available(result, summary) -> list[tuple[str, str]]:
@@ -184,7 +193,8 @@ def _internal(project: Project, r, summary, key: str, state: int) -> ResultField
         if key == "ffos":
             target = _target(project, r)
             values = np.minimum(fatigue.safety_factor, 2 * target)
-            return ResultField(values, tr("피로 안전율"), cmap="RdYlGn", clim=(0, 2 * target))
+            scale = (0, 2 * target)
+            return ResultField(values, tr("피로 안전율"), "RdYlGn", scale, capped=True)
         # log scale: 10^3 (red) ... 10^9 = infinite (green)
         return ResultField(
             np.log10(fatigue.life),
@@ -203,7 +213,7 @@ def _internal(project: Project, r, summary, key: str, state: int) -> ResultField
         # clip before display: quadratic interpolation between a capped 100 and a small
         # neighbour would otherwise undershoot and paint false red spots
         values = np.minimum(r.safety_factor, 2 * target)
-        return ResultField(values, tr("안전율"), cmap="RdYlGn", clim=(0, 2 * target))
+        return ResultField(values, tr("안전율"), "RdYlGn", (0, 2 * target), capped=True)
     if key == "disp":
         d = r.displacement_magnitude
         return ResultField(d, tr("변형량 (mm)"), clim=(0.0, float(d.max())), unit="mm")
@@ -222,10 +232,11 @@ def _target(project: Project, result) -> float:
     return max(pack.target(m) for m in result.materials.values())
 
 
-def gauge(project: Project, result, summary) -> tuple[float, float] | None:
-    """(safety factor, recommended value) where one number says it, else None."""
+def gauge(project: Project, result, summary) -> tuple[float, float, str] | None:
+    """(factor, recommended value, what it is) where one number says it, else None."""
     if isinstance(result, BucklingResult):
-        return float(result.factors[0]), standards.effective_pack(project).target_buckling
+        target = standards.effective_pack(project).target_buckling
+        return float(result.factors[0]), target, tr("좌굴 배수")
     if isinstance(summary, Summary) and result.nonlinear is None:
-        return summary.governing_fos, summary.governing_target
+        return summary.governing_fos, summary.governing_target, tr("안전율")
     return None

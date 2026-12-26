@@ -221,3 +221,12 @@ def test_other_files_are_refused(tmp_path):
     (tmp_path / "x.ksr").write_bytes(gzip.compress(b"something else"))
     with pytest.raises(ValueError):
         phone.read(tmp_path / "x.ksr")
+
+
+def test_a_cut_off_value_is_not_given_as_exact():
+    """Safety factors are cut off at twice the recommended one, so that the colours show
+    the weak places: '3' there would read as three when it may be fifty."""
+    f = fields.ResultField(np.array([1.234567, 3.0]), "", clim=(0, 3.0), capped=True)
+    assert [f.text(v) for v in f.values] == ["1.235", "3 이상"]
+    f = fields.ResultField(np.array([1.0, 3.0]), "", clim=(0, 3.0), unit="MPa")
+    assert f.text(3.0) == "3 MPa"

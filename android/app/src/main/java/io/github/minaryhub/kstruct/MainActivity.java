@@ -120,6 +120,9 @@ public final class MainActivity extends Activity {
 
     /** A file opened with or shared to this app. */
     private void take(Intent intent) {
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return; // reopened from the recent apps: the right to read that file has ended
+        }
         Uri uri = null;
         if (Intent.ACTION_VIEW.equals(intent.getAction())) {
             uri = intent.getData();

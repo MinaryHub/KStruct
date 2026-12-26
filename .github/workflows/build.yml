@@ -180,12 +180,20 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           (yes || true) | "$sdk/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd" # the two tools look in different places
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$sdk/avdmanager" create avd --name phone --package "$IMAGE" --device pixel_6
           nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -memory 4096 > emulator.log 2>&1 &
-          timeout 600 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell \
-            'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' ||
-            { tail -50 emulator.log; exit 1; }
+          emulator=$!
+          for i in $(seq 150); do
+            state=$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null || true)
+            if [ "${state//[^1]/}" = 1 ]; then echo "started after $((4 * i)) s"; exit 0; fi
+            kill -0 $emulator || break
+            sleep 4
+          done
+          tail -50 emulator.log
+          exit 1
 
       - name: Use the app on the emulator
         run: android/smoke.sh dist/KStruct-*-android.apk smoke

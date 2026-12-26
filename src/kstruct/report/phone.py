@@ -262,7 +262,11 @@ def _result(
         "headline": s.headline,
         "explanation": s.explanation,
         "gauge": number
-        and {"value": number[0], "target": number[1], "text": factor_text(number[0])},
+        and {
+            "value": number[0],
+            "target": number[1],
+            "text": f"{number[2]} {factor_text(number[0])}",
+        },
         "details": details.detail_lines(project, r, s, materials),
         "advice": list(getattr(s, "advice", None) or []),
         "notes": list(s.notes),
@@ -284,7 +288,7 @@ def _field(key, label, f, surface: _Surface, arrays, maps, colorblind) -> dict:
     for end, pick, text in (("max", np.argmax, tr("최대")), ("min", np.argmin, tr("최소"))):
         if f.extreme in (end, "both"):
             node = int(pick(values))
-            marks.append({"node": node, "text": f"{text} {values[node]:.4g} {f.unit}".rstrip()})
+            marks.append({"node": node, "text": f"{text} {f.text(values[node])}"})
     return {
         "key": key,
         "label": label,
@@ -292,6 +296,7 @@ def _field(key, label, f, surface: _Surface, arrays, maps, colorblind) -> dict:
         "unit": f.unit,
         "colors": cmap,
         "range": [float(lo), float(hi)],
+        "capped": f.capped,
         "ticks": [f"{v:.3g}" for v in np.linspace(lo, hi, TICKS)],
         "marks": marks,
         "values": arrays.add(values, "f4"),
@@ -313,9 +318,7 @@ def _tell_judged(saved: dict, key: str, f, summary, surface: _Surface) -> None:
         return
     peak["text"] += tr(" (판정 제외)")
     value = (
-        factor_text(part.governing_fos)
-        if key == "fos"
-        else f"{f.values[part.governing_node]:.4g} {f.unit}"
+        factor_text(part.governing_fos) if key == "fos" else f.text(f.values[part.governing_node])
     )
     saved["marks"].append({"node": int(node), "text": tr("판정한 곳 {value}", value=value)})
 

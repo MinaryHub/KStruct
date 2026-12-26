@@ -1103,7 +1103,7 @@ class ModelViewer(QWidget):
             return
         actor = self.plotter.add_point_labels(
             [m[1] for m in marks],
-            [f"{label} {value:.4g} {field.unit}".rstrip() for label, _, value in marks],
+            [f"{label} {field.text(value)}" for label, _, value in marks],
             point_size=14,
             point_color=self._theme.viewer_text,
             font_size=round(14 * theme.text_scale()),
@@ -1190,7 +1190,7 @@ class ModelViewer(QWidget):
             self.plotter.remove_actor(self._probe_actor)
         self._probe_actor = self.plotter.add_point_labels(
             [pos],
-            [f"{value:.4g} {self._result_field.unit}"],
+            [self._result_field.text(value)],
             point_size=12,
             point_color="#e8743b",
             font_size=round(14 * theme.text_scale()),
@@ -1202,7 +1202,7 @@ class ModelViewer(QWidget):
             pickable=False,
         )
         _label_font(self._probe_actor)
-        self.probed.emit(f"{self._result_field.title}: {value:.4g} {self._result_field.unit}")
+        self.probed.emit(f"{self._result_field.title}: {self._result_field.text(value)}")
         self.plotter.render()
 
     # --- mouse ---------------------------------------------------------------------

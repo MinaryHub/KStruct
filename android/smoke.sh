@@ -27,6 +27,9 @@ wait_for() {
   done
   fail "no '$2' (${1}x) within a minute"
 }
+no_errors() {
+  if [ -n "$(log | grep "^E/" || true)" ]; then fail "the app logged an error"; fi
+}
 # tap <text>...: the button with one of these texts
 tap() {
   for _ in $(seq 30); do
@@ -92,7 +95,7 @@ adb shell input keyevent KEYCODE_BACK
 tap "smoke-"
 wait_for 3 "KStruct: shown, 27376 triangles"
 
-if log | grep -q "^E/"; then fail "the app logged an error"; fi
+no_errors
 adb logcat -c
 hand_over "$here/app/src/main/AndroidManifest.xml"
 wait_for 1 "KStruct: not opened: foreign"
@@ -108,7 +111,6 @@ if [ "$(adb shell getprop ro.build.version.sdk)" -ge 33 ]; then
   tap "예제 보기"
   wait_for 1 "KStruct: shown, 27376 triangles"
   shot 8-korean-example
-  if log | grep -q "^E/"; then fail "the app logged an error"; fi
+  no_errors
 fi
-if log | grep -q "FATAL"; then fail "the app crashed"; fi
 echo "smoke test passed; pictures in $out"

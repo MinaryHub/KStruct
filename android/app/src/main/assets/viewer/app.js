@@ -20,9 +20,12 @@ for (const el of document.querySelectorAll("[data-label]")) {
 document.documentElement.lang = language;
 document.title = t("appName");
 
+/** Keeps a number and its unit on one line. */
+const joined = (text) => text.replace(/(\d) (?=(?:[a-zA-Z]{1,3}|°[CF])(?![a-zA-Z]))/g, "$1\u00a0");
+
 function make(tag, text = "", props = {}) {
   const el = Object.assign(document.createElement(tag), props);
-  if (text) el.textContent = text;
+  if (text) el.textContent = joined(text);
   return el;
 }
 
@@ -36,7 +39,7 @@ function rich(text) {
     if (piece === "<b>") into = out.appendChild(make("b"));
     else if (piece === "</b>") into = out;
     else if (piece === "<br>") into.append(make("br"));
-    else into.append(piece.replace(/&(#?\w+);/g, (all, name) => plain[name] ?? all));
+    else into.append(joined(piece.replace(/&(#?\w+);/g, (all, name) => plain[name] ?? all)));
   }
   return out;
 }
@@ -191,8 +194,8 @@ function showCase(index) {
   const before = shown.field?.key;
   shown.result = r;
   $("verdict").dataset.verdict = r.verdict;
-  $("headline").textContent = r.headline;
-  $("explanation").textContent = r.explanation;
+  $("headline").textContent = joined(r.headline);
+  $("explanation").textContent = joined(r.explanation);
   drawGauge(r.gauge);
   const list = (id, items, one) => {
     $(id).replaceChildren(...items.map(one));
@@ -269,7 +272,9 @@ function makeMarks() {
   const { field, tapped, values } = shown;
   const list = field.marks.map((m) => ({ node: m.node, text: m.text }));
   if (tapped !== null) {
-    const value = `${general(values[tapped.node])} ${field.unit}`.trim();
+    const v = values[tapped.node];
+    let value = `${general(v)} ${field.unit}`.trim();
+    if (field.capped && v >= field.range[1] * (1 - 1e-6)) value = t("orMore", { value });
     const part = shown.model.parts.length > 1 ? `${shown.model.partOf(tapped.triangle)} · ` : "";
     list.push({ node: tapped.node, text: part + value, tapped: true });
   }
@@ -410,7 +415,7 @@ function drawGauge(gauge) {
     el.style.left = `${x}%`;
     return el;
   };
-  const number = placed("span", `${t("gauge")} ${text}`, at(value));
+  const number = placed("span", text, at(value));
   number.style.setProperty("--slide", `${-at(value)}%`);
   const limits = [placed("span", t("gaugeTarget", { n: general(target) }), at(target))];
   if (target > 1.05) limits.unshift(placed("span", t("gaugeLimit"), at(1)));
