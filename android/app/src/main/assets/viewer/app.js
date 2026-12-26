@@ -133,6 +133,7 @@ globalThis.kstruct = {
     if (!shown) return false;
     if ($("result").classList.contains("large")) $("size").click();
     else goStart();
+    console.info("KStruct: back");
     return true;
   },
 };

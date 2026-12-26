@@ -22,7 +22,7 @@ fail() {
     echo "--- the app's log"
     log
     echo "--- warnings and errors of the phone"
-    adb logcat -d -v brief '*:W' | tail -60
+    adb logcat -d -v brief '*:W' InputDispatcher:I | grep -v "^W/A  " | tail -60
   } >&2 || true
   adb exec-out screencap -p >"$out/failed.png" || true
   exit 1
@@ -88,7 +88,20 @@ hand_over() {
 
 adb uninstall $app >/dev/null 2>&1 || true
 adb install "$apk"
-turn() { adb shell cmd window user-rotation lock "$1"; } # 0: upright, 1: on its side
+# turn <0: upright, 1: on its side>, and wait: Android drops keys pressed meanwhile
+turn() {
+  local size
+  if [ "$1" = 1 ]; then size=2400x1080; else size=1080x2400; fi
+  adb shell cmd window user-rotation lock "$1"
+  for _ in $(seq 20); do
+    if [ "$(adb shell dumpsys window displays | grep -c "cur=$size" || true)" -gt 0 ]; then
+      sleep 2 # the end of the animation
+      return
+    fi
+    sleep 1
+  done
+  fail "the screen did not turn"
+}
 turn 0
 adb logcat -c
 
@@ -105,15 +118,15 @@ shot 3-value model
 hand_over "$here/app/src/main/assets/example-ko.ksr"
 wait_for 2 "KStruct: shown, 27376 triangles"
 shot 4-handed-over model
-turn 1
-sleep 3
-shot 5-on-its-side model
-[ "$(adb shell dumpsys window displays | grep -c "cur=2400x1080" || true)" -gt 0 ] ||
-  fail "the screen did not turn"
-turn 0
-adb shell input keyevent KEYCODE_BACK
-tap "smoke-"
-wait_for 3 "KStruct: shown, 27376 triangles"
+for round in 1 2 3; do
+  turn 1
+  shot 5-on-its-side model
+  turn 0
+  adb shell input keyevent KEYCODE_BACK
+  wait_for "$round" "KStruct: back"
+  tap "smoke-"
+  wait_for $((round + 2)) "KStruct: shown, 27376 triangles"
+done
 
 no_errors
 adb logcat -c
