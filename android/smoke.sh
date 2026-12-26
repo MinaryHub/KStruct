@@ -62,14 +62,6 @@ tap() {
   done
   fail "no button '$1'"
 }
-# sees <text>: the screen shows an item that starts with it
-sees() {
-  for _ in $(seq 10); do
-    if [ -n "$(look | python3 "$here/screen.py" find "$1" || true)" ]; then return; fi
-    sleep 1
-  done
-  fail "the screen does not show '$1'"
-}
 # shot <name> [model]: a picture, and its texts in the log; "model": it must show the example
 shot() {
   sleep 2
@@ -106,8 +98,8 @@ tap "See an example"
 wait_for 1 "KStruct: shown, 27376 triangles"
 shot 2-example model
 size=$(adb shell wm size | tail -1 | tr -dc '0-9x')
-adb shell input tap $((${size%x*} * 45 / 100)) $((${size#*x} * 31 / 100))
-sees "Safety factor: "
+adb shell input tap $((${size%x*} * 45 / 100)) $((${size#*x} * 36 / 100)) # the top of the bench
+wait_for 1 "KStruct: value, Safety factor: Top"
 shot 3-value model
 
 hand_over "$here/app/src/main/assets/example-ko.ksr"

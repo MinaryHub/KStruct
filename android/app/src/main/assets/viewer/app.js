@@ -516,6 +516,7 @@ function touch(x, y) {
   const hit = scene.pick(x, y);
   shown.tapped = hit;
   makeMarks();
+  if (hit) console.info(`KStruct: value, ${$("said").textContent}`);
 }
 
 $("whole").onclick = () => {
