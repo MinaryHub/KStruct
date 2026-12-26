@@ -34,6 +34,12 @@ keytool -genkeypair -v -keystore kstruct.jks -alias kstruct -keyalg RSA -keysize
 base64 -w0 kstruct.jks      # 이 출력을 ANDROID_KEYSTORE_BASE64에, 정한 암호를 ANDROID_KEYSTORE_PASSWORD에
 ```
 
+`keytool`은 Java(JDK)에 들어 있습니다. Windows에서는 둘째 줄 대신 PowerShell에서 아래를 실행하면 출력이 클립보드에 복사됩니다.
+
+```
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\kstruct.jks")) | Set-Clipboard
+```
+
 `kstruct.jks`와 암호는 저장소에 넣지 말고 따로 안전하게 보관하세요. 잃어버리면 같은 앱의 업데이트를 다시는 만들 수 없습니다. 별칭은 `kstruct`여야 합니다(다르면 `KSTRUCT_ANDROID_KEY_ALIAS`). 임시 키로 서명한 앱에서 이 키로 처음 넘어갈 때는 한 번 지우고 설치해야 합니다.
 
 로컬 빌드(안드로이드 SDK 필요): `cd android && ./gradlew dist` → `dist/KStruct-<버전>-android.apk`. 키는 `KSTRUCT_ANDROID_KEYSTORE`(파일 경로)와 `KSTRUCT_ANDROID_KEYSTORE_PASSWORD`로 줍니다. 켜져 있는 에뮬레이터나 USB 디버깅 휴대폰에서 `android/smoke.sh dist/KStruct-…-android.apk`로 눌러 볼 수 있습니다.
