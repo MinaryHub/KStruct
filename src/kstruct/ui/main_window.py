@@ -3657,7 +3657,7 @@ class MainWindow(QMainWindow):
         """Save the result for the phone app, then say how it gets there."""
         if self.result is None:
             return
-        from kstruct.report.phone import SUFFIX, export_phone
+        from kstruct.report.phone import SUFFIX
 
         stem = self.project.source_path.stem if self.project.source_path else "kstruct"
         path, _ = QFileDialog.getSaveFileName(
@@ -3671,23 +3671,26 @@ class MainWindow(QMainWindow):
         path = self._target(path, SUFFIX)
         if path is None:
             return
-        shown, current = self._phone_results()
-        if self._write(
-            path,
-            lambda: export_phone(
-                path,
-                self.project,
-                self.mesh,
-                shown,
-                self.materials,
-                self.overview,
-                current,
-                self.viewer.colorblind,
-            ),
-        ):
+        if self._write(path, lambda: self.write_phone(path)):
             self._saved(tr("휴대폰에서 볼 결과를 저장했습니다: {path}", path=path), path)
             self._open_saved.hide()  # nothing on this computer opens it
             PhoneDialog(path, self).exec()
+
+    def write_phone(self, path: Path) -> Path:
+        from kstruct.report.phone import export_phone
+
+        shown, current = self._phone_results()
+        colorblind = self.viewer.colorblind
+        return export_phone(
+            path,
+            self.project,
+            self.mesh,
+            shown,
+            self.materials,
+            self.overview,
+            current,
+            colorblind,
+        )
 
     def _phone_results(self) -> tuple[list, int]:
         """Everything the result panel can switch between (the load cases and their
