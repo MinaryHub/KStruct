@@ -59,7 +59,7 @@ class ResultField:
     clim: tuple[float, float] | None = None
     unit: str = ""
     extreme: str = "max"  # which end to mark: "max", "min", "both" or "none"
-    capped: bool = False  # larger values are cut off at the top of clim
+    cap: float | None = None  # larger values are cut off here
 
     def range(self) -> tuple[float, float]:
         return self.clim or (float(self.values.min()), float(self.values.max()))
@@ -68,7 +68,7 @@ class ResultField:
         """A value of this field as shown at a place on the model."""
         out = f"{value:.4g} {self.unit}".rstrip()
         # a hair below the top: values come back from the screen in single precision
-        if self.capped and value >= self.clim[1] * (1 - 1e-6):
+        if self.cap is not None and value >= self.cap * (1 - 1e-6):
             return tr("{value} 이상", value=out)
         return out
 
@@ -194,7 +194,7 @@ def _internal(project: Project, r, summary, key: str, state: int) -> ResultField
             target = _target(project, r)
             values = np.minimum(fatigue.safety_factor, 2 * target)
             scale = (0, 2 * target)
-            return ResultField(values, tr("피로 안전율"), "RdYlGn", scale, capped=True)
+            return ResultField(values, tr("피로 안전율"), "RdYlGn", scale, cap=2 * target)
         # log scale: 10^3 (red) ... 10^9 = infinite (green)
         return ResultField(
             np.log10(fatigue.life),
@@ -213,7 +213,7 @@ def _internal(project: Project, r, summary, key: str, state: int) -> ResultField
         # clip before display: quadratic interpolation between a capped 100 and a small
         # neighbour would otherwise undershoot and paint false red spots
         values = np.minimum(r.safety_factor, 2 * target)
-        return ResultField(values, tr("안전율"), "RdYlGn", (0, 2 * target), capped=True)
+        return ResultField(values, tr("안전율"), "RdYlGn", (0, 2 * target), cap=2 * target)
     if key == "disp":
         d = r.displacement_magnitude
         return ResultField(d, tr("변형량 (mm)"), clim=(0.0, float(d.max())), unit="mm")

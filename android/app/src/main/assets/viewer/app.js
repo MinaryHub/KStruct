@@ -274,7 +274,7 @@ function makeMarks() {
   if (tapped !== null) {
     const v = values[tapped.node];
     let value = `${general(v)} ${field.unit}`.trim();
-    if (field.capped && v >= field.range[1] * (1 - 1e-6)) value = t("orMore", { value });
+    if (field.cap !== null && v >= field.cap * (1 - 1e-6)) value = t("orMore", { value });
     const part = shown.model.parts.length > 1 ? `${shown.model.partOf(tapped.triangle)} · ` : "";
     list.push({ node: tapped.node, text: part + value, tapped: true });
   }

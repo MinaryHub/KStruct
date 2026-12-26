@@ -296,7 +296,7 @@ def _field(key, label, f, surface: _Surface, arrays, maps, colorblind) -> dict:
         "unit": f.unit,
         "colors": cmap,
         "range": [float(lo), float(hi)],
-        "capped": f.capped,
+        "cap": f.cap,
         "ticks": [f"{v:.3g}" for v in np.linspace(lo, hi, TICKS)],
         "marks": marks,
         "values": arrays.add(values, "f4"),
