@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KStruct</string>
+    <string name="pick">KStruct 결과 파일(.ksr) 고르기</string>
+    <string name="no_picker">이 휴대폰에는 파일을 고르는 앱이 없습니다. 메신저나 메일 앱에서 .ksr 파일을 바로 여세요.</string>
+</resources>

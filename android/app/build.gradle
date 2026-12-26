@@ -1,0 +1,67 @@
+// The KStruct result viewer for Android. No libraries: the app is one activity around the
+// viewer in src/main/assets. `./gradlew dist` writes ../dist/KStruct-<version>-android.apk.
+plugins {
+    id 'com.android.application'
+}
+
+// the version of the desktop program that writes the files, as packaging/build.py stamps it
+def program = (rootProject.file('../pyproject.toml').getText('UTF-8') =~ /(?m)^version\s*=\s*"([\d.]+)"/)[0][1]
+def (major, minor, patch) = program.tokenize('.')*.toInteger()
+def number = System.getenv('KSTRUCT_BUILD_NUMBER')
+def fullVersion = number ? "${program}.${number}" : program
+
+// Android installs an update only over an app signed with the same key (docs/RELEASE.md).
+// Without a key of our own the APK is signed with the throw-away key of the build machine.
+def keystore = System.getenv('KSTRUCT_ANDROID_KEYSTORE')
+
+android {
+    namespace = 'io.github.minaryhub.kstruct'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'io.github.minaryhub.kstruct'
+        minSdk = 24
+        targetSdk = 35
+        versionCode = major * 1000000 + minor * 1000 + patch
+        versionName = fullVersion
+    }
+    signingConfigs {
+        if (keystore) {
+            release {
+                storeFile = file(keystore)
+                storePassword = System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
+                keyAlias = System.getenv('KSTRUCT_ANDROID_KEY_ALIAS') ?: 'kstruct'
+                keyPassword = System.getenv('KSTRUCT_ANDROID_KEY_PASSWORD') ?: System.getenv('KSTRUCT_ANDROID_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = keystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    lint {
+        abortOnError = true
+        // a newer Android or Gradle plugin must not break the build of an old commit
+        disable 'OldTargetApi', 'GradleDependency', 'AndroidGradlePluginVersion'
+    }
+}
+
+tasks.register('dist', Copy) {
+    dependsOn 'assembleRelease'
+    from layout.buildDirectory.file('outputs/apk/release/app-release.apk')
+    into rootProject.file('../dist')
+    rename { "KStruct-${fullVersion}-android.apk" }
+    doFirst {
+        if (!keystore) {
+            logger.warn('note: signed with a throw-away key (KSTRUCT_ANDROID_KEYSTORE is not set)')
+        }
+    }
+}

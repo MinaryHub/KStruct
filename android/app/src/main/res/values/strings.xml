@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KStruct</string>
+    <string name="pick">Pick a KStruct result file (.ksr)</string>
+    <string name="no_picker">No app on this phone can pick a file. Open the .ksr file from the messenger or mail app instead.</string>
+</resources>

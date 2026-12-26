@@ -89,6 +89,7 @@ from kstruct.report.describe import (
     describe_wall,
     load_label,
 )
+from kstruct.report.fields import FIELD_LABELS
 from kstruct.ui import theme
 from kstruct.ui.dialogs import (
     MaterialDialog,
@@ -3276,15 +3277,6 @@ class SolveStep(StepPanel):
 # --- 7. results -----------------------------------------------------------------------
 
 
-FIELD_LABELS = [
-    ("vm", N_("응력 (폰 미세스)")),
-    ("fos", N_("안전율")),
-    ("disp", N_("변형량 (합계)")),
-    ("ux", N_("변형량 X")),
-    ("uy", N_("변형량 Y")),
-    ("uz", N_("변형량 Z")),
-    ("p1", N_("최대 주응력 (인장)")),
-]
 # one-click buttons above the list of everything that can be shown
 QUICK_FIELDS = [
     ("fos", N_("안전율")),
@@ -3496,6 +3488,9 @@ class ResultStep(StepPanel):
         self.report = _primary(QPushButton(tr("보고서 저장 (PDF)")))
         self.report.setToolTip(topic("result.report").short)
         self.report.clicked.connect(app.save_report)
+        self.phone = QPushButton(tr("휴대폰에서 보기…"))
+        self.phone.clicked.connect(app.export_phone)
+        self.add(with_help(self.phone, "result.phone"))
         export = QPushButton(tr("표·ParaView로 내보내기…"))
         export.clicked.connect(app.export_result)
         self.add(with_help(export, "result.export"))
@@ -3553,26 +3548,21 @@ class ResultStep(StepPanel):
         if index >= 0:
             self.app.select_frequency(self.freq.itemData(index))
 
-    def set_modes(self, frequencies, labels: list[str] | None = None, title=None) -> None:
+    def set_modes(self, labels: list[str] | None, title: str = "") -> None:
         """Fill the mode selector (vibration / buckling modes, or the moments of a
         transient heat run); None hides it."""
-        visible = frequencies is not None
+        visible = labels is not None
         self.mode_box.setVisible(visible)
         self.mode_label.setVisible(visible)
-        self.mode_label.setText(tr("진동 모드") if title is None else tr_data(title))
+        self.mode_label.setText(title)
         if not visible:
             return
         current = max(0, self.mode.currentIndex())
         self.mode.blockSignals(True)
         self.mode.clear()
-        for i, f in enumerate(frequencies):
-            text = (
-                labels[i]
-                if labels
-                else tr("{i}차: {f:,.1f} Hz ({rpm:,.0f} rpm)", i=i + 1, f=f, rpm=f * 60)
-            )
+        for i, text in enumerate(labels):
             self.mode.addItem(text, i)
-        self.mode.setCurrentIndex(min(current, len(frequencies) - 1))
+        self.mode.setCurrentIndex(min(current, len(labels) - 1))
         self.mode.blockSignals(False)
 
     def _field_changed(self) -> None:

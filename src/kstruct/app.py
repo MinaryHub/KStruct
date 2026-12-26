@@ -4,6 +4,7 @@ import logging
 import os
 import platform
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -51,6 +52,7 @@ def selftest_gui(screenshot: Path) -> int:
 
     from kstruct.geometry.face_info import face_at
     from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind
+    from kstruct.report import phone
     from kstruct.ui.main_window import STEP_SOLVE, MainWindow
 
     app = QApplication(sys.argv)
@@ -81,6 +83,9 @@ def selftest_gui(screenshot: Path) -> int:
 
     def finish():
         window.grab().save(str(screenshot))
+        # the file for the phone app needs its colour maps in the package
+        with tempfile.TemporaryDirectory() as folder:
+            phone.read(window.write_phone(Path(folder) / "selftest.ksr"))
         status["code"] = 0
         print(f"selftest-gui: {window.summary.headline!a} -> {screenshot}")
         app.quit()

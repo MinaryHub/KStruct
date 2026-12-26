@@ -226,9 +226,15 @@ class SafetyGauge(QWidget):
 
     minimumSizeHint = sizeHint  # noqa: N815 (Qt override)
 
-    def set_data(self, fos: float, target: float) -> None:
+    def set_data(self, fos: float, target: float, name: str = "") -> None:
+        """name: what the number is, when it is not the safety factor."""
         self.fos, self.target = float(fos), float(target)
-        text = tr("안전율 {fos} · 권장 {target:g} 이상", fos=self._number(), target=self.target)
+        text = tr(
+            "{name} {fos} · 권장 {target:g} 이상",
+            name=name or tr("안전율"),
+            fos=self._number(),
+            target=self.target,
+        )
         self.setAccessibleName(text)
         self.setToolTip(text)
         self.update()

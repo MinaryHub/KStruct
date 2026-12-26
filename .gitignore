@@ -13,3 +13,7 @@ dist/
 
 # build stamp written by packaging/build.py
 src/kstruct/_build.py
+
+# Android (android/)
+.gradle/
+local.properties

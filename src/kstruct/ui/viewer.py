@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from importlib import resources
 
 import numpy as np
@@ -24,6 +23,7 @@ from kstruct.geometry.tessellate import bounding_diagonal
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
 from kstruct.report.describe import fixture_label, load_label
+from kstruct.report.fields import COLORBLIND_MAPS, ResultField
 from kstruct.standards import project_materials
 from kstruct.ui import theme
 
@@ -87,26 +87,6 @@ _TET10_SUBTETS = [
     (5, 8, 9, 7),
     (5, 8, 7, 4),
 ]
-
-
-# colour maps readable with red-green colour blindness (prefs.colorblind)
-COLORBLIND_MAPS = {
-    "turbo": "cividis",
-    "inferno": "cividis",
-    "magma": "cividis",
-    "YlOrRd": "cividis",
-    "RdYlGn": "RdYlBu",
-}
-
-
-@dataclass
-class ResultField:
-    values: np.ndarray  # (N,) per node
-    title: str  # scalar bar title, with unit
-    cmap: str = "turbo"
-    clim: tuple[float, float] | None = None
-    unit: str = ""
-    extreme: str = "max"  # which end to mark: "max", "min", "both" or "none"
 
 
 class ModelViewer(QWidget):
@@ -1123,7 +1103,7 @@ class ModelViewer(QWidget):
             return
         actor = self.plotter.add_point_labels(
             [m[1] for m in marks],
-            [f"{label} {value:.4g} {field.unit}".rstrip() for label, _, value in marks],
+            [f"{label} {field.text(value)}" for label, _, value in marks],
             point_size=14,
             point_color=self._theme.viewer_text,
             font_size=round(14 * theme.text_scale()),
@@ -1210,7 +1190,7 @@ class ModelViewer(QWidget):
             self.plotter.remove_actor(self._probe_actor)
         self._probe_actor = self.plotter.add_point_labels(
             [pos],
-            [f"{value:.4g} {self._result_field.unit}"],
+            [self._result_field.text(value)],
             point_size=12,
             point_color="#e8743b",
             font_size=round(14 * theme.text_scale()),
@@ -1222,7 +1202,7 @@ class ModelViewer(QWidget):
             pickable=False,
         )
         _label_font(self._probe_actor)
-        self.probed.emit(f"{self._result_field.title}: {value:.4g} {self._result_field.unit}")
+        self.probed.emit(f"{self._result_field.title}: {self._result_field.text(value)}")
         self.plotter.render()
 
     # --- mouse ---------------------------------------------------------------------

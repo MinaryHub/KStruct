@@ -100,15 +100,15 @@ from kstruct.project_io import (
     save_project,
     to_document,
 )
+from kstruct.report import details, fields
+from kstruct.report.fields import ResultField
 from kstruct.report.summary import (
-    BOLT_TARGET,
     VERDICT_STYLE,
     CaseOverview,
     Summary,
     compare_cases,
     factor_text,
     format_duration,
-    net_load,
     summarize,
     summarize_buckling,
     summarize_modal,
@@ -118,6 +118,7 @@ from kstruct.solved import Run, SolvedRuns, result_key
 from kstruct.ui import prefs, steps, theme
 from kstruct.ui.dialogs import (
     AboutDialog,
+    PhoneDialog,
     adopt_material,
     offered_materials,
     save_bug_report,
@@ -130,7 +131,7 @@ from kstruct.ui.updates import (
     open_contact,
     open_discussion,
 )
-from kstruct.ui.viewer import ModelViewer, ResultField
+from kstruct.ui.viewer import ModelViewer
 from kstruct.ui.widgets import StepGuide
 from kstruct.ui.worker import Cancelled, JobHandle, run_job
 from kstruct.units import fmt, quantity, system_of
@@ -180,8 +181,6 @@ STEP_NAMES = [
     N_("6. 해석"),
     N_("7. 결과"),
 ]
-NEGLIGIBLE_FORCE = 1e-3  # N, a total below this is loads in balance
-THERMAL_FIELDS = [("temp", N_("온도")), ("flux", N_("열 흐름 (열유속)"))]
 STEP_KEYS = [
     "step.open",
     "step.material",
@@ -2802,51 +2801,17 @@ class MainWindow(QMainWindow):
     def _configure_result_panel(self) -> None:
         panel: steps.ResultStep = self.panels[STEP_RESULT]
         r = self.result
-        if isinstance(r, ModalResult):
-            panel.set_fields([("mode", tr("진동 모양 (상대 크기)"))])
-            panel.set_modes(r.frequencies)
-            panel.animate.setChecked(True)
-        elif isinstance(r, ThermalResult):
-            panel.set_fields(_translated(THERMAL_FIELDS))
-            if r.transient:  # the "mode" selector picks the moment to show
-                labels = [format_duration(t) for t in r.times]
-                panel.set_modes(r.times, labels, tr("시각"))
-                panel.mode.setCurrentIndex(len(labels) - 1)
-            else:
-                panel.set_modes(None)
-            panel.animate.setChecked(False)
-        elif isinstance(r, BucklingResult):
-            panel.set_fields([("mode", tr("좌굴 모양 (상대 크기)"))])
-            panel.set_modes(
-                r.factors,
-                [tr("{n}차: 하중 ×{f:,.2f}", n=i + 1, f=f) for i, f in enumerate(r.factors)],
-            )
-            panel.animate.setChecked(True)
-        else:
-            fields = list(steps.FIELD_LABELS)
-            if r.thermal is not None:
-                fields += THERMAL_FIELDS
-            if self.summary.fatigue is not None:
-                fields += [("ffos", N_("피로 안전율")), ("life", N_("예상 수명 (반복 횟수)"))]
-            if r.nonlinear is not None and r.nonlinear.plasticity:
-                fields += [("peeq", N_("소성 변형률 (영구 변형 정도)"))]
-            if r.nonlinear is not None and r.nonlinear.permanent is not None:
-                fields += [("perm", N_("하중을 뺀 뒤 남는 변형"))]
-            panel.set_fields(_translated(fields))
-            panel.set_modes(None)
-            panel.animate.setChecked(False)
+        panel.set_fields(fields.available(r, self.summary))
+        labels = fields.states(r)
+        panel.set_modes(labels or None, fields.state_title(r))
+        if labels and isinstance(r, ThermalResult):  # the end of the time span
+            panel.mode.setCurrentIndex(len(labels) - 1)
+        panel.animate.setChecked(isinstance(r, (ModalResult, BucklingResult)))
         self._configure_frequencies(panel)
         self._configure_compare(panel)
         if self.case_results and len(self.case_results) > 1:
-            labels = [
-                f"{tr_data(name)} — {VERDICT_STYLE[s.verdict][0]} {factor_text(s.governing_fos)}"
-                + (tr(" ◀ 가장 불리") if self.overview and i == self.overview.worst else "")
-                for i, (name, _, s) in enumerate(self.case_results)
-            ]
-            if self._envelope_makes_sense():
-                labels.append(tr("모든 케이스에서 가장 나쁜 값 (포락)"))
             current = len(self.case_results) if self.showing_envelope else self.project.active_case
-            panel.set_cases(labels, current)
+            panel.set_cases(self._case_labels(), current)
         else:
             panel.set_cases(None)
         has_shape = not isinstance(r, ThermalResult)
@@ -2861,6 +2826,17 @@ class MainWindow(QMainWindow):
         panel.set_checking(self._busy)
         if not self._busy:
             panel.mesh_check_text.setText(self._mesh_check_line or "")
+
+    def _case_labels(self) -> list[str]:
+        """The load cases with their verdicts, then the envelope where there is one."""
+        labels = [
+            f"{tr_data(name)} — {VERDICT_STYLE[s.verdict][0]} {factor_text(s.governing_fos)}"
+            + (tr(" ◀ 가장 불리") if self.overview and i == self.overview.worst else "")
+            for i, (name, _, s) in enumerate(self.case_results)
+        ]
+        if self._envelope_makes_sense():
+            labels.append(tr("모든 케이스에서 가장 나쁜 값 (포락)"))
+        return labels
 
     def _configure_frequencies(self, panel) -> None:
         """Vibration response: the frequency selector and the response curve."""
@@ -3437,13 +3413,12 @@ class MainWindow(QMainWindow):
         self._configure_result_panel()
         self.show_result()
 
+    def _state(self) -> int:
+        """The mode or moment picked in the result panel (-1: none)."""
+        return self.panels[STEP_RESULT].mode.currentIndex()
+
     def _displacement(self) -> np.ndarray:
-        r = self.result
-        if isinstance(r, (ModalResult, BucklingResult)):
-            return r.shapes[max(0, self.panels[STEP_RESULT].mode.currentIndex())]
-        if isinstance(r, ThermalResult):
-            return np.zeros_like(r.mesh.nodes)
-        return r.displacement
+        return fields.displacement(self.result, self._state())
 
     def result_field(self, key: str) -> ResultField:
         """The field to show, in display units; with a reference result pinned, the
@@ -3472,110 +3447,7 @@ class MainWindow(QMainWindow):
         return self._display_field(key)
 
     def _display_field(self, key: str) -> ResultField:
-        field = self._result_field_internal(key)
-        # the end worth pointing at: the weakest spot for safety factors and life, both
-        # ends for signed values, else the largest
-        field.extreme = (
-            "min"
-            if key in ("fos", "ffos", "life")
-            else "both"
-            if key in ("ux", "uy", "uz", "p1")
-            else "max"
-        )
-        kind = {
-            "vm": "stress",
-            "p1": "stress",
-            "disp": "length",
-            "ux": "length",
-            "uy": "length",
-            "uz": "length",
-            "temp": "temperature",
-            "perm": "length",
-        }.get(key)
-        if kind is None:
-            return field
-        q = quantity(system_of(self.project), kind)
-        field.values = q.show(field.values)
-        if field.clim is not None:
-            field.clim = (q.show(field.clim[0]), q.show(field.clim[1]))
-        field.title = field.title.replace(f"({field.unit})", f"({q.unit})")
-        field.unit = q.unit
-        return field
-
-    def _result_field_internal(self, key: str) -> ResultField:
-        r = self.result
-        if key == "mode":
-            mag = np.linalg.norm(self._displacement(), axis=1)
-            title = (
-                tr("좌굴 모양 (상대값)")
-                if isinstance(r, BucklingResult)
-                else tr("진동 모양 (상대값)")
-            )
-            return ResultField(mag / (mag.max() or 1.0), title, clim=(0, 1))
-        if key in ("temp", "flux"):
-            thermal = r if isinstance(r, ThermalResult) else r.thermal
-            if key == "temp":
-                values = thermal.temperature
-                clim = None
-                if isinstance(r, ThermalResult) and r.transient:
-                    frame = self.panels[STEP_RESULT].mode.currentIndex()
-                    values = r.history[frame if frame >= 0 else -1]
-                    clim = (float(r.history.min()), float(r.history.max()))  # one scale
-                return ResultField(values, tr("온도 (°C)"), "inferno", clim, "°C")
-            flux = thermal.heat_flux_magnitude
-            if isinstance(r, ThermalResult) and r.transient:
-                frame = self.panels[STEP_RESULT].mode.currentIndex()
-                if 0 <= frame < len(r.times) - 1:
-                    flux = r.flux_magnitude_at(frame)
-            return ResultField(flux, tr("열 흐름 (W/m²)"), "magma", None, "W/m²")
-        if key == "peeq":
-            values = r.nonlinear.plastic_strain * 100
-            # scale to the peak so a small yielded spot still stands out
-            top = float(values.max()) if values.max() > 0 else 0.2
-            return ResultField(values, tr("소성 변형률 (%)"), "YlOrRd", (0, top), "%")
-        if key == "perm":
-            return ResultField(
-                np.linalg.norm(r.nonlinear.permanent, axis=1), tr("남는 변형 (mm)"), unit="mm"
-            )
-        if key in ("ffos", "life"):
-            fatigue = self.summary.fatigue
-            target = max(
-                standards.effective_pack(self.project).target(m) for m in r.materials.values()
-            )
-            if key == "ffos":
-                values = np.minimum(fatigue.safety_factor, 2 * target)
-                return ResultField(values, tr("피로 안전율"), cmap="RdYlGn", clim=(0, 2 * target))
-            # log scale: 10^3 (red) ... 10^9 = infinite (green)
-            return ResultField(
-                np.log10(fatigue.life),
-                tr("수명 (10의 거듭제곱 회)"),
-                "RdYlGn",
-                (3, 9),
-                tr("(log10 회)"),
-            )
-        if key == "vm":
-            # non-negative by definition: pin the colour scale at 0 so quadratic
-            # interpolation overshoot does not show as a negative minimum
-            vm = r.von_mises
-            return ResultField(vm, tr("응력 (MPa)"), clim=(0.0, float(vm.max())), unit="MPa")
-        if key == "fos":
-            pack = standards.effective_pack(self.project)
-            target = max(pack.target(m) for m in r.materials.values())
-            # clip before display: quadratic interpolation between a capped 100 and a small
-            # neighbour would otherwise undershoot and paint false red spots
-            values = np.minimum(r.safety_factor, 2 * target)
-            return ResultField(values, tr("안전율"), cmap="RdYlGn", clim=(0, 2 * target))
-        if key == "disp":
-            d = r.displacement_magnitude
-            return ResultField(d, tr("변형량 (mm)"), clim=(0.0, float(d.max())), unit="mm")
-        if key in ("ux", "uy", "uz"):
-            comp = r.displacement[:, "xyz".index(key[1])]
-            lim = float(np.abs(comp).max()) or 1.0
-            title = tr("변형량 {axis} (mm)", axis=key[1].upper())
-            return ResultField(comp, title, "coolwarm", (-lim, lim), "mm")
-        p1 = r.principal[:, 0]
-        lim = float(np.abs(p1).max()) or 1.0
-        return ResultField(p1, tr("최대 주응력 (MPa)"), "coolwarm", (-lim, lim), "MPa")
+        return fields.field(self.project, self.result, self.summary, key, self._state())
 
     def deformation_scale(self, key: str) -> float:
         if isinstance(self.result, ThermalResult) or key == "none":
@@ -3585,10 +3457,7 @@ class MainWindow(QMainWindow):
             return 1.0  # mode shapes have no physical size
         if key == "custom":
             return float(self.panels[STEP_RESULT].scale_factor.value())
-        size = float(np.ptp(self.mesh.nodes, axis=0).max())
-        peak = float(np.linalg.norm(self._displacement(), axis=1).max())
-        fraction = 0.1 if shape_only else 0.05
-        return fraction * size / peak if peak > 0 else 0.0
+        return fields.automatic_scale(self.result, self.mesh.nodes, self._state())
 
     def show_result(self) -> None:
         if self.result is None or self.nav.currentRow() != STEP_RESULT:
@@ -3601,8 +3470,7 @@ class MainWindow(QMainWindow):
         if manual is not None:
             field.clim = manual
         else:
-            lo, hi = field.clim or (float(field.values.min()), float(field.values.max()))
-            panel.show_range(lo, hi)
+            panel.show_range(*field.range())
         scale = self.deformation_scale(panel.scale_key())
         if isinstance(self.result, (ModalResult, BucklingResult)) or scale == 0.0:
             panel.scale_note.setText("")
@@ -3683,140 +3551,18 @@ class MainWindow(QMainWindow):
         panel.card_body.setTextFormat(Qt.TextFormat.PlainText)  # part names stand in it
         panel.card_body.setText(s.explanation)
         self._fill_gauge(panel)
-        lines = []
-        r = self.result
-        us = system_of(self.project)
-        if isinstance(r, ModalResult):
-            rows = []
-            for i, f in enumerate(r.frequencies):
-                px, py, pz = r.participation[i] * 100
-                rows.append(
-                    tr(
-                        "{n}차 <b>{f:,.1f} Hz</b> ({rpm:,.0f} rpm)"
-                        " · 주 방향 질량 X {px:.0f}% Y {py:.0f}% Z {pz:.0f}%",
-                        n=i + 1,
-                        f=f,
-                        rpm=f * 60,
-                        px=px,
-                        py=py,
-                        pz=pz,
-                    )
-                )
-            lines.append("<br>".join(rows))
-        elif isinstance(r, BucklingResult):
-            applied = net_load(analysis_project(self.project), r.static)
-            rows = [
-                tr("{n}차 하중 배수 <b>{f:,.2f}</b>", n=i + 1, f=f)
-                + (
-                    tr(" (약 {load}에서 좌굴)", load=fmt(us, "force", f * applied, ",.0f"))
-                    if applied > NEGLIGIBLE_FORCE
-                    else ""  # loads in balance (a clamp): the multiplier says it all
-                )
-                for i, f in enumerate(r.factors)
-            ]
-            lines.append("<br>".join(rows))
-        elif isinstance(r, ThermalResult):
-            for pid, m in self.materials.items():
-                nodes = r.mesh.part_nodes(pid)
-                limit = (
-                    tr(
-                        " (권장 최고 {t})",
-                        t=fmt(us, "temperature", m.max_service_temperature, ".0f"),
-                    )
-                    if m.max_service_temperature
-                    else ""
-                )
-                lines.append(
-                    f"<b>{html.escape(tr_data(self.project.part(pid).name))}</b>: "
-                    f"{fmt(us, 'temperature', r.temperature[nodes].min(), '.1f')}"
-                    f" ~ <b>{fmt(us, 'temperature', r.temperature[nodes].max(), '.1f')}</b>{limit}"
-                )
-            if r.heat_in:
-                lines.append(
-                    tr(
-                        "들어온 열 {heat_in} · 빠져나간 열 {heat_out}",
-                        heat_in=fmt("SI", "power", r.heat_in),
-                        heat_out=fmt("SI", "power", r.heat_out),
-                    )
-                )
-        else:
+        lines = details.detail_lines(self.project, self.result, s, self.materials)
+        if isinstance(s, Summary):
+            before = []
             if self.overview is not None:
-                o = self.overview
-                lines.append(
-                    tr(
-                        "<b>{headline}</b> ({worst}). 지금 보는 케이스: {case}",
-                        headline=html.escape(o.headline),
-                        worst=o.summaries[o.worst].headline,
-                        case=tr("모두 (가장 나쁜 값)")
-                        if self.showing_envelope
-                        else html.escape(tr_data(self._shown_case())),
-                    )
+                case = (
+                    tr("모두 (가장 나쁜 값)")
+                    if self.showing_envelope
+                    else tr_data(self._shown_case())
                 )
+                before.append(details.overview_line(self.overview, case))
             comparison = self._comparison_line()
-            if comparison:
-                lines.append(comparison)
-            for p in s.parts:
-                # the number the verdict rests on comes first; a peak at a sharp corner that
-                # was set aside is named as such
-                aside = p.forgiving and p.hotspot_fos is not None
-                stress = p.hotspot_stress if aside else p.max_stress
-                lines.append(
-                    tr(
-                        "<b>{name}</b> ({material})<br>"
-                        "&nbsp;안전율 <b>{fos}</b> (권장 {target:g} 이상) · 최대 변형 {disp}<br>"
-                        "&nbsp;최대 응력 {stress} / 강도 {capacity}",
-                        name=html.escape(tr_data(p.name)),
-                        material=html.escape(tr_data(p.material)),
-                        stress=fmt(us, "stress", stress, ",.1f"),
-                        capacity=fmt(us, "stress", p.capacity, ",.0f"),
-                        fos=factor_text(p.governing_fos),
-                        target=p.target,
-                        disp=fmt(us, "length", p.max_disp),
-                    )
-                )
-                if aside:
-                    lines[-1] += tr(
-                        "<br>&nbsp;{kind} 한 점의 응력 {stress}(특이점)은 판정에서 뺐습니다",
-                        kind=tr(p.singular_kind),
-                        stress=fmt(us, "stress", p.max_stress, ",.1f"),
-                    )
-                if p.plastic_strain is not None:
-                    lines[-1] += tr(
-                        "<br>&nbsp;영구 변형된 정도(소성 변형률) <b>{strain:.2g}%</b>",
-                        strain=p.plastic_strain * 100,
-                    )
-                if p.fatigue_fos is not None:
-                    life = (
-                        tr("무한") if p.fatigue_life >= 1e9 else tr("{n:,.0f}회", n=p.fatigue_life)
-                    )
-                    lines[-1] += tr(
-                        "<br>&nbsp;피로 안전율 <b>{fos}</b> · 예상 수명 {life}",
-                        fos=factor_text(p.fatigue_fos),
-                        life=life,
-                    )
-            for b in r.bolts or []:
-                lines.append(
-                    tr(
-                        "<b>{name}</b> ({size} {grade}) 당기는 힘 {axial} · 옆으로 미는 힘 {shear}"
-                        " · 안전율 <b>{fos}</b> (권장 {target:g} 이상)",
-                        name=html.escape(tr_data(b.name)),
-                        size=b.size,
-                        grade=b.grade,
-                        axial=fmt(us, "force", b.axial, ",.0f"),
-                        shear=fmt(us, "force", b.shear, ",.0f"),
-                        fos=factor_text(b.safety_factor),
-                        target=BOLT_TARGET,
-                    )
-                )
-            if r.thermal is not None:
-                lines.append(
-                    tr(
-                        "열응력 포함: 온도 {tmin} ~ {tmax} (응력 없는 기준 온도 {tref})",
-                        tmin=fmt(us, "temperature", r.thermal.temperature.min(), ".1f"),
-                        tmax=fmt(us, "temperature", r.thermal.temperature.max(), ".1f"),
-                        tref=fmt(us, "temperature", self.project.reference_temperature, ".0f"),
-                    )
-                )
+            lines = before + ([comparison] if comparison else []) + lines
         panel.summary.setText("<br><br>".join(lines))
         panel.summary_box.setVisible(bool(lines))
         advice = getattr(s, "advice", None) or []
@@ -3828,12 +3574,7 @@ class MainWindow(QMainWindow):
 
     def _fill_gauge(self, panel: steps.ResultStep) -> None:
         """The safety factor on its scale, where one number says it."""
-        s, r = self.summary, self.result
-        number = None
-        if isinstance(r, BucklingResult):
-            number = (float(r.factors[0]), standards.effective_pack(self.project).target_buckling)
-        elif isinstance(s, Summary) and r.nonlinear is None:
-            number = (s.governing_fos, s.governing_target)
+        number = fields.gauge(self.project, self.result, self.summary)
         panel.gauge.setVisible(number is not None)
         if number is not None:
             panel.gauge.set_data(*number)
@@ -3911,6 +3652,59 @@ class MainWindow(QMainWindow):
             path, lambda: out.append(export(path, self.project, self.result, self.summary))
         ):
             self._saved(tr("결과를 내보냈습니다: {path}", path=out[0]), out[0])
+
+    def export_phone(self) -> None:
+        """Save the result for the phone app, then say how it gets there."""
+        if self.result is None:
+            return
+        from kstruct.report.phone import SUFFIX
+
+        stem = self.project.source_path.stem if self.project.source_path else "kstruct"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("휴대폰에서 볼 결과 저장"),
+            tr("{stem}_결과", stem=stem) + SUFFIX,
+            tr("KStruct 결과 파일 (*{suffix})", suffix=SUFFIX),
+        )
+        if not path:
+            return
+        path = self._target(path, SUFFIX)
+        if path is None:
+            return
+        if self._write(path, lambda: self.write_phone(path)):
+            self._saved(tr("휴대폰에서 볼 결과를 저장했습니다: {path}", path=path), path)
+            self._open_saved.hide()  # nothing on this computer opens it
+            PhoneDialog(path, self).exec()
+
+    def write_phone(self, path: Path) -> Path:
+        from kstruct.report.phone import export_phone
+
+        shown, current = self._phone_results()
+        colorblind = self.viewer.colorblind
+        return export_phone(
+            path,
+            self.project,
+            self.mesh,
+            shown,
+            self.materials,
+            self.overview,
+            current,
+            colorblind,
+        )
+
+    def _phone_results(self) -> tuple[list, int]:
+        """Everything the result panel can switch between (the load cases and their
+        envelope, or the one result), and which of them is on the screen."""
+        from kstruct.report.phone import Shown
+
+        cases = self.case_results
+        if not cases or len(cases) == 1:
+            return [Shown(self.result, self.summary, case=self.project.active_case)], 0
+        labels = self._case_labels()
+        shown = [Shown(r, s, labels[i], i) for i, (_, r, s) in enumerate(cases)]
+        if self._envelope_makes_sense():
+            shown.append(Shown(*self.envelope_result(), labels[-1], None))
+        return shown, len(cases) if self.showing_envelope else self.project.active_case
 
     def capture_result_images(self) -> list[tuple[str, bytes]]:
         """Render the main result fields to PNG for the report, then restore the view."""
@@ -4034,11 +3828,6 @@ class MainWindow(QMainWindow):
     def _confirm(self, message: str) -> bool:
         answer = QMessageBox.question(self, tr("확인"), message)
         return answer == QMessageBox.StandardButton.Yes
-
-
-def _translated(fields: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """(key, Korean label) pairs from N_ tables -> labels in the UI language."""
-    return [(key, tr(label)) for key, label in fields]
 
 
 def _png(image: np.ndarray) -> bytes:
