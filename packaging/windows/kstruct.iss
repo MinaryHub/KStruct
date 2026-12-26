@@ -1,8 +1,8 @@
 ; Inno Setup script: builds KStruct-Setup-<version>.exe from dist\KStruct
-; Build: iscc /DAppVersion=0.10.1 packaging\windows\kstruct.iss
+; Build: iscc /DAppVersion=0.11.0 packaging\windows\kstruct.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.10.1"
+  #define AppVersion "0.11.0"
 #endif
 
 [Setup]

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Theme.surface and Theme.window of the desktop program (src/kstruct/ui/theme.py) -->
+<resources>
+    <color name="surface">#FFFFFF</color>
+    <color name="window">#F3F5F8</color>
+</resources>

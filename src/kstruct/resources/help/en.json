@@ -445,6 +445,15 @@
       "material.units"
     ]
   },
+  "result.phone": {
+    "title": "View on a phone",
+    "short": "Saves this result as a file you can open and turn around on an Android phone. Handy for showing the verdict and the weak spot on site.",
+    "detail": "Send the saved <b>.ksr</b> file to the phone by messenger, mail or USB and open it in the KStruct app there. The app only shows the result and calculates nothing, so the numbers are the same as on this screen.<br><br>What the app shows<br>• the 3D shape, turned and zoomed with your fingers, coloured by stress, safety factor or deformation<br>• the value where you tap, and the weakest spot<br>• the verdict, how to improve, the results per part and the conditions<br>• the other load cases and vibration shapes<br><br>It needs no internet and the results never leave the phone. The file holds the shape and the conditions, so check who you send it to. To change the conditions or calculate again, do so on the PC and save a new file.<br><br>The app is downloaded from the same place as the PC installer: the file whose name ends in <b>android.apk</b> (Android 7 or later).",
+    "related": [
+      "result.report",
+      "result.export"
+    ]
+  },
   "result.previous": {
     "title": "Compare with previous analysis",
     "short": "Shows the safety factor, maximum stress and maximum deformation side by side with the previous strength analysis. Solving again with a different mesh grade shows how much the results change.",

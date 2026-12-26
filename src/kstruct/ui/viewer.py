@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from importlib import resources
 
 import numpy as np
@@ -24,6 +23,7 @@ from kstruct.geometry.tessellate import bounding_diagonal
 from kstruct.i18n import N_, tr, tr_data
 from kstruct.model import FaceRef, Fixture, FixtureKind, Load, LoadKind, Project
 from kstruct.report.describe import fixture_label, load_label
+from kstruct.report.fields import COLORBLIND_MAPS, ResultField
 from kstruct.standards import project_materials
 from kstruct.ui import theme
 
@@ -87,26 +87,6 @@ _TET10_SUBTETS = [
     (5, 8, 9, 7),
     (5, 8, 7, 4),
 ]
-
-
-# colour maps readable with red-green colour blindness (prefs.colorblind)
-COLORBLIND_MAPS = {
-    "turbo": "cividis",
-    "inferno": "cividis",
-    "magma": "cividis",
-    "YlOrRd": "cividis",
-    "RdYlGn": "RdYlBu",
-}
-
-
-@dataclass
-class ResultField:
-    values: np.ndarray  # (N,) per node
-    title: str  # scalar bar title, with unit
-    cmap: str = "turbo"
-    clim: tuple[float, float] | None = None
-    unit: str = ""
-    extreme: str = "max"  # which end to mark: "max", "min", "both" or "none"
 
 
 class ModelViewer(QWidget):

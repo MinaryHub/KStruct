@@ -403,5 +403,9 @@
  "고대비 (진한 글자와 테두리)": "High contrast (strong text and borders)",
  "복구한 작업을 먼저 열었습니다. '{file}' 파일은 이 작업을 저장한 뒤에 여세요.": "The recovered work was opened first. Open '{file}' after saving this work.",
  "다른 곳에 저장…": "Save elsewhere…",
- "다른 이름으로 저장…": "Save as…"
+ "다른 이름으로 저장…": "Save as…",
+ "{stem}_결과": "{stem}_result",
+ "휴대폰에서 볼 결과 저장": "Save the result for a phone",
+ "KStruct 결과 파일 (*{suffix})": "KStruct result file (*{suffix})",
+ "휴대폰에서 볼 결과를 저장했습니다: {path}": "Result for the phone saved: {path}"
 }

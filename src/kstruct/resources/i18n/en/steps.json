@@ -342,5 +342,7 @@
  "{low}~{high} 사이만 넣을 수 있어 이전 값을 그대로 둡니다.": "Only {low} to {high} fits here, so the previous value stays.",
  "지울 항목을 목록에서 고르거나 지울 부품 하나를 클릭한 뒤 Del을 누르세요.": "Pick the entry to delete in a list, or click the one part to delete, then press Del.",
  "'{name}' 케이스가 이미 있습니다. 다른 이름을 쓰세요.": "There is already a case named '{name}'. Use another name.",
- "크기가 0인 하중은 아무 작용도 하지 않습니다. 크기를 입력하세요.": "A load of size 0 does nothing. Enter its size."
+ "크기가 0인 하중은 아무 작용도 하지 않습니다. 크기를 입력하세요.": "A load of size 0 does nothing. Enter its size.",
+ "휴대폰에서 보기…": "View on a phone…",
+ "좌굴 모양": "Buckling shape"
 }

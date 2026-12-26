@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'">
+<title>KStruct</title>
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+<script src="check.js"></script>
+</head>
+<body>
+<main id="start">
+  <img src="logo.png" alt="" width="72" height="72">
+  <h1 data-text="appName"></h1>
+  <p class="intro" data-text="intro"></p>
+  <p id="old" class="problem" hidden>이 휴대폰의 ‘Android System WebView’가 오래되어 앱을 보여 줄 수 없습니다. Play 스토어에서 업데이트한 뒤 다시 여세요.<br><br>“Android System WebView” on this phone is too old to show the app. Update it in the Play Store, then open the app again.</p>
+  <p id="problem" class="problem" role="alert" hidden></p>
+  <button id="open" class="primary" data-text="openFile"></button>
+  <button id="example" data-text="example"></button>
+  <section id="recentBox" hidden>
+    <h2 data-text="recent"></h2>
+    <ul id="recent"></ul>
+  </section>
+  <section>
+    <h2 data-text="howTitle"></h2>
+    <ol id="how"></ol>
+  </section>
+  <footer><span data-text="privacy"></span> <span id="version"></span></footer>
+</main>
+
+<main id="result" hidden>
+  <header>
+    <button id="back" class="icon" data-label="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <div>
+      <h1 id="title"></h1>
+      <p id="about"></p>
+    </div>
+  </header>
+  <section id="stage">
+    <canvas id="model" role="img" data-label="modelLabel"></canvas>
+    <div id="marks" aria-hidden="true"></div>
+    <div id="bar">
+      <span id="barTitle"></span>
+      <div id="barColors"></div>
+      <div id="barTicks"></div>
+    </div>
+    <div id="tools">
+      <button id="play" class="icon" aria-pressed="false"><svg viewBox="0 0 24 24"><path class="go" d="M8 5l11 7-11 7z"/><path class="halt" d="M8 5v14M16 5v14"/></svg></button>
+      <button id="whole" class="icon" data-label="wholeView"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+      <button id="size" class="icon" aria-pressed="false"><svg viewBox="0 0 24 24"><path class="go" d="M6 9l6-5 6 5M6 15l6 5 6-5"/><path class="halt" d="M6 4l6 5 6-5M6 20l6-5 6 5"/></svg></button>
+    </div>
+    <p id="hint" data-text="hint"></p>
+    <p id="noWebgl" class="problem" data-text="noWebgl" hidden></p>
+  </section>
+  <section id="sheet">
+    <div id="fields" class="chips" role="group"></div>
+    <label id="caseBox" hidden><span data-text="loadCase"></span><select id="case"></select></label>
+    <label id="stateBox" hidden><span id="stateTitle"></span><select id="state"></select></label>
+    <article id="verdict">
+      <h2 id="headline"></h2>
+      <div id="gauge" hidden></div>
+      <p id="explanation"></p>
+    </article>
+    <div id="shapeBox">
+      <span id="shapeTitle" data-text="shape"></span>
+      <div id="shapes" class="chips" role="group" aria-labelledby="shapeTitle"></div>
+      <p id="shapeNote"></p>
+    </div>
+    <section id="adviceBox"><h2 data-text="advice"></h2><ul id="advice"></ul></section>
+    <section id="detailsBox"><h2 data-text="details"></h2><div id="details"></div></section>
+    <details id="notesBox"><summary data-text="notes"></summary><ul id="notes"></ul></details>
+    <details id="conditionsBox"><summary data-text="conditions"></summary><div id="conditions"></div></details>
+    <footer><strong id="disclaimer"></strong><span id="made"></span></footer>
+  </section>
+</main>
+</body>
+</html>

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import logging
 import shutil
 import zipfile
+from importlib import resources
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -286,6 +290,61 @@ class AboutDialog(QDialog):
         buttons.addButton(tr("닫기"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+
+class PhoneDialog(QDialog):
+    """How a result saved for the phone gets there and what opens it."""
+
+    def __init__(self, path: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.path = Path(path)
+        self.setWindowTitle(tr("휴대폰에서 보기"))
+        layout = QVBoxLayout(self)
+        title = QLabel(tr("<b>저장했습니다. 이제 휴대폰에서 이렇게 여세요 (안드로이드)</b>"))
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        code = QLabel()
+        picture = resources.files("kstruct").joinpath("resources/icons/phone_app_qr.png")
+        pixmap = QPixmap()
+        pixmap.loadFromData(picture.read_bytes())
+        code.setPixmap(pixmap)
+        code.setAccessibleName(tr("앱 받는 곳의 QR 코드"))
+        row.addWidget(code, 0, Qt.AlignmentFlag.AlignTop)
+        text = QLabel(
+            "<ol style='margin-left: -20px'><li>"
+            + "</li><li>".join(
+                [
+                    tr(
+                        "처음 한 번만: 휴대폰 카메라로 이 그림을 비추면 받는 곳이 열립니다. "
+                        "목록에서 이름이 <b>android.apk</b>로 끝나는 파일을 받아 설치하세요."
+                    ),
+                    tr(
+                        "<b>{file}</b> 파일을 메신저·메일·USB로 휴대폰에 보냅니다.",
+                        file=html.escape(self.path.name),
+                    ),
+                    tr("KStruct 앱에서 '결과 파일 열기'를 눌러 받은 파일을 고릅니다."),
+                ]
+            )
+            + "</li></ol>"
+            + tr("앱은 인터넷 없이 동작하고, 받은 결과를 어디로도 보내지 않습니다.")
+        )
+        text.setWordWrap(True)
+        text.setMinimumWidth(300)
+        row.addWidget(text, 1)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox()
+        folder = buttons.addButton(
+            tr("파일이 있는 폴더 열기"), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        folder.clicked.connect(self.open_folder)
+        buttons.addButton(tr("닫기"), QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def open_folder(self) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent)))
 
 
 def write_bug_report(path: Path, project_file: Path | None, extra: dict[str, str]) -> Path:
