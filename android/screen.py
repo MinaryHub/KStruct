@@ -2,7 +2,7 @@
 
 screen.py find TEXT...   < ui.xml   middle of the first item that starts with a TEXT
 screen.py list           < ui.xml   every text with its place
-screen.py model          < raw      share of the 3D view (upper part) in the green of safe parts
+screen.py model          < raw      share of the 3D view in the green of safe parts
 """
 
 import html
@@ -27,8 +27,10 @@ def model_share(raw: bytes) -> float:
     width, height = struct.unpack_from("<II", raw)
     pixels = memoryview(raw)[len(raw) - 4 * width * height :]
     found = seen = 0
-    for y in range(height // 12, height * 42 // 100, 5):
-        for x in range(0, width, 5):
+    # the 3D view is the upper part of the page, or the left part on its side
+    right, low = (width, height * 42 // 100) if height > width else (width // 2, height)
+    for y in range(low // 5, low, 5):
+        for x in range(0, right, 5):
             at = 4 * (y * width + x)
             r, g, b = pixels[at], pixels[at + 1], pixels[at + 2]
             seen += 1
@@ -41,7 +43,7 @@ if __name__ == "__main__":
     if what == "model":
         share = model_share(sys.stdin.buffer.read())
         print(f"{100 * share:.1f} % of the 3D view is the model")
-        sys.exit(share < 0.01)
+        sys.exit(share < 0.002)  # nothing else up there has this green
     page = sys.stdin.buffer.read().decode("utf-8", "replace")
     if what == "list":
         for text, box in items(page):

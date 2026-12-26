@@ -263,6 +263,7 @@ function showField(key) {
   }
   $("barColors").style.background = `linear-gradient(90deg, ${steps.join(", ")})`;
   $("barTicks").replaceChildren(...f.ticks.map((text) => make("span", text)));
+  $("bar").setAttribute("aria-label", `${f.title}: ${f.ticks[0]} – ${f.ticks.at(-1)}`);
   makeMarks();
 }
 
@@ -271,12 +272,14 @@ function showField(key) {
 function makeMarks() {
   const { field, tapped, values } = shown;
   const list = field.marks.map((m) => ({ node: m.node, text: m.text }));
+  $("said").textContent = "";
   if (tapped !== null) {
     const v = values[tapped.node];
     let value = `${general(v)} ${field.unit}`.trim();
     if (field.cap !== null && v >= field.cap * (1 - 1e-6)) value = t("orMore", { value });
     const part = shown.model.parts.length > 1 ? `${shown.model.partOf(tapped.triangle)} · ` : "";
     list.push({ node: tapped.node, text: part + value, tapped: true });
+    $("said").textContent = `${field.label}: ${part}${value}`;
   }
   $("marks").replaceChildren(
     ...list.map((m) => {
@@ -419,6 +422,7 @@ function drawGauge(gauge) {
   number.style.setProperty("--slide", `${-at(value)}%`);
   const limits = [placed("span", t("gaugeTarget", { n: general(target) }), at(target))];
   if (target > 1.05) limits.unshift(placed("span", t("gaugeLimit"), at(1)));
+  $("gauge").setAttribute("aria-label", `${text}, ${t("gaugeTarget", { n: general(target) })}`);
   $("gauge").replaceChildren(
     row("number", number),
     row("zones", zone(0, 1, "fail"), zone(1, Math.max(target, 1), "warn"), zone(target, span, "ok")),

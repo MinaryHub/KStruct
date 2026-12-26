@@ -15,7 +15,15 @@ mkdir -p "$out"
 log() { adb logcat -d -v brief -s KStruct:V AndroidRuntime:E; }
 fail() {
   echo "FAILED: $1" >&2
-  log >&2 || true
+  {
+    echo "--- on the screen"
+    look | python3 "$here/screen.py" list
+    adb shell dumpsys window | grep mCurrentFocus
+    echo "--- the app's log"
+    log
+    echo "--- warnings and errors of the phone"
+    adb logcat -d -v brief '*:W' | tail -60
+  } >&2 || true
   adb exec-out screencap -p >"$out/failed.png" || true
   exit 1
 }
@@ -38,19 +46,29 @@ look() { # what uiautomator sees; nothing while the page is still moving
   adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
   adb exec-out cat /sdcard/ui.xml 2>/dev/null || true
 }
-# tap <text>...: the button that starts with one of these texts
+# tap <text>...: the button that starts with one of these texts, once it stands still
 tap() {
-  local place
+  local place before=
   for _ in $(seq 20); do
-    if place=$(look | python3 "$here/screen.py" find "$@"); then
+    place=$(look | python3 "$here/screen.py" find "$@" || true)
+    if [ -n "$place" ] && [ "$place" = "$before" ]; then
+      echo "tap '$1' at $place"
       # shellcheck disable=SC2086
       adb shell input tap $place
       return
     fi
+    before=$place
     sleep 1
   done
-  look | python3 "$here/screen.py" list >&2
   fail "no button '$1'"
+}
+# sees <text>: the screen shows an item that starts with it
+sees() {
+  for _ in $(seq 10); do
+    if [ -n "$(look | python3 "$here/screen.py" find "$1" || true)" ]; then return; fi
+    sleep 1
+  done
+  fail "the screen does not show '$1'"
 }
 # shot <name> [model]: a picture, and its texts in the log; "model": it must show the example
 shot() {
@@ -78,7 +96,8 @@ hand_over() {
 
 adb uninstall $app >/dev/null 2>&1 || true
 adb install "$apk"
-adb shell settings put system accelerometer_rotation 0
+turn() { adb shell cmd window user-rotation lock "$1"; } # 0: upright, 1: on its side
+turn 0
 adb logcat -c
 
 adb shell am start -W -n $app/.MainActivity >/dev/null
@@ -88,14 +107,18 @@ wait_for 1 "KStruct: shown, 27376 triangles"
 shot 2-example model
 size=$(adb shell wm size | tail -1 | tr -dc '0-9x')
 adb shell input tap $((${size%x*} * 45 / 100)) $((${size#*x} * 31 / 100))
+sees "Safety factor: "
 shot 3-value model
 
 hand_over "$here/app/src/main/assets/example-ko.ksr"
 wait_for 2 "KStruct: shown, 27376 triangles"
 shot 4-handed-over model
-adb shell settings put system user_rotation 1
-shot 5-on-its-side
-adb shell settings put system user_rotation 0
+turn 1
+sleep 3
+shot 5-on-its-side model
+[ "$(adb shell dumpsys window displays | grep -c "cur=2400x1080" || true)" -gt 0 ] ||
+  fail "the screen did not turn"
+turn 0
 adb shell input keyevent KEYCODE_BACK
 tap "smoke-"
 wait_for 3 "KStruct: shown, 27376 triangles"
